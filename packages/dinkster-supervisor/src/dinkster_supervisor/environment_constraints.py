@@ -18,7 +18,12 @@ from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import InvalidWheelFilename, canonicalize_name, parse_wheel_filename
 from packaging.version import InvalidVersion, Version
 
-from .environment_frontend import frontend_filename, select_frontend
+from .environment_frontend import (
+    compiler_filename,
+    frontend_filename,
+    select_compiler,
+    select_frontend,
+)
 from .environment_state import EnvironmentError, digest, relative_file
 
 _HASH = re.compile(r"(?<!\S)--hash=sha256:([0-9a-f]{64})(?=\s|$)")
@@ -183,6 +188,9 @@ def installed_wheel_origins(
     frontend = select_frontend(engine, channel)
     if frontend is not None:
         origins[frontend_filename(frontend), frontend["size"], frontend["sha256"]] = frontend["url"]
+    compiler = select_compiler(engine, channel or {})
+    if compiler is not None:
+        origins[compiler_filename(compiler), compiler["size"], compiler["sha256"]] = compiler["url"]
     return [
         {**row, "registry": origins.get((row["filename"], row["size"], row["sha256"]))}
         for row in wheels
@@ -194,6 +202,7 @@ def validate_base_requirements(
     base: dict[str, object],
     *,
     published_base: dict[str, object] | None = None,
+    packages: dict[str, str] | None = None,
 ) -> None:
     """Check installed non-base wheel requirements against a native base, without resolving."""
     versions = {
@@ -201,6 +210,8 @@ def validate_base_requirements(
         for row in cast("list[dict[str, object]]", base["wheels"])
     }
     owned = set(cast("list[str]", base["replaces"]))
+    if packages is not None:
+        versions.update({name: Version(version) for name, version in packages.items()})
     if published_base is not None:
         owned.update(cast("list[str]", published_base["replaces"]))
     requirements: dict[str, list[Requirement]] = {}
@@ -224,6 +235,16 @@ def validate_base_requirements(
             ):
                 raise EnvironmentError(f"wheel metadata disagrees with filename: {path.name}")
             requirements[name] = [Requirement(row) for row in metadata.get_all("Requires-Dist", [])]
+            if packages is not None:
+                versions[name] = version
+                python_range = metadata.get("Requires-Python")
+                if python_range is not None:
+                    from packaging.specifiers import SpecifierSet
+
+                    if not SpecifierSet(python_range).contains(
+                        str(base["python"]), prereleases=True
+                    ):
+                        raise EnvironmentError(f"{name} requires Python {python_range}")
         except (BadZipFile, ValueError) as exc:
             raise EnvironmentError(f"invalid wheel dependency metadata: {path.name}") from exc
 
@@ -234,6 +255,10 @@ def validate_base_requirements(
         python_version=f"{python.major}.{python.minor}",
         implementation_version=str(python),
     )
+    if packages is not None:
+        from .environment_pack_metadata import target_markers
+
+        environment.update(target_markers(base))
     extras = {name: {""} for name in requirements}
     changed = True
     while changed:
@@ -249,7 +274,7 @@ def validate_base_requirements(
                 if dependency in extras and not requirement.extras <= extras[dependency]:
                     extras[dependency].update(requirement.extras)
                     changed = True
-                if dependency not in owned:
+                if dependency not in owned and packages is None:
                     continue
                 actual = versions.get(dependency)
                 if (
@@ -257,8 +282,9 @@ def validate_base_requirements(
                     or requirement.url is not None
                     or not requirement.specifier.contains(actual, prereleases=True)
                 ):
+                    provider = "selected environment" if packages is not None else "base"
                     raise EnvironmentError(
-                        f"{name} requires {requirement}; base provides {dependency} "
+                        f"{name} requires {requirement}; {provider} provides {dependency} "
                         f"{actual if actual is not None else 'absent'}"
                     )
 

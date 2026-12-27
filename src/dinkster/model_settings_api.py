@@ -134,7 +134,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                 with os.scandir(location.path) as entries:
                     next(entries, None)
             except OSError as exc:
-                row["readError"] = str(exc)
+                row["readError"] = f"{location.path}: {exc.strerror or exc}"
                 if (code := folder_failure_code(exc)) is not None:
                     row["readErrorCode"] = code
         return {

@@ -498,9 +498,12 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
         raise EnvironmentError("offline setup requires published source and dependency locks")
     developing = args.operation == "develop"
     source_engine = getattr(args, "engine_checkout", None)
+    if source_engine is not None and getattr(args, "select", None) is not None:
+        raise EnvironmentError("Selective updates require a published channel engine")
     if getattr(args, "source_approval", None) and source_engine is None:
         raise EnvironmentError("--source-approval requires --engine-source")
     frontend_version = getattr(args, "frontend_version", None)
+    selected_frontend: dict[str, object] | None = None
     if getattr(args, "frontend_approval", None) and not frontend_version:
         raise EnvironmentError("--frontend-approval requires --frontend-version")
     if frontend_version and (offline or getattr(args, "from_scratch", False)):
@@ -575,10 +578,15 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
     )
     if not variant:
         raise EnvironmentError("setup requires an explicit --variant")
+    if settings and source_engine is not None and channel != settings["channel"]:
+        raise EnvironmentError(
+            "A Git engine cannot change release channels; select a release first"
+        )
     project_settings = None
     if settings and (
         channel != settings["channel"]
         or variant != settings["variant"]
+        or list(mirrors) != settings["mirrors"]
         or package_index != settings.get("packageIndex")
     ):
         if args.operation != "update":
@@ -1067,6 +1075,63 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
         if read_bytes(root / "environment.json") != snapshot:
             raise EnvironmentError("environment changed during planning; request a new plan")
     plan.extend(f"input {path}: {identity}" for path, identity in supplied_inputs.items())
+    update_review = None
+    reviewed_registry = None
+    if args.operation == "update" and source_engine is None:
+        from .environment_update import review_registry, review_update, select_update_inputs
+
+        assert catalog is not None and previous_root is not None
+        selected_changes = cast("list[str] | None", getattr(args, "select", None))
+        review_base = custom or catalog.bases[dependency_variant]
+        if args.catalog_lock is None:
+            reviewed_registry = review_registry(root, previous_root, catalog, review_base)
+        update_inputs = {
+            "registry": reviewed_registry,
+            "files": {str(path): identity for path, identity in supplied_inputs.items()},
+            "inference": deepcopy(inference),
+            "retainedLibraries": deepcopy(retained_libraries),
+            "catalogLock": str(args.catalog_lock) if args.catalog_lock is not None else None,
+            "packageIndex": package_index,
+            "inProcessPacks": list(in_process),
+            "isolatedInferencePacks": sorted(isolated_inference),
+        }
+        review_base_id = (
+            cast("str", custom["id"])
+            if custom
+            else (
+                "pending local build" if selection else catalog.channel.base_for(dependency_variant)
+            )
+        )
+        update_review = review_update(
+            root,
+            catalog,
+            variant,
+            mirrors,
+            inputs=update_inputs,
+            base=review_base,
+            base_id=review_base_id,
+            desktop_version=args.desktop_version,
+            selected=selected_changes,
+        )
+        result.update(update_review)
+        plan.append("components: " + json.dumps(update_review["components"], ensure_ascii=True))
+        plan.append("affected projects: " + json.dumps(update_review["impact"], ensure_ascii=True))
+        apply_args = "".join(f" --select {choice}" for choice in selected_changes or [])
+        apply_args += f" --approve {update_review['approval']} --yes"
+        plan.append(f"apply with --channel {channel}{apply_args}")
+        if args.approve is not None and args.approve != update_review["approval"]:
+            result["errorCode"] = "plan-changed"
+            raise EnvironmentError("Update proposal changed; review a new plan")
+        if update_review["channelChanged"] and not args.plan and args.approve is None:
+            raise EnvironmentError("Changing channel requires --plan, then --approve its digest")
+        if selected_changes is not None and not args.plan and args.approve is None:
+            raise EnvironmentError("Selective updates require --plan, then --approve its digest")
+        if update_review["stale"] and not args.plan:
+            raise EnvironmentError("Release metadata is stale; check online before applying")
+        if selected_changes is not None:
+            catalog, reviewed_registry = select_update_inputs(
+                previous_root, catalog, reviewed_registry, result, store
+            )
     if not _confirmed(args, plan):
         return 0
 
@@ -1123,6 +1188,33 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
             preparation_progress(f"checking-{args.operation}")
         if selection_approval is not None and update_selection_identity(root) != selection_approval:
             raise EnvironmentError("update selection changed; review a new plan")
+        if update_review is not None:
+            refreshed = discover(mirrors, channel, store=store, offline=offline)
+            if frontend_version:
+                refreshed = replace(
+                    refreshed, document={**refreshed.document, "frontend": selected_frontend}
+                )
+            observed = review_update(
+                root,
+                refreshed,
+                variant,
+                mirrors,
+                inputs=update_inputs,
+                base=review_base
+                if selection is not None
+                else custom or refreshed.bases[dependency_variant],
+                base_id=review_base_id
+                if selection is not None
+                else cast("str", custom["id"])
+                if custom is not None
+                else refreshed.channel.base_for(dependency_variant),
+                desktop_version=args.desktop_version,
+                selected=selected_changes,
+                refresh_registry=True,
+            )
+            if observed["stale"] or observed["approval"] != update_review["approval"]:
+                result["errorCode"] = "plan-changed"
+                raise EnvironmentError("Update proposal changed; review a new plan")
         changed_inputs = [
             path
             for path, identity in supplied_inputs.items()
@@ -1297,6 +1389,7 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
                                 if previous_root is not None
                                 else None,
                                 project=root,
+                                reviewed_registry=reviewed_registry,
                                 pack_locks=pack_locks,
                                 prepare_locks=custom_locks if custom is not None else None,
                                 preflight=preflight_workflow if workflow is not None else None,
@@ -1535,6 +1628,8 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
                     workflow_applied = True
                 if args.operation in {"setup", "update", "develop"}:
                     preparation_progress("starting-engine")
+                if update_review is not None:
+                    revalidate()
                 activate(root, journal, revalidate=revalidate)
             except Exception as exc:
                 replace(Journal.read(journal), error=str(exc)).write(journal)
@@ -1568,6 +1663,9 @@ def _repair(args: argparse.Namespace, result: dict[str, object]) -> int:
         raise EnvironmentError("environment store must be absolute")
     select_store(root, store)
     settings = read_bytes(root / "environment.json")
+    approval = update_selection_identity(root)
+    if args.approve is not None and args.approve != approval:
+        raise EnvironmentError("Repair selection changed; review a new plan")
     expected = dict(generation.files)
     base = object_path(store / "bases", generation.base) / "python"
     release = object_path(store / "engines", generation.engine_release)
@@ -1610,7 +1708,15 @@ def _repair(args: argparse.Namespace, result: dict[str, object]) -> int:
         "check target health before activation; retain the drifted tree for diagnosis",
     ]
     plan.extend(library_plan(root, generation.engine_version, python=interpreter(previous)))
-    result.update(current=current, plan=plan, status="planned", store=str(store))
+    result.update(
+        current=current,
+        plan=plan,
+        status="planned",
+        store=str(store),
+        approval=approval,
+        version=generation.engine_version,
+        nextUpdateChannel=json.loads(settings)["channel"],
+    )
     if not _confirmed(args, plan):
         return 0
     with writer_lock(store), writer_lock(root):
@@ -1654,6 +1760,7 @@ def _repair(args: argparse.Namespace, result: dict[str, object]) -> int:
             }
             if set(dict(repaired.files)) - added_pack_metadata != set(expected):
                 raise EnvironmentError("repaired file inventory differs from the retained snapshot")
+            preparation_progress("starting-engine")
             activate(root, journal, revalidate=revalidate)
         except Exception as exc:
             replace(Journal.read(journal), error=str(exc)).write(journal)
@@ -2573,7 +2680,7 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     catalog.add_argument("--gpu", action="append", default=[])
     tools = commands.add_parser("tools", help="acquire the channel's verified native tools ZIP")
     tools.add_argument("--mirror", action="append", required=True)
-    tools.add_argument("--channel", choices=("stable", "nightly"), default="nightly")
+    tools.add_argument("--channel", choices=("stable", "nightly"), default="stable")
     status = commands.add_parser(
         "status", help="read configured environment and observed engine status"
     )
@@ -2630,6 +2737,7 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
         help="approve the reviewed project scope",
     )
     doctor = commands.add_parser("doctor", help="report active snapshot and pack drift")
+    doctor.add_argument("--approve", help="require the reviewed offline repair selection")
     doctor_mode = doctor.add_mutually_exclusive_group()
     doctor_mode.add_argument(
         "--repair", action="store_true", help="rebuild offline from the local store"
@@ -2637,7 +2745,7 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     doctor_mode.add_argument(
         "--sandbox", action="store_true", help="query the selected engine's pack sandbox readiness"
     )
-    doctor_mode.add_argument("--progress", type=Path, help="atomically publish check observations")
+    doctor.add_argument("--progress", type=Path, help="atomically publish check observations")
     setup = commands.add_parser("setup", help="build and activate a first offline snapshot")
     setup.add_argument("--offline", action="store_true", help="use cached published inputs only")
     setup.add_argument(
@@ -2708,6 +2816,13 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     develop.add_argument("--python", type=Path, help="explicit host interpreter override")
     develop.set_defaults(from_scratch=True, engine_release=None, base_id=None)
     update = commands.add_parser("update", help="build and activate a channel's next snapshot")
+    update.add_argument("--approve", help="require the exact reviewed update proposal digest")
+    update.add_argument(
+        "--select", action="append", help="apply only this reviewed choice id; repeat for a subset"
+    )
+    update.add_argument(
+        "--desktop-version", help="running Desktop version, when launched by Desktop"
+    )
     update.add_argument(
         "--selection-approval", help="require the reviewed current selection digest"
     )
@@ -3072,7 +3187,7 @@ def _run(args: argparse.Namespace) -> int:
                     code = _security(args, result)
                 elif args.operation == "doctor":
                     preparation_progress("planning-doctor")
-                    code = _query(args, result)
+                    code = _repair(args, result) if args.repair else _query(args, result)
                     preparation_progress("checked-software", 1, 1)
                 elif args.operation == "cleanup":
                     preparation_progress("planning-cleanup")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
@@ -52,6 +53,18 @@ async def plan(request: web.Request, *, body: JsonBody) -> web.Response:
 async def submit(request: web.Request, *, body: JsonBody) -> web.Response:
     # The graph, policies, and asset consent use their domain decoders at admission.
     return await handle_submit(request, body.value)
+
+
+@routes.post(
+    "/api/project-runs",
+    audience={"frontend"},
+    capability="jobs:submit",
+    body=JsonBody,
+    body_limit=WORKFLOW_BODY_LIMIT,
+)
+async def submit_project(request: web.Request, *, body: JsonBody) -> web.Response:
+    # A separate path keeps an older engine from accepting an unguarded job.
+    return await handle_submit(request, body.value, guarded=True)
 
 
 @routes.post(
@@ -210,6 +223,27 @@ async def events(request: web.Request, *, params: JobRefParams, query: ReplayQue
 async def queue_idle(request: web.Request) -> web.Response:
     queue = request.app[STATE_KEY].queue
     return web.json_response({"idle": not queue.pending() and not queue.running()})
+
+
+@routes.post("/api/queue/update", audience={"supervisor"}, capability="queue:control")
+async def update_lease(request: web.Request) -> web.Response:
+    """Close admission only on an empty queue, with bounded recovery after a lost Home."""
+    state = request.app[STATE_KEY]
+    token = request.headers.get("X-Dinkster-Update-Lease", "")
+    action = request.headers.get("X-Dinkster-Update-Action")
+    if not 32 <= len(token) <= 128 or action not in {"reserve", "release"}:
+        raise invalid_request("Invalid update lease.")
+    now = time.monotonic()
+    lease = state.update_lease
+    if lease and lease[1] > now and lease[0] != token:
+        raise EndpointError(409, "update-pending", "Another restart is pending.")
+    if action == "release":
+        state.update_lease = None
+    elif state.queue.pending() or state.queue.running():
+        raise EndpointError(409, "queue-busy", "Wait for queued and running jobs to finish.")
+    else:
+        state.update_lease = (token, now + 300)
+    return web.json_response({"reserved": state.update_lease is not None})
 
 
 def _publish_queue_state(state: ServerState) -> None:

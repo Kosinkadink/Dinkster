@@ -645,6 +645,13 @@ def test_managed_git_pack_replaces_only_selected_sources_and_rolls_back_exactly(
         assert archives
         for path in archives:
             path.unlink()
+        before_review = len(git_server["requests"])
+        code, review = _run(root, "rollback", "--plan")
+        assert code == 0 and review["restorePlan"]["exact"], review
+        availability = review["restorePlan"]["availability"]
+        assert not availability["availableLocally"]
+        assert any(row["identity"] == first_digest for row in availability["downloadRequired"])
+        assert len(git_server["requests"]) == before_review
         code, restored = _run(root, "rollback", "--yes", timeout=180)
         assert code == 0, restored
         current = root / "builds" / str(restored["current"])
@@ -2081,11 +2088,19 @@ def test_source_engine_ref_update_and_exact_commit_rollback(
         repository = pygit2.Repository(git_server["root"] / "source.git")
         repository.references["refs/heads/engine"].set_target(changed)
         repository.free()
-        shutil.rmtree(
-            object_path(Path(fixture["store"]) / "engines", original_release) / "checkout"
-        )
+        checkout = object_path(Path(fixture["store"]) / "engines", original_release) / "checkout"
+        shutil.rmtree(checkout)
+        before_review = len(git_server["requests"])
+        code, result = _run(root, "rollback", "--plan")
+        assert code == 0 and result["restorePlan"]["exact"], result
+        availability = result["restorePlan"]["availability"]
+        assert not availability["availableLocally"]
+        assert any(row["artifact"] == str(commit) for row in availability["downloadRequired"])
+        assert len(git_server["requests"]) == before_review
+        assert not checkout.exists()
         code, result = _run(root, "rollback", "--yes")
         assert code == 0, result
+        assert len(git_server["requests"]) > before_review
         assert _run(root, "status")[1]["sources"]["engine"]["commit"] == str(commit)
         current = result["current"]
         assert (
@@ -2997,7 +3012,7 @@ def test_catalog_offers_linux_intel_without_vendor_tools(
     from dinkster_supervisor import environment, environment_hardware
 
     mirror, root = tmp_path / "mirror", tmp_path / "prospective"
-    base, _, channel = _mirror(mirror)
+    base, _, channel = _mirror(mirror, target=("linux", "x86_64"))
     base = copy.deepcopy(base)
     base.update(
         variant="linux-intel",
@@ -3017,18 +3032,27 @@ def test_catalog_offers_linux_intel_without_vendor_tools(
     }
     (mirror / "channels/nightly.json").write_bytes(_channel_json(channel, "nightly"))
     pci = tmp_path / "pci"
-    device = pci / "0000:63:00.0"
+    device = pci / "device"
     device.mkdir(parents=True)
     (device / "vendor").write_text("0x8086")
     (device / "class").write_text("0x030000")
     (device / "product_name").write_text("Intel Arc B570")
     (device / "drm/renderD128").mkdir(parents=True)
+
+    # Expose Linux sysfs names without creating colon paths or privileged links.
+    class Device:
+        name = "0000:63:00.0"
+
+        def __truediv__(self, child: str) -> Path:
+            return bound if child == "driver" else device / child
+
+    devices = SimpleNamespace(is_dir=pci.is_dir, iterdir=lambda: iter([Device()]))
     monkeypatch.setattr(environment_hardware, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(environment_hardware.platform, "machine", lambda: "x86_64")
     monkeypatch.setattr(
         environment_hardware,
         "Path",
-        lambda path: pci if path == "/sys/bus/pci/devices" else Path(path),
+        lambda path: devices if path == "/sys/bus/pci/devices" else Path(path),
     )
     runtime = compared_floor
 
@@ -3065,7 +3089,6 @@ def test_catalog_offers_linux_intel_without_vendor_tools(
     for driver in ("xe", "i915"):
         bound = tmp_path / driver
         bound.mkdir()
-        (device / "driver").symlink_to(bound, target_is_directory=True)
         result = catalog()
         assert result["variant"] == "linux-intel", result
         assert result["buildLabel"] == "Intel graphics"
@@ -3079,8 +3102,6 @@ def test_catalog_offers_linux_intel_without_vendor_tools(
         assert result["detectedCards"][0]["pciAddress"] == "0000:63:00.0"
         assert result["detectedCards"][0]["driver"] == compared_floor
         assert result["gpus"] == ["0"]
-        (device / "driver").unlink()
-    (device / "driver").symlink_to(bound, target_is_directory=True)
     runtime = "1.18." + str(int(compared_floor.split(".")[-1]) - 1)
     result = catalog()
     assert [choice["variant"] for choice in result["choices"]] == ["fixture-cpu"]
@@ -3468,6 +3489,7 @@ def test_custom_cli_setup_retains_base_on_update_without_definition(
             overrides = ("--catalog-lock", str(catalog), "--artifacts", str(archives))
         code, updated = _run(root, "update", *overrides, "--yes")
         assert code == 0 and updated["current"] == 2, updated
+        assert updated["impactKnown"] is False and updated["impact"] is None
         assert _run(root, "stop", "--yes")[0] == 0
         first, second = (root / "builds" / str(number) for number in (1, 2))
         assert (second / "base-manifest.json").read_bytes() == (
@@ -3535,6 +3557,7 @@ def test_incompatible_published_dependency_refuses_before_project_mutation(
     if operation == "update":
         _generation(root, 1)
         (root / "current").write_bytes(b"1\n")
+        (root / "store").write_text(str(store) + "\n")
         (root / "environment.json").write_bytes(
             _json(
                 {
@@ -3569,7 +3592,7 @@ def test_incompatible_published_dependency_refuses_before_project_mutation(
         for path in root.rglob("*")
         if path.is_file() and path.name != ".lock"
     } == before
-    assert not (root / "store").exists()
+    assert (root / "store").exists() == (operation == "update")
     assert not list((root / "journal").glob("*.json"))
     assert not (store / "projects.json").exists()
     assert not (tmp_path / "user-data/dinkster/stores.json").exists()
@@ -3911,6 +3934,318 @@ def test_channel_update_refuses_local_generation_before_reading_channel(tmp_path
     assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == before
 
 
+def test_selective_update_activates_only_approved_runtime_and_pack_choices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_library import LibraryClient
+    from dinkster_registry import LockedPack, artifact_digest
+    from dinkster_supervisor.environment_runtime import stop_engine
+    from dinkster_supervisor.environment_state import Generation
+    from dinkster_workers.boundary import PROTOCOL_VERSION
+    from dinkster_workers.pack_lock import PackLock
+    from test_installer import _serve_artifacts, _static_indexes, _static_release, venv_python
+
+    from dinkster.pack_archive import build_pack_archive
+    from dinkster.registries import NamedRegistry, RegistryConfig, read_registry_pack_locks
+    from tests.fixtures.environments import build as publisher
+
+    original_wheel, encode = publisher.wheel, publisher.canonical_json
+    monkeypatch.setattr(
+        publisher, "wheel", lambda *args, **kwargs: original_wheel(*args, **kwargs, pack_tools=True)
+    )
+    monkeypatch.setattr(publisher, "standalone_tree", _workspace_tree)
+
+    def encoded(document):
+        if "workerProtocol" in document:
+            document["workerProtocol"] = PROTOCOL_VERSION
+        return encode(document)
+
+    monkeypatch.setattr(publisher, "canonical_json", encoded)
+    for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
+        monkeypatch.setenv(variable, str(tmp_path / "account"))
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", str(tmp_path / "library"))
+    fixture = publisher.build(tmp_path / "fixture", "fixture-cpu", free_port())
+    root, store = Path(fixture["root"]), Path(fixture["store"])
+    mirror = Path(fixture["mirror"])
+    base = read_channel(mirror / "channels/nightly.json")["base"]["fixture-cpu"]["id"]
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    entries, releases = [], []
+    files: dict[str, bytes] = {}
+    for name in ("alpha", "beta"):
+        for version in ("1.0", "2.0"):
+            source = tmp_path / f"{name}-{version}"
+            source.mkdir()
+            (source / "dinkster-pack.toml").write_text(
+                f'[pack]\nname="{name}"\nversion="{version}"\npublisher="dinkster"\n'
+                f'engine=">=0"\nnamespaces=["{name}"]\n[pack.entry]\nnodes="{name}:NODES"\n'
+            )
+            (source / name).mkdir()
+            (source / name / "__init__.py").write_text(f"NODES = []\nVALUE = {version!r}\n")
+            (source / "pyproject.toml").write_text(
+                f'[project]\nname="{name}"\nversion="{version}"\n'
+            )
+            archive = tmp_path / f"{name}-{version}-py3-none-any.whl"
+            build_pack_archive(source, archive)
+            data = archive.read_bytes()
+            identity = artifact_digest(data)
+            entry = LockedPack(name, version, identity, "dinkster", (name,), "registry:official")
+            (artifacts / f"{identity[7:]}.zip").write_bytes(data)
+            dependency = tmp_path / f"{name}-{version}.pack-lock.json"
+            PackLock(name, "fixture-cpu", ">=3.12", (), (), ()).write(dependency)
+            lock = dependency.read_bytes()
+            lock_url = "locks/" + artifact_digest(lock).replace(":", "/") + ".json"
+            release = {
+                **_static_release(entry, data),
+                "engine": ">=0",
+                "installLocks": {
+                    "fixture-cpu": {
+                        "baseId": base,
+                        "artifactDigest": identity,
+                        "digest": artifact_digest(lock),
+                        "size": len(lock),
+                        "url": lock_url,
+                    }
+                },
+            }
+            releases.append(release)
+            files["/static/" + lock_url] = lock
+            files["/static/" + release["wheels"][0]["url"]] = data
+            if version == "1.0":
+                entries.append(entry)
+    files.update(_static_indexes(releases))
+    requests: list[tuple[str, str | None]] = []
+    server = _serve_artifacts(files, requests)
+    root.mkdir()
+    (root / "registries.toml").write_text(
+        f'[registries.official]\nendpoint="http://127.0.0.1:{server.server_port}"\ndefault=true\n'
+    )
+    initial = tmp_path / "initial.lock"
+    initial.write_text(Lockfile.of(entries).record_json())
+    setup = fixture["commands"]["setup"]
+    try:
+        dependencies = []
+        registry = NamedRegistry("official", f"http://127.0.0.1:{server.server_port}", default=True)
+        for lock in read_registry_pack_locks(
+            RegistryConfig((registry,)), Lockfile.of(entries), variant="fixture-cpu", base_id=base
+        ):
+            path = tmp_path / f"{lock.execution_id}.initial-lock.json"
+            lock.write(path)
+            dependencies.extend(["--pack-lock", str(path)])
+        code, installed = _run(
+            root,
+            *setup[setup.index("setup") : -1],
+            "--catalog-lock",
+            str(initial),
+            "--artifacts",
+            str(artifacts),
+            *dependencies,
+        )
+        assert code == 0, installed
+        stop_engine(root, "main")
+        with LibraryClient(tmp_path / "library") as helper:
+            helper.call("projects.list")
+        original = Generation.read(root / "builds/1/build.json")
+        channel = mirror / "channels/nightly.json"
+        channel.write_bytes(Path(fixture["updatedChannel"]).read_bytes())
+        before = {path: content_digest(path) for path in store.rglob("*") if path.is_file()}
+        requests.clear()
+        code, all_updates = _run(root, "update", "--plan")
+        assert code == 0, all_updates
+        assert all_updates["availableChangeCount"] == 3, [
+            row.get("couplingReason") for row in all_updates["components"] if row["kind"] == "pack"
+        ]
+        assert all_updates["selected"] == ["pack:alpha", "pack:beta", "runtime"]
+        assert not any(path.endswith(".whl") for path, _ in requests)
+        assert before == {path: content_digest(path) for path in store.rglob("*") if path.is_file()}
+        beta = next(row for row in releases if row["name"] == "beta" and row["version"] == "2.0")
+        beta["engine"] = ">=2.0"
+        files.update(_static_indexes(releases))
+        code, coupled = _run(root, "update", "--plan")
+        assert code == 0 and coupled["availableChangeCount"] == 2, coupled
+        beta_component = next(row for row in coupled["components"] if row["name"] == "beta")
+        assert beta_component["choiceId"] == "runtime"
+        code, refused = _run(root, "update", "--select", "pack:beta", "--plan")
+        assert code == 1, refused
+        beta["engine"] = ">=0"
+        files.update(_static_indexes(releases))
+        code, selected = _run(root, "update", "--select", "pack:alpha", "--plan")
+        assert code == 0, selected
+        assert selected["selectedChangeCount"] == 1 and selected["restartRequired"]
+        assert selected["approval"] != all_updates["approval"]
+        assert selected["engineRelease"] == original.engine_release
+        assert selected["plan"][0].startswith("update engine 1.0 ")
+        assert not any(line.startswith("artifact payload size ") for line in selected["plan"])
+        assert not any(path.endswith(".whl") for path, _ in requests)
+        assert before == {path: content_digest(path) for path in store.rglob("*") if path.is_file()}
+        assert selected["impact"]["projects"]
+        for choices in (("pack:alpha", "pack:alpha"), ("tools",), ("pack:missing",)):
+            arguments = [argument for choice in choices for argument in ("--select", choice)]
+            code, refused = _run(root, "update", *arguments, "--plan")
+            assert code == 1 and "distinct available" in refused["error"], refused
+        code, refused = _run(
+            root, "update", "--select", "pack:beta", "--approve", selected["approval"], "--yes"
+        )
+        assert code == 1 and refused["errorCode"] == "plan-changed", refused
+        code, applied = _run(
+            root, "update", "--select", "pack:alpha", "--approve", selected["approval"], "--yes"
+        )
+        assert code == 0, {key: applied.get(key) for key in ("error", "errorCode", "status")}
+        active = root / "builds" / str(applied["current"])
+        assert Generation.read(active / "build.json").engine_release == original.engine_release
+        assert {
+            entry.pack: entry.version
+            for entry in Lockfile.from_record_json((active / "dinkster.lock").read_text()).packs
+        } == {"alpha": "2.0", "beta": "1.0"}
+        pack_only = active
+        code, runtime = _run(root, "update", "--select", "runtime", "--plan")
+        assert code == 0 and runtime["availableChangeCount"] == 2, runtime
+        code, applied = _run(
+            root, "update", "--select", "runtime", "--approve", runtime["approval"], "--yes"
+        )
+        assert code == 0, {key: applied.get(key) for key in ("error", "errorCode", "status")}
+        active = root / "builds" / str(applied["current"])
+        assert Generation.read(active / "build.json").engine_version == "2.0"
+        assert {
+            entry.pack: entry.version
+            for entry in Lockfile.from_record_json((active / "dinkster.lock").read_text()).packs
+        } == {"alpha": "2.0", "beta": "1.0"}
+        for snapshot in (pack_only, active):
+            observed = subprocess.run(
+                [
+                    str(venv_python(snapshot / "inference/shared-inference")),
+                    "-I",
+                    "-c",
+                    "import alpha, beta; print(alpha.VALUE, beta.VALUE)",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            assert observed.stdout.strip() == "2.0 1.0"
+        code, last = _run(root, "update", "--plan")
+        assert code == 0 and last["availableChangeCount"] == 1, last
+        assert last["selected"] == ["pack:beta"]
+        # A changed dependency binding invalidates approval before activation.
+        beta = next(row for row in releases if row["name"] == "beta" and row["version"] == "2.0")
+        beta["installLocks"]["fixture-cpu"]["baseId"] = "sha256:" + "0" * 64
+        files.update(_static_indexes(releases))
+        code, refused = _run(root, "update", "--approve", last["approval"], "--yes")
+        assert code == 1, refused
+        assert (root / "current").read_text().strip() == str(applied["current"])
+    finally:
+        stop_engine(root, "main")
+        server.shutdown()
+        server.server_close()
+
+
+def test_channel_switch_requires_exact_review_and_preserves_selection_on_changed_feed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_library import LibraryClient
+    from dinkster_supervisor.environment_runtime import stop_engine
+
+    from tests.fixtures.environments.build import build
+
+    for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
+        monkeypatch.setenv(variable, str(tmp_path / "account"))
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", str(tmp_path / "library"))
+    fixture = build(tmp_path / "fixture", "fixture-cpu", free_port())
+    mirror = Path(fixture["mirror"])
+    nightly = read_channel(mirror / "channels/nightly.json")
+    label = "2026-12-25-0.0.19-" + "a" * 8
+    release = "https://example.invalid/tools/" + label
+    nightly["tools"] = {
+        "manifest": release + "/tools-manifest.json",
+        "release": release,
+        "label": label,
+        "sha256": "a" * 64,
+    }
+    (mirror / "channels/nightly.json").write_bytes(_channel_json(nightly))
+    stable = {**nightly, "channel": "stable"}
+    (mirror / "channels/stable.json").write_bytes(_channel_json(stable, "stable"))
+    root = tmp_path / "installation"
+    code, installed = _run(
+        root,
+        "setup",
+        "--channel",
+        "stable",
+        "--mirror",
+        str(mirror),
+        "--variant",
+        "fixture-cpu",
+        "--data",
+        str(tmp_path / "store"),
+        "--port",
+        str(free_port()),
+        "--yes",
+    )
+    assert code == 0, installed
+    try:
+        stop_engine(root, "main")
+        with LibraryClient(tmp_path / "library") as helper:
+            helper.call("projects.list")
+        before = (root / "environment.json").read_bytes()
+        code, refused = _run(root, "update", "--channel", "nightly", "--yes")
+        assert code == 1 and "--approve" in refused["error"], refused
+        code, preview = _run(root, "update", "--channel", "nightly", "--plan")
+        assert code == 0, preview
+        assert preview["sourceChannel"] == "stable" and preview["channelChanged"]
+        assert not preview["stale"]
+        assert preview["downloadBytes"] is None
+        assert preview["channelReference"] == {
+            "channel": "nightly",
+            "mirrors": [str(mirror)],
+            "path": "channels/nightly.json",
+            "sha256": hashlib.sha256((mirror / "channels/nightly.json").read_bytes()).hexdigest(),
+        }
+        tools_offer = next(row for row in preview["components"] if row["kind"] == "tools")
+        assert tools_offer["target"]["digest"] == "a" * 64
+        assert tools_offer["reference"] == nightly["tools"]
+        assert tools_offer["current"] is None and not tools_offer["currentVerified"]
+        assert not tools_offer["changed"] and not tools_offer["inScope"]
+        assert [(p["id"], p["fallback"]) for p in preview["impact"]["projects"]] == [
+            ("default", True)
+        ]
+        with LibraryClient(tmp_path / "library") as helper:
+            helper.call("projects.patch", id="default", revision=1, patch={"name": "Film"})
+        code, refused = _run(
+            root, "update", "--channel", "nightly", "--approve", preview["approval"], "--yes"
+        )
+        assert code == 1 and refused["errorCode"] == "plan-changed", refused
+        code, preview = _run(root, "update", "--channel", "nightly", "--plan")
+        assert code == 0 and preview["impact"]["projects"][0]["name"] == "Film", preview
+        changed = {**nightly, "minimumDesktopVersion": "99.0.0"}
+        (mirror / "channels/nightly.json").write_bytes(_channel_json(changed))
+        code, refused_desktop = _run(
+            root, "update", "--channel", "nightly", "--desktop-version", "0.2.9", "--plan"
+        )
+        assert code == 1 and "Desktop 99.0.0" in refused_desktop["error"], refused_desktop
+        code, refused = _run(
+            root, "update", "--channel", "nightly", "--approve", preview["approval"], "--yes"
+        )
+        assert code == 1 and refused["errorCode"] == "plan-changed", refused
+        assert (root / "current").read_text().strip() == "1"
+        assert (root / "environment.json").read_bytes() == before
+        (mirror / "channels/nightly.json").write_bytes(_channel_json(nightly))
+        code, applied = _run(
+            root, "update", "--channel", "nightly", "--approve", preview["approval"], "--yes"
+        )
+        assert code == 0 and applied["status"] == "applied", applied
+        assert json.loads((root / "environment.json").read_bytes())["channel"] == "nightly"
+        code, reverse = _run(root, "update", "--channel", "stable", "--plan")
+        assert code == 0 and reverse["sourceChannel"] == "nightly", reverse
+        code, restored = _run(
+            root, "update", "--channel", "stable", "--approve", reverse["approval"], "--yes"
+        )
+        assert code == 0 and restored["status"] == "applied", restored
+        assert json.loads((root / "environment.json").read_bytes())["channel"] == "stable"
+    finally:
+        stop_engine(root, "main")
+
+
 def test_from_scratch_plan_never_reads_release_hosts_or_creates_root(tmp_path: Path):
     root = tmp_path / "prospective"
     source = Path(__file__).resolve().parents[1]
@@ -4103,6 +4438,7 @@ def test_project_selection_preflights_without_running_or_inventing_a_run(
         (root / "environment.json").write_text(json.dumps(settings))
         (root / "environment-id").write_text(identity + "\n")
     source, target = roots
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "machine-a"))
     for operation in ("project-get", "project-check"):
         code, read = _run(source, operation, "film")
         assert code == 0, read
@@ -4112,35 +4448,41 @@ def test_project_selection_preflights_without_running_or_inventing_a_run(
     assert code == 0 and plan["project"] == original and plan["status"] == "planned", plan
     code, selected = _run(source, "project-select", "film", "--revision", "1", "--yes")
     assert code == 0 and selected["status"] == "applied", selected
-    project = selected["project"]
-    assert project["environment"] == {"id": "a" * 32, "lastSnapshot": None, "lastRunAt": None}
+    assert selected["project"] == original
+    assert selected["preferredEnvironmentId"] == "a" * 32
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "machine-b"))
+    assert _run(target, "project-get", "film")[1]["preferredEnvironmentId"] is None
     with LibraryClient(library) as helper:
         project = helper.call(
             "projects.patch",
             id="film",
-            revision=2,
-            patch={"environment": {"lastSnapshot": "7", "lastRunAt": "2026-11-19T20:00:00Z"}},
+            revision=1,
+            patch={
+                "name": "Edited on B",
+                "environment": {
+                    "id": "a" * 32,
+                    "lastSnapshot": "7",
+                    "lastRunAt": "2026-11-19T20:00:00Z",
+                },
+            },
         )["project"]
-    assert (
-        _run(source, "project-select", "film", "--revision", "3", "--yes")[1]["project"] == project
-    )
-    assert _run(target, "project-check", "film")[0] == 1
-    assert _run(target, "project-select", "film", "--revision", "1", "--yes")[0] == 1
-    code, planned = _run(target, "project-select", "film", "--revision", "3", "--plan")
-    assert code == 0 and planned["project"] == project, planned
-    code, moved = _run(target, "project-select", "film", "--revision", "3", "--yes")
-    assert code == 0, moved
-    assert moved["project"]["environment"] == {
-        "id": "b" * 32,
-        "lastSnapshot": None,
-        "lastRunAt": None,
-    }
-    assert _run(source, "project-check", "film")[0] == 1
     assert _run(target, "project-check", "film")[0] == 0
+    assert _run(target, "project-select", "film", "--revision", "1", "--yes")[0] == 1
+    code, planned = _run(target, "project-select", "film", "--revision", "2", "--plan")
+    assert code == 0 and planned["project"] == project, planned
+    assert planned["preferredEnvironmentId"] is None
+    code, moved = _run(target, "project-select", "film", "--revision", "2", "--yes")
+    assert code == 0, moved
+    assert moved["project"] == project
+    for machine, root in (("a", source), ("b", target)):
+        monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / f"machine-{machine}"))
+        code, checked = _run(root, "project-check", "film")
+        assert code == 0 and checked["project"] == project
+        assert checked["preferredEnvironmentId"] == machine * 32
     assert _run(target, "project-get", "missing")[0] == 1
     with LibraryClient(library) as helper:
         assert helper.call("projects.get", id="other")["project"] == other
-        helper.call("projects.delete", id="film", revision=4)
+        helper.call("projects.delete", id="film", revision=2)
     assert _run(target, "project-get", "film")[0] == 1
     settings = target / "environment.json"
     settings_before = settings.read_bytes()
@@ -4608,6 +4950,10 @@ def test_confirmed_offline_setup_update_rollback_and_busy_refusal(
     # Software-state comparisons must not read the live library's Windows byte lock.
     library = tmp_path / "library"
     monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", str(library))
+    from dinkster_library import LibraryClient
+
+    with LibraryClient(library) as helper:
+        helper.call("projects.list")
     base = json.loads(Path(fixture["baseManifest"]).read_bytes())
     base_id = base["id"][7:]
     port = free_port()
@@ -4836,6 +5182,8 @@ environment.main()
                     reviewed.channel.engine_release,
                     "--base-id",
                     base["id"],
+                    "--approve",
+                    selection_plan["approval"],
                     "--yes",
                 )
                 with pytest.raises(TimeoutError):
@@ -5706,6 +6054,7 @@ def test_inference_requests_report_oldest_containing_release(
         if operation == "update":
             _generation(root, 1)
             (root / "current").write_text("1\n")
+            (root / "store").write_text(str(tmp_path / "dinkster-data") + "\n")
             (root / "environment.json").write_text(
                 json.dumps(
                     {

@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import os
 import re
 import shutil
 import socket
@@ -28,15 +29,12 @@ from .environment_hardware import (
 from .environment_progress import PreparationCancelled
 from .environment_removal import removal_facts, remove_installation
 from .environment_state import (
-    Generation,
     Journal,
     content_digest,
     dinkster_home,
     library_engine,
-    read_current,
     read_document,
     shared_library,
-    update_selection_identity,
 )
 from .home_context import installation_context, resolve_installation_root
 from .home_sources import development_arguments, move_facts, refusal
@@ -70,6 +68,7 @@ async def environment_command(root: Path, *arguments: str) -> dict[str, object]:
     command = [
         sys.executable,
         "-I",
+        "-B",
         "-m",
         "dinkster_supervisor.environment",
         "--root",
@@ -81,7 +80,13 @@ async def environment_command(root: Path, *arguments: str) -> dict[str, object]:
     launching = asyncio.create_task(
         asyncio.create_subprocess_exec(
             *command,
-            *(("--mirror", RELEASE_MIRROR) if arguments[0] in {"setup", "update"} else ()),
+            *(("--mirror", RELEASE_MIRROR) if arguments[0] == "setup" else ()),
+            *(
+                ("--desktop-version", desktop)
+                if arguments[0] == "update"
+                and (desktop := os.environ.get("DINKSTER_DESKTOP_VERSION"))
+                else ()
+            ),
             "--json",
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
@@ -263,44 +268,6 @@ def setup_facts(
     return facts
 
 
-def update_facts(root: Path) -> dict[str, object]:
-    if (context := installation_context(root)) is not None:
-        facts = cast("dict[str, object]", context.call(root, "update-facts"))
-        facts["root"] = str(root)
-        return facts
-    identity = update_selection_identity(root)
-    current = read_current(root)
-    recorded = Generation.read(root / "builds" / str(current) / "build.json")
-    if recorded.number != current or recorded.source == "local":
-        raise SetupRefused("update-unavailable", "This selection cannot use a channel update.")
-    settings = read_document(root / "environment.json")
-    channel, variant = settings.get("channel"), settings.get("variant")
-    if (
-        not isinstance(channel, str)
-        or channel not in {"stable", "nightly"}
-        or not isinstance(variant, str)
-    ):
-        raise SetupRefused("update-unavailable", "The installation selection is unreadable.")
-    catalog = discover((RELEASE_MIRROR,), channel)
-    if variant not in catalog.bases:
-        raise SetupRefused("update-unavailable", "The channel does not offer this build.")
-    if identity != update_selection_identity(root):
-        raise SetupRefused("plan-changed", "The installation changed. Review a new plan.")
-    return {
-        "operation": "update",
-        "root": str(root),
-        "current": current,
-        "selectionApproval": identity,
-        "channel": channel,
-        "variant": variant,
-        "engineRelease": catalog.channel.engine_release,
-        "baseId": catalog.channel.base_for(variant),
-        "version": catalog.engine["version"],
-        "gpus": [],
-        "refusal": None,
-    }
-
-
 def restore_facts(root: Path, entry: int) -> dict[str, object]:
     from .environment_restore_plan import plan_restore
 
@@ -438,18 +405,37 @@ class SetupJobs:
             del self._pack_identities[oldest]
         return facts
 
-    async def plan_update(self, root: Path) -> dict[str, object]:
+    async def plan_update(
+        self, root: Path, channel: str | None = None, selected: list[str] | None = None
+    ) -> dict[str, object]:
+        if selected is not None and not selected:
+            raise SetupRefused("empty-selection", "Select at least one update choice.")
         if not root.is_absolute() or self._installations is None:
             raise SetupRefused("unknown-installation", "Choose a registered installation.")
         root = await asyncio.to_thread(resolve_installation_root, root)
         if root not in await asyncio.to_thread(self._installations):
             raise SetupRefused("unknown-installation", "Choose a registered installation.")
-        if self.busy and self._running_plan is not None:
-            if self._running_plan.get("operation") == "update" and self._running_plan[
-                "root"
-            ] == str(root):
-                return self._running_plan
-        facts = await asyncio.to_thread(update_facts, root)
+        running = self._running_plan
+        if (
+            self.busy
+            and running is not None
+            and running.get("operation") == "update"
+            and running["root"] == str(root)
+        ):
+            if (channel or running["sourceChannel"]) != running["channel"]:
+                raise SetupRefused("setup-active", "An update for another channel is running.")
+            if selected is not None and sorted(selected) != running.get("selected"):
+                raise SetupRefused("setup-active", "An update with another selection is running.")
+            return running
+        facts = await self._plan_command(
+            root,
+            "update",
+            *(("--channel", channel) if channel is not None else ()),
+            *(argument for choice in selected or () for argument in ("--select", choice)),
+        )
+        if selected is not None:
+            facts["explicitSelection"] = selected
+        facts["root"] = str(root)
         plan_id = uuid4().hex
         facts["id"] = plan_id
         self._plans[plan_id] = facts
@@ -500,7 +486,7 @@ class SetupJobs:
                 if operation == "development" and facts.get("approval") != previous.get("approval"):
                     facts["refusal"] = {"code": "plan-changed"}
                     raise SetupRefused("plan-changed", "Review changed source inputs.", plan=facts)
-            elif operation in {"check", "cleanup"}:
+            elif operation in {"check", "cleanup", "repair"}:
                 facts = await self.plan_maintenance(
                     Path(cast("str", previous["root"])), operation=operation
                 )
@@ -508,6 +494,8 @@ class SetupJobs:
                     raise SetupRefused(
                         "plan-changed", "The installation target changed. Review a new plan."
                     )
+                if operation == "repair" and facts["approval"] != previous["approval"]:
+                    raise SetupRefused("plan-changed", "Review the changed repair selection.")
             elif operation == "restore":
                 root = Path(cast("str", previous["root"]))
                 if self._installations is None or root not in await asyncio.to_thread(
@@ -523,7 +511,16 @@ class SetupJobs:
                     )
                 facts = previous
             elif operation == "update":
-                facts = await self.plan_update(Path(cast("str", previous["root"])))
+                try:
+                    facts = await self.plan_update(
+                        Path(cast("str", previous["root"])),
+                        cast("str", previous["channel"]),
+                        cast("list[str] | None", previous.get("explicitSelection")),
+                    )
+                except SetupRefused as exc:
+                    raise SetupRefused("plan-changed", "Review a fresh update proposal.") from exc
+                if facts["stale"] or facts["approval"] != previous["approval"]:
+                    raise SetupRefused("plan-changed", "Review a fresh update proposal.")
             else:
                 facts = await self.plan(
                     Path(cast("str", previous["root"])),
@@ -538,7 +535,8 @@ class SetupJobs:
                 refusal = cast("dict[str, str]", refusal)
                 raise SetupRefused(refusal["code"], refusal["message"])
             if (
-                operation not in {"restore", "check", "cleanup", "move", "development", "remove"}
+                operation
+                not in {"restore", "check", "cleanup", "repair", "move", "development", "remove"}
                 and facts["variant"] is None
             ):
                 raise SetupRefused("build-not-chosen", "Choose a build before starting setup.")
@@ -546,6 +544,7 @@ class SetupJobs:
                 "restore",
                 "check",
                 "cleanup",
+                "repair",
                 "move",
                 "development",
                 "remove",
@@ -664,6 +663,9 @@ class SetupJobs:
             raise SetupRefused("unknown-installation", "Choose a registered installation.")
         plan_id = uuid4().hex
         facts: dict[str, object] = {"id": plan_id, "operation": operation, "root": str(root)}
+        if operation == "repair":
+            facts.update(await self._plan_command(root, "doctor", "--repair"))
+            facts["operation"] = operation
         self._plans[plan_id] = facts
         self._pack_identities[plan_id] = None
         while len(self._plans) > 16:
@@ -737,6 +739,8 @@ class SetupJobs:
                 arguments = ["doctor"]
             elif operation == "cleanup":
                 arguments = ["cleanup"]
+            elif operation == "repair":
+                arguments = ["doctor", "--repair", "--approve", cast("str", plan["approval"])]
             elif operation == "restore":
                 arguments = [
                     "restore",
@@ -746,7 +750,15 @@ class SetupJobs:
                 ]
             else:
                 if operation == "update":
-                    assignments = ["--selection-approval", cast("str", plan["selectionApproval"])]
+                    assignments = [
+                        "--approve",
+                        cast("str", plan["approval"]),
+                        *(
+                            argument
+                            for choice in cast("list[str]", plan.get("explicitSelection") or [])
+                            for argument in ("--select", choice)
+                        ),
+                    ]
                 elif context is not None:
                     port = cast("int", await asyncio.to_thread(context.call, root, "port"))
                     assignments = ["--port", str(port)]
@@ -761,10 +773,16 @@ class SetupJobs:
                     cast("str", plan["channel"]),
                     "--variant",
                     cast("str", plan["variant"]),
-                    "--engine-release",
-                    cast("str", plan["engineRelease"]),
-                    "--base-id",
-                    cast("str", plan["baseId"]),
+                    *(
+                        (
+                            "--engine-release",
+                            cast("str", plan["engineRelease"]),
+                            "--base-id",
+                            cast("str", plan["baseId"]),
+                        )
+                        if operation == "setup"
+                        else ()
+                    ),
                     *(("--pack-estimate-identity", pack_identity) if pack_identity else ()),
                     *assignments,
                     *(
@@ -842,7 +860,7 @@ class SetupJobs:
                 if operation == "move" and self._moved is not None:
                     await self._moved(Path(cast("str", job["root"])), root)
                 if (
-                    job["operation"] in {"update", "restore", "development"}
+                    job["operation"] in {"update", "restore", "repair", "development"}
                     and self._updated is not None
                 ):
                     await self._updated(root)

@@ -8,10 +8,12 @@ interoperate with hashes the existing ecosystem already computed.
 
 from __future__ import annotations
 
+import mmap
+import os
 import re
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, BinaryIO
 
 from dinkster_store.primitives import open_read
 
@@ -59,6 +61,22 @@ def new_hasher() -> blake3:
     """A fresh incremental hasher for streaming digest computation (vault
     ingest, resumable scans). Same lazy-import posture as digest_file."""
     return _blake3()()
+
+
+def digest_open_file(handle: BinaryIO) -> str:
+    """Digest everything behind an open descriptor in one mapped pass shared by every core.
+
+    Going through the descriptor keeps the digest bound to the file the caller
+    holds open, whatever its path names by now. Streamed updates of a mebibyte
+    hash on one core, and splitting each of them over the cores is slower than
+    that; one pass over the whole file is several times faster. The caller owns
+    the file: truncating a mapped file from elsewhere faults the reader."""
+    blake3 = _blake3()
+    hasher = blake3(max_threads=blake3.AUTO)
+    if os.fstat(handle.fileno()).st_size:
+        with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as view:
+            hasher.update(view)
+    return DIGEST_PREFIX + hasher.hexdigest()
 
 
 def digest_bytes(data: bytes) -> str:

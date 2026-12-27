@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import secrets
 import socket
 import sys
 from pathlib import Path
@@ -8,6 +9,7 @@ from pathlib import Path
 import aiohttp
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from dinkster_supervisor.environment_state import write_document
 from dinkster_supervisor.home import Home, OpenTarget, create_home_app
 
 from tests.async_scenarios import run_scenario
@@ -92,6 +94,9 @@ def test_engine_failure_remains_in_public_log_after_status_polling(tmp_path: Pat
         runtime = tmp_path / "runtime" / "1"
         runtime.mkdir(parents=True)
         log_path = runtime / "main.log"
+        token = secrets.token_urlsafe(32)
+        token_file = tmp_path / "shutdown.json"
+        write_document(token_file, {"instance": "log-test", "shutdownToken": token})
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
             port = reservation.getsockname()[1]
@@ -104,7 +109,8 @@ def test_engine_failure_remains_in_public_log_after_status_polling(tmp_path: Pat
                 "--port",
                 str(port),
                 "--instance=log-test",
-                "--shutdown-token=log-test-token",
+                "--shutdown-token-file",
+                str(token_file),
                 "--",
                 sys.executable,
                 "-c",
@@ -142,7 +148,7 @@ def test_engine_failure_remains_in_public_log_after_status_polling(tmp_path: Pat
                         url + "/supervisor/shutdown",
                         headers={
                             "X-Dinkster-Instance": "log-test",
-                            "X-Dinkster-Shutdown-Token": "log-test-token",
+                            "X-Dinkster-Shutdown-Token": token,
                         },
                     ) as response:
                         assert response.status == 200

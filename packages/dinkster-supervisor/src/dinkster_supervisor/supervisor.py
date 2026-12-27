@@ -316,6 +316,7 @@ class EngineLink:
     ({"done": int, "total": int, "phase"?: str}); None once (or while)
     the engine reports no in-flight composition."""
     reason: dict[str, str] | None = None
+    update_lease: tuple[str, float] | None = None
 
     def status_wire(self) -> dict[str, object]:
         wire: dict[str, object] = {"protocol": PROTOCOL_VERSION, "state": self.state}
@@ -642,6 +643,9 @@ async def _status(request: web.Request, project: str | None) -> dict[str, object
 
 
 async def _restart_engine(request: web.Request) -> dict[str, object]:
+    lease = request.app[LINK_KEY].update_lease
+    if lease and time.monotonic() < lease[1]:
+        raise EndpointError(409, "update-pending", "Desktop is preparing to restart.")
     restart = request.app[RESTART_KEY]
     if restart is None:
         raise EndpointError(
@@ -685,13 +689,30 @@ async def _proxy_to_engine(
     link = request.app[LINK_KEY]
     if link.state != "ready":
         return _not_ready(link)
+    if request.method == "POST" and request.path == "/api/queue/update":
+        if SHUTDOWN_TOKEN_KEY not in request.app or _shutdown_token(request) is not None:
+            return web.json_response({"error": "not-owner"}, status=403)
+        token = request.headers.get("X-Dinkster-Update-Lease", "")
+        action = request.headers.get("X-Dinkster-Update-Action")
+        now = time.monotonic()
+        if (
+            not link.instance
+            or request.headers.get("X-Dinkster-Update-Engine") != link.instance
+            or not 32 <= len(token) <= 128
+            or action not in {"reserve", "release"}
+            or (link.update_lease and link.update_lease[1] > now and link.update_lease[0] != token)
+        ):
+            return web.json_response({"error": "update-conflict"}, status=409)
+        link.update_lease = (token, now + 300) if action == "reserve" else None
     if request.headers.get("Upgrade", "").lower() == "websocket":
         return await _proxy_ws(request, link, origin=origin)
 
     session = request.app[SESSION_KEY]
     url = link.base_url + str(request.rel_url)
     headers = {
-        name: value for name, value in request.headers.items() if name.lower() not in _HOP_BY_HOP
+        name: value
+        for name, value in request.headers.items()
+        if name.lower() not in _HOP_BY_HOP and name.lower() != "x-dinkster-shutdown-token"
     }
     if origin is not None:
         headers = {name: value for name, value in headers.items() if name.lower() != "origin"}
@@ -985,8 +1006,9 @@ def main() -> None:
         help="opaque launcher identifier echoed by /supervisor/status",
     )
     parser.add_argument(
-        "--shutdown-token",
-        help="opaque token required with the matching instance to stop this supervisor",
+        "--shutdown-token-file",
+        type=Path,
+        help="private runtime JSON containing instance and shutdownToken; requires --instance",
     )
     parser.add_argument(
         "--process-state",
@@ -1046,8 +1068,24 @@ def main() -> None:
         command = [sys.executable, "-m", "dinkster.serve"]
 
     from .environment_listener import PublicListener, read_runtime_offline
-    from .environment_state import read_document
+    from .environment_state import EnvironmentError, read_document
     from .security.origins import listener_origins
+
+    shutdown_token = None
+    if args.shutdown_token_file is not None:
+        try:
+            record = read_document(args.shutdown_token_file)
+        except EnvironmentError:
+            parser.error("cannot read shutdown token file")
+        token = record.get("shutdownToken")
+        if (
+            not args.instance
+            or record.get("instance") != args.instance
+            or not isinstance(token, str)
+            or not token
+        ):
+            parser.error("shutdown token file must contain a token for the matching instance")
+        shutdown_token = token
 
     runtime_offline = (
         read_runtime_offline(
@@ -1085,7 +1123,7 @@ def main() -> None:
             else args.allow_host,
             allow_origins=public_listener.allowed_origins if public_listener else args.allow_origin,
             instance=args.instance,
-            shutdown_token=args.shutdown_token,
+            shutdown_token=shutdown_token,
             shutdown=stopped.set,
             validate_origins=public_listener is not None,
             runtime_offline=runtime_offline,

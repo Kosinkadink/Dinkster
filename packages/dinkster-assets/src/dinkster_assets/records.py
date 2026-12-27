@@ -1373,8 +1373,13 @@ class LibraryStore:
         data: bytes | Path | AssetRef,
         *,
         mount: tuple[str, str] | None = None,
+        expected_size: int | None = None,
     ) -> bool:
-        """Grant verified opaque bytes without claiming a media kind or adoption."""
+        """Grant verified opaque bytes without claiming a media kind or adoption.
+
+        ``expected_size`` is a further condition on the bytes this call verifies,
+        compared on the handle that proved their digest. It never stands in for
+        that proof or for the measured size."""
         digest = require_digest(digest)
         if isinstance(data, AssetRef):
             if data.digest != digest:
@@ -1388,6 +1393,8 @@ class LibraryStore:
             if digest_bytes(data) != digest:
                 raise AssetError("asset grant digest does not match supplied bytes")
             size = len(data)
+        if expected_size is not None and size != expected_size:
+            raise AssetError("asset grant bytes do not have the expected size")
         grant = MediaGrant(scope, digest, "asset/file", "application/octet-stream", "bin", size)
         return self._persist_grant_result(grant, source=json.dumps(mount) if mount else "")[1]
 

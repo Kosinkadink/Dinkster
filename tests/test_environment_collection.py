@@ -522,7 +522,8 @@ def test_supervisor_stop_proves_blocked_import_worker_exit_before_collection(
     def no_periodic_maintenance(command, **kwargs):
         if "dinkster_supervisor.supervisor" not in command:
             return launch(command, **kwargs)
-        return launch([command[0], "-c", script, *command[3:]], **kwargs)
+        command[command.index("-m") : command.index("-m") + 2] = ["-c", script]
+        return launch(command, **kwargs)
 
     monkeypatch.setattr(runtime.subprocess, "Popen", no_periodic_maintenance)
     protected = {
@@ -733,7 +734,8 @@ def test_failed_owned_family_cleanup_cannot_make_generation_collectible(
     def launch(command, **kwargs):
         if "dinkster_supervisor.supervisor" not in command:
             return original(command, **kwargs)
-        process = original([command[0], "-c", script, *command[3:]], **kwargs)
+        command[command.index("-m") : command.index("-m") + 2] = ["-c", script]
+        process = original(command, **kwargs)
         processes.append(process)
         return process
 
@@ -1493,7 +1495,7 @@ def test_generation_cleanup_retry_recovers_without_shared_store_cleanup(
         original = collection.shutil.rmtree
 
         def refuse(path, *args, **kwargs):
-            if Path(path).is_relative_to(root / ".garbage"):
+            if Path(path).is_relative_to(collection.filesystem_path(root / ".garbage")):
                 raise PermissionError("fixture Windows sharing violation")
             return original(path, *args, **kwargs)
 
@@ -2192,7 +2194,7 @@ if sys.argv[3] == 'quarantine':
 else:
     original = c.shutil.rmtree
     def stop(path, *args, **kwargs):
-        if path.is_relative_to(store): os._exit(73)
+        if path.is_relative_to(c.filesystem_path(store)): os._exit(73)
         return original(path, *args, **kwargs)
     c.shutil.rmtree = stop
 sys.argv = ['dinkster-env', '--root', sys.argv[1], 'gc', '--yes', '--json']

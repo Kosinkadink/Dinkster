@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
 from collections.abc import Mapping
 from fractions import Fraction
 from pathlib import Path
@@ -197,7 +198,8 @@ def test_preview_and_thumbnail_cache_hits_skip_rehash_and_detect_tamper(
     assert hash_calls == 1
     second_thumb = file_thumbnail(img_path, img_digest, 128)
     assert second_thumb == first_thumb
-    assert hash_calls == 1
+    # Windows ctime is creation time, so a hit must reverify the current bytes.
+    assert hash_calls == (2 if os.name == "nt" else 1)
 
     vid_path = tmp_path / "sample.mp4"
     vid_bytes = _make_sample_mp4()
@@ -210,9 +212,11 @@ def test_preview_and_thumbnail_cache_hits_skip_rehash_and_detect_tamper(
     assert hash_calls == 1
     second_rendition = file_video_rendition(vid_path, vid_digest, rendition_cache, frame="0")
     assert second_rendition.data == first_rendition.data
-    assert hash_calls == 1
+    assert hash_calls == (2 if os.name == "nt" else 1)
 
-    vid_path.write_bytes(b"corrupted video payload")
+    before = vid_path.stat()
+    vid_path.write_bytes(bytes(len(vid_bytes)))
+    os.utime(vid_path, ns=(before.st_atime_ns, before.st_mtime_ns))
     with pytest.raises(ContentMismatch):
         file_video_rendition(vid_path, vid_digest, rendition_cache, frame="0")
 

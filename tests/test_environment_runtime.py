@@ -4,6 +4,7 @@ import hashlib
 import http.client
 import json
 import os
+import secrets
 import signal
 import socket
 import sqlite3
@@ -499,7 +500,6 @@ def test_managed_environment_identity_survives_restart_and_snapshot_change(tmp_p
                     "environment": identity,
                     "snapshot": str(snapshot),
                     "identityVersion": 1,
-                    "installationEnvironments": [identity],
                 }
                 assert (root / "environment-id").read_text().strip() == identity
             finally:
@@ -1619,7 +1619,8 @@ def override_supervisor(monkeypatch: pytest.MonkeyPatch, script: str) -> None:
         from dinkster_supervisor.macos_process_family import launch_supervisor
 
         def launch_job(command, *args):
-            launch_supervisor([command[0], "-c", script, *command[3:]], *args)
+            command[command.index("-m") : command.index("-m") + 2] = ["-c", script]
+            launch_supervisor(command, *args)
 
         monkeypatch.setattr(
             "dinkster_supervisor.macos_process_family.launch_supervisor", launch_job
@@ -1628,8 +1629,8 @@ def override_supervisor(monkeypatch: pytest.MonkeyPatch, script: str) -> None:
         popen = subprocess.Popen
 
         def launch(command, **kwargs):
-            if command[1:3] == ["-m", "dinkster_supervisor.supervisor"]:
-                command = [command[0], "-c", script, *command[3:]]
+            if "dinkster_supervisor.supervisor" in command:
+                command[command.index("-m") : command.index("-m") + 2] = ["-c", script]
             return popen(command, **kwargs)
 
         monkeypatch.setattr(subprocess, "Popen", launch)
@@ -2042,8 +2043,14 @@ def test_start_status_idempotence_and_stop(
     redirecting_launcher: bool,
     health_body_timeout: bool,
 ) -> None:
+    from urllib.error import HTTPError
+
+    import psutil
+
+    generate_token = secrets.token_urlsafe
     monkeypatch.setattr(
-        "dinkster_supervisor.environment_runtime.secrets.token_urlsafe", lambda _: "-token"
+        "dinkster_supervisor.environment_runtime.secrets.token_urlsafe",
+        lambda size: "-" + generate_token(size),
     )
     if health_body_timeout:
         original_read = http.client.HTTPResponse.read
@@ -2099,6 +2106,29 @@ def test_start_status_idempotence_and_stop(
             supervisor_pid = json.loads(response.read())["supervisor"]["pid"]
         persisted = json.loads((tmp_path / "runtime/1/main.json").read_bytes())
         assert persisted["pid"] == supervisor_pid and supervisor_pid > 0
+        token = persisted["shutdownToken"]
+        supervisor = psutil.Process(supervisor_pid)
+        for process in (supervisor, *supervisor.children(recursive=True)):
+            assert all(token not in argument for argument in process.cmdline())
+            assert all(token not in value for value in process.environ().values())
+        assert token not in (tmp_path / "runtime/1/main.log").read_text()
+        for headers in (
+            {},
+            {"X-Dinkster-Instance": persisted["instance"]},
+            {
+                "X-Dinkster-Instance": persisted["instance"],
+                "X-Dinkster-Shutdown-Token": secrets.token_hex(32),
+            },
+            {"X-Dinkster-Instance": "wrong-instance", "X-Dinkster-Shutdown-Token": token},
+        ):
+            request = Request(
+                f"http://127.0.0.1:{port}/supervisor/shutdown",
+                headers=headers,
+                method="POST",
+            )
+            with pytest.raises(HTTPError) as refused:
+                urlopen(request, timeout=10)
+            assert refused.value.code == 403
         with monkeypatch.context() as patch:
 
             def unavailable_tls(*args, **kwargs):
@@ -2115,6 +2145,7 @@ def test_start_status_idempotence_and_stop(
     stopped = engine_status(tmp_path)[0]
     assert stopped["state"] == "stopped"
     assert stopped["gpus"] == ["0", "GPU-aB12"]
+    assert token not in (tmp_path / "runtime/1/main.log").read_text()
     if sys.platform == "linux" and not redirecting_launcher and not health_body_timeout:
         (tmp_path / "builds/1/base-manifest.json").write_text(
             json.dumps({"amd": {"minimumDriver": "6.8"}})
@@ -2383,7 +2414,7 @@ def test_sigterm_stops_managed_engine_and_allows_restart(
 
         def launch(command, **kwargs):
             process = original_popen(command, **kwargs)
-            if command[1:3] == ["-m", "dinkster_supervisor.supervisor"]:
+            if "dinkster_supervisor.supervisor" in command:
                 supervisors.append(process)
             return process
 

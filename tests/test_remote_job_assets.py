@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 from assetpack_nodes import ReadAssetInput
-from dinkster_assets import AssetVault, MountDef, MountTable, register_asset_type
+from dinkster_assets import AssetNeed, AssetVault, MountDef, MountTable, register_asset_type
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine, ExecutionError
 from dinkster_graph import Graph, GraphNode
@@ -74,7 +74,7 @@ def asset_graph() -> Graph:
     )
 
 
-def job_worker(host: str, port: int, endpoint: str | None) -> RemoteWorker:
+def job_worker(host: str, port: int, endpoint: str | None, *, review: bool = False) -> RemoteWorker:
     return RemoteWorker(
         host,
         port,
@@ -83,6 +83,7 @@ def job_worker(host: str, port: int, endpoint: str | None) -> RemoteWorker:
         name="box1",
         connect_timeout=10.0,
         asset_endpoint=endpoint,
+        require_transfer_review=review,
         asset_endpoint_token=ENDPOINT_TOKEN if endpoint is not None else None,
     )
 
@@ -96,7 +97,8 @@ def build_engine(worker: RemoteWorker) -> Engine:
     )
 
 
-def test_empty_daemon_stages_job_asset_then_executes(tmp_path: Path) -> None:
+@pytest.mark.parametrize("review", [True, False])
+def test_empty_daemon_stages_job_asset_then_executes(tmp_path: Path, review: bool) -> None:
     """The acceptance path: the daemon holds nothing, no declaration names
     the digest, and dispatching the asset-input node stages the verified
     bytes into the daemon's vault before the node reads them."""
@@ -108,11 +110,20 @@ def test_empty_daemon_stages_job_asset_then_executes(tmp_path: Path) -> None:
         )
         try:
             async with AssetHost() as asset_host:
-                worker = job_worker(host, port, asset_host.endpoint)
+                worker = job_worker(host, port, asset_host.endpoint, review=review)
                 await worker.start()
                 try:
                     assert worker.asset_staging
                     assert worker.declared_assets == ()
+                    if review:
+                        need = AssetNeed(name="clip", digest=MODEL_DIGEST, kind="input/private")
+                        with pytest.raises(ExecutionError, match="Review input transfers"):
+                            await build_engine(worker).run(asset_graph(), ["r"])
+                        plan = await worker.preflight_inputs([need], frozenset({MODEL_DIGEST}), {})
+                        assert plan[0]["sources"] == []
+                        assert asset_host.requests == 0
+                        approved = frozenset({str(plan[0]["review"])})
+                        assert await worker.preflight_inputs([need], approved, {}) == []
                     result = await build_engine(worker).run(asset_graph(), ["r"])
                     assert result.outputs["r"]["text"].resolve() == MODEL_BYTES.decode()
                     assert result.outputs["r"]["size"].resolve() == len(MODEL_BYTES)

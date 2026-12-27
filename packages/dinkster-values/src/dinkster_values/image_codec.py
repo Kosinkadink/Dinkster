@@ -33,7 +33,7 @@ import zlib
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, cast
 
-from .limits import MEDIA_HEADER_LIMIT, MEDIA_INLINE_LIMIT, MEDIA_MAX_ARRAY_SHARDS
+from .limits import MEBIBYTE, MEDIA_HEADER_LIMIT, MEDIA_INLINE_LIMIT, MEDIA_MAX_ARRAY_SHARDS
 from .media_bytes import MediaBytes, MediaExtent, media_view
 from .media_edits import (
     MASK_INTERPRETATIONS,
@@ -43,7 +43,7 @@ from .media_edits import (
 )
 from .media_work import check_media_work
 from .model import stable_hash
-from .registry import BufferEncoding, InvalidRenditionRequest
+from .registry import BufferEncoding, InvalidRenditionRequest, TypeRegistry
 from .resources import COST_META_KEY
 from .storage import array_storage_meta, image_input, storage_array, storage_dtype
 
@@ -1083,13 +1083,15 @@ def _array_fingerprint(type_id: str, array: Any) -> str:
     from blake3 import blake3
 
     pixels = memoryview(array).cast("B") if array.size else b""
+    # One pass over a large batch is several times faster with every core sharing it.
+    threads = blake3.AUTO if len(pixels) >= MEBIBYTE else 1
     return stable_hash(
         [
             b"pixels:blake3",
             type_id.encode("utf-8"),
             str(array.dtype).encode("utf-8"),
             repr(array.shape).encode("utf-8"),
-            blake3(pixels).digest(),
+            blake3(pixels, max_threads=threads).digest(),
         ]
     )
 
@@ -1508,6 +1510,35 @@ def normalize_image_png_request(
     return {"batch": str(selected)}
 
 
+def _thumbnail_parameters(
+    parameters: Mapping[str, str], meta: Mapping[str, object]
+) -> Mapping[str, str]:
+    size = parameters.get("size", "256")
+    if size not in ("128", "256", "512"):
+        raise InvalidRenditionRequest("thumbnail size must be 128, 256 or 512")
+    return {**normalize_image_png_request(parameters, meta), "size": size}
+
+
+def register_image_thumbnail(registry: TypeRegistry, type_id: str) -> None:
+    if any(item.kind == "thumbnail" for item in registry.renditions_of(type_id)):
+        return
+    registry.register_rendition(
+        type_id,
+        "thumbnail",
+        mime="image/png",
+        render=_render_thumbnail,
+        version="sample-v1",
+        parameters=("batch", "size"),
+        defaults={"batch": "0", "size": "256"},
+        limits={"maxEdge": 512},
+        normalize=_thumbnail_parameters,
+    )
+
+
+def _render_thumbnail(obj: object, parameters: Mapping[str, str]) -> bytes:
+    return _image_png(obj, parameters, int(parameters["size"]))
+
+
 def render_image_png(obj: object, parameters: Mapping[str, str] | None = None) -> bytes:
     """Encode an image array ([0,1] floats; HxW, HxWxC or BxHxWxC with C in
     {1, 2, 3, 4}) as PNG bytes. Batched input defaults to its first element.
@@ -1515,6 +1546,10 @@ def render_image_png(obj: object, parameters: Mapping[str, str] | None = None) -
     Hand-rolled (zlib + struct) so the rendition costs no dependency
     beyond numpy: the browser-renderable form of an image is core
     contract (DESIGN 3.5), not an optional nicety."""
+    return _image_png(obj, parameters, None)
+
+
+def _image_png(obj: object, parameters: Mapping[str, str] | None, edge: int | None) -> bytes:
     from .image_edits import EditedMedia
 
     np = _numpy()
@@ -1532,6 +1567,18 @@ def render_image_png(obj: object, parameters: Mapping[str, str] | None = None) -
             if array.shape[0] < 1:
                 raise ValueError("cannot render an empty image batch as PNG")
             array = array[int(parameters.get("batch", "0")) if parameters else 0]
+    if edge is not None and max(array.shape[:2]) > edge:
+        # Sample pixel centers before alpha conversion and quantization. Work and
+        # scratch space for these steps then scale with the display, not the source.
+        height, width = array.shape[:2]
+        scale = edge / max(height, width)
+
+        def centers(length: int) -> Any:
+            count = max(1, round(length * scale))
+            return (2 * np.arange(count) + 1) * length // (2 * count)
+
+        array = array[centers(height)[:, None], centers(width)]
+    if not isinstance(obj, EditedMedia):
         array = np.asarray(image_input(array))
     if media_semantics(obj).get("alpha") == "premultiplied":
         array = array.copy()

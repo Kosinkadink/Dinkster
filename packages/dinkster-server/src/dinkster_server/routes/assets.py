@@ -8,6 +8,21 @@ from dataclasses import dataclass, field
 from aiohttp import web
 from dinkster_assets import is_digest
 from dinkster_image_document import RENDER_PROFILE
+from dinkster_shared_routes.records import (
+    CreateRecordBody as CreateRecordBody,
+)
+from dinkster_shared_routes.records import (
+    RecordParams as RecordParams,
+)
+from dinkster_shared_routes.records import (
+    ScopeQuery as ScopeQuery,
+)
+from dinkster_shared_routes.records import (
+    UpdateRecordBody as UpdateRecordBody,
+)
+from dinkster_shared_routes.records import (
+    UploadQuery as UploadQuery,
+)
 from dinkster_store.http_endpoints import Routes, StreamBody
 
 routes = Routes("assets")
@@ -31,11 +46,6 @@ class BindingParams:
 
 
 @dataclass(frozen=True)
-class RecordParams:
-    record_id: str
-
-
-@dataclass(frozen=True)
 class OfferParams:
     token: str
 
@@ -46,34 +56,9 @@ class ResultParams:
 
 
 @dataclass(frozen=True)
-class ScopeQuery:
-    scope: str | None = field(default=None, metadata={"single": True})
-
-
-@dataclass(frozen=True)
 class SelectionQuery:
     kind: str = ""
     project: str = "default"
-
-
-@dataclass(frozen=True)
-class UploadQuery:
-    scope: str | None = None
-    name: str | None = None
-    kind: str | None = None
-    project: str | None = None
-    mount: str | None = None
-    folder: str | None = None
-    extra: dict[str, list[str]] = field(
-        default_factory=dict[str, list[str]], metadata={"query_extra": True}
-    )
-
-    def fields(self) -> set[str]:
-        return {
-            name
-            for name in ("scope", "name", "kind", "project", "mount", "folder")
-            if getattr(self, name) is not None
-        } | self.extra.keys()
 
 
 @dataclass(frozen=True)
@@ -141,66 +126,6 @@ class AccessBody:
             raise ValueError("expected canonical blake3 digests or Trash media keys")
 
 
-@dataclass(frozen=True)
-class CreateRecordBody:
-    scope: str
-    digest: str
-    name: str = field(default="", metadata={"reject_null": True})
-    media_type: str = field(default="", metadata={"reject_null": True})
-    folder: str = field(default="", metadata={"reject_null": True})
-    labels: list[str] = field(default_factory=list[str], metadata={"reject_null": True})
-    project: str | None = field(default=None, metadata={"reject_null": True})
-
-
-@dataclass(frozen=True)
-class UpdateRecordBody:
-    scope: str
-    revision: int
-    digest: str | None = None
-    name: str | None = None
-    media_type: str | None = None
-    folder: str | None = None
-    labels: list[str] | None = None
-    project: str | None = field(default=None, metadata={"reject_null": True})
-
-
-@record_routes.post(
-    "/api/library", audience={"frontend"}, capability="assets:write", body=CreateRecordBody
-)
-async def create(request: web.Request, *, body: CreateRecordBody) -> web.Response:
-    from ..library import handle_library_create
-
-    return await handle_library_create(request, body)
-
-
-@record_routes.get(
-    "/api/library/{recordId}",
-    audience={"frontend"},
-    capability="assets:read",
-    params=RecordParams,
-    query=ScopeQuery,
-)
-async def get(request: web.Request, *, params: RecordParams, query: ScopeQuery) -> web.Response:
-    from ..library import handle_library_get
-
-    return await handle_library_get(request, params, query)
-
-
-@record_routes.patch(
-    "/api/library/{recordId}",
-    audience={"frontend"},
-    capability="assets:write",
-    params=RecordParams,
-    body=UpdateRecordBody,
-)
-async def update(
-    request: web.Request, *, params: RecordParams, body: UpdateRecordBody
-) -> web.Response:
-    from ..library import handle_library_update
-
-    return await handle_library_update(request, params, body)
-
-
 @record_routes.delete(
     "/api/library/{recordId}",
     audience={"frontend"},
@@ -242,20 +167,6 @@ async def terminal_result(
     from ..library import handle_terminal_result
 
     return await handle_terminal_result(request, params, query)
-
-
-@routes.post(
-    "/api/assets",
-    audience={"frontend"},
-    capability="assets:write",
-    query=UploadQuery,
-    body=StreamBody,
-    strict=True,
-)
-async def upload(request: web.Request, *, query: UploadQuery, body: StreamBody) -> web.Response:
-    from ..library import handle_upload
-
-    return await handle_upload(request, query, body)
 
 
 @routes.post(

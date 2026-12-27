@@ -8,7 +8,7 @@ dependencies = [
     "blake3>=0.4",
     "comfy-angle==0.1.1; sys_platform != 'darwin' or platform_machine == 'arm64'",
     "comfy-aimdo==0.6.2",
-    "comfy-kitchen==0.2.44",
+    "comfy-kitchen==0.2.43",
     "cryptography>=44",
     "dinkster-api==0.0.24",
     "dinkster-engine==0.0.24",
@@ -36,7 +36,7 @@ dinkster-pack = "dinkster.manager:main"
 dinkster-isolated = "dinkster.isolated_demo:main"
 
 [project.optional-dependencies]
-inference = ["dinkster-inference==0.1.19.dev6412"]
+inference = ["dinkster-inference==0.1.21"]
 default = [
     "dinkster-supervisor",
 ]
@@ -111,7 +111,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.dinkster]
-inference-sha256 = "fed18b45c197eb9c5c3ea67789c6f6b865458cb49d5c6b39db92e95d52fe7b61"
+inference-sha256 = "cb2c268f2d969f844283bf569cd1ebc38287f54dd57cfee3f68ded4e66d10171"
 base-worker-protocols = [14, 15]
 engine-capabilities = ["bound-endpoint/1", "build-metadata/1", "library-helper/1", "library-overlap/1", "node-table-record/1", "library-move-health/2"]
 library-api = 1

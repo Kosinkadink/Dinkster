@@ -77,7 +77,6 @@ from dinkster_schema import (
     NodeSchema,
     TypeExpr,
     combo_choices_json_bytes,
-    schema_from_wire,
     schema_to_wire,
     validate_claim,
     validate_name,
@@ -117,6 +116,7 @@ from .boundary import (
     release_segment,
     write_frame,
 )
+from .decoded_schemas import decode_schema
 from .devices import DeviceMap
 from .diagnostics import BoundaryDiagnostic, DiagnosticListener, EdgeCost
 from .lease import LeaseCapabilities
@@ -420,7 +420,7 @@ class PackDeclarations:
         if not isinstance(schemas_wire, dict):
             raise RuntimeError(f"{role} '{pack}' hello carried no schemas")
         self.schemas = {
-            str(name): schema_from_wire(dict(cast("Mapping[str, Any]", schema)))
+            str(name): decode_schema(cast("Mapping[str, Any]", schema))
             for name, schema in cast("dict[str, Any]", schemas_wire).items()
         }
         if any(name != schema.node_type for name, schema in self.schemas.items()):
@@ -772,6 +772,18 @@ class BoundarySession:
         mapping = {} if self._device_map is None else dict(self._device_map.mapping)
         qualifier = None if self._device_map is None else self._device_map.qualifier
         return {"mapping": mapping, "qualifier": qualifier}
+
+    def resident_models(self) -> frozenset[str]:
+        relay = self._relay
+        if not relay or not self._alive:
+            return frozenset()
+        return frozenset(
+            key
+            for name in self._memory_consumers or ()
+            for item in relay.details(name)
+            if any(size and device != "disk" for device, size in item.bytes_by_residency.items())
+            for key in (item.item_id, item.display_name)
+        )
 
     async def full_release(
         self,

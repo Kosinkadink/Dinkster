@@ -125,6 +125,13 @@
   missing nodes. Only verified incompatibility permits an older compatible selection.
   Missing or corrupt published locks refuse the update with the affected version
   rather than silently selecting an older cached source.
+- For a published engine update, Home and the CLI review installed official
+  registry packs against the target engine before confirmation. Approval binds
+  the selected sources, wheels, published bindings and effective dependency
+  locks for every execution part. A different selection requires a new plan.
+  Preparation admits exact versions and uses the reviewed locks on published
+  bases. An installed manager without engine-update review support refuses the
+  operation rather than selecting newer packs under an older approval.
 - Equivalent requirement spelling and unordered namespace or base replacement
   declarations do not refuse admission. Namespaces must still match their grants,
   replacement names remain unique, and selected wheel identities stay exact.

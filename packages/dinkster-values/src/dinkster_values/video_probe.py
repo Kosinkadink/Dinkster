@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import math
-import mmap
 import struct
 from collections.abc import Generator
 from contextlib import ExitStack, closing, contextmanager
@@ -20,6 +19,7 @@ from .media_containers import (
     bmff_boxes,
     ebml_elements,
     gif_source_frames,
+    media_buffer,
     transport_packet_size,
 )
 from .media_work import check_media_work
@@ -299,9 +299,7 @@ def video_has_constant_frame_clock(
         return False
     with open_video_source(source) as handle, av.open(handle) as container:
         track_id = container.streams.video[0].id
-        if isinstance(handle, io.BytesIO):
-            return _constant_bmff_clock(handle.getvalue(), track_id, probe)
-        with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        with media_buffer(handle) as data:
             return _constant_bmff_clock(data, track_id, probe)
 
 
@@ -321,13 +319,8 @@ def probe_video(
                 raise ValueError("source has no video stream")
             stream = container.streams.video[0]
             codec = stream.codec_context
-            if isinstance(handle, io.BytesIO):
-                kind, rotation = _container_facts(
-                    handle.getvalue(), container.format.name, stream.id
-                )
-            else:
-                with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
-                    kind, rotation = _container_facts(data, container.format.name, stream.id)
+            with media_buffer(handle) as data:
+                kind, rotation = _container_facts(data, container.format.name, stream.id)
             rate = Fraction(stream.average_rate) if stream.average_rate else None
             frame_count = int(stream.frames) if stream.frames else None
             duration = _stream_seconds(stream, "duration")

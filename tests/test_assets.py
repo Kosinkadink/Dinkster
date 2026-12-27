@@ -544,6 +544,17 @@ def test_missing_model_names_offer_template_leads_without_download_authority(
     assert ambiguous["fetchable"] is False and "digest" not in ambiguous
 
 
+def test_packaged_model_sources_keep_every_supplement_row() -> None:
+    root = Path(__file__).resolve().parents[1]
+    supplement = json.loads(
+        (root / "scripts/template-model-sources-supplement.json").read_text(encoding="utf-8")
+    )["models"]
+    packaged = json.loads(
+        (root / "src/dinkster/template-model-sources.json").read_text(encoding="utf-8")
+    )["models"]
+    assert supplement and all(row in packaged for row in supplement)
+
+
 @pytest.mark.parametrize("change", ("replace", "revoke", "escape"))
 def test_text_encoder_relative_binding_rechecks_host_and_worker_authority(
     tmp_path: Path, change: str

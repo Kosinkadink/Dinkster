@@ -153,7 +153,7 @@ def test_installed_wheel_pack_add_and_update_without_index_resolution(
             HEALTHY_MANIFEST.replace('name = "healthy-nodes"', f'name = "{name}"')
             .replace("healthy_nodes:", f"{module}:")
             .replace('requires = ["numpy>=1.26"]', 'requires = ["fixture-helper>=1"]')
-            .replace("[pack]\n", f'[pack]\nversion = "{version}"\nengine = ">=1,<3"\n')
+            .replace("[pack]\n", f'[pack]\nversion = "{version}"\nengine = ">=0.0.2.dev0,<3"\n')
         )
         (pack / module).mkdir()
         (pack / module / "__init__.py").write_text(HEALTHY_NODES + f"\nVALUE = {value}\n")
@@ -209,7 +209,7 @@ def test_installed_wheel_pack_add_and_update_without_index_resolution(
         lock_url = "locks/" + artifact_digest(lock).replace(":", "/") + ".json"
         release = {
             **_static_release(entry, payload),
-            "engine": ">=1,<3",
+            "engine": ">=0.0.2.dev0,<3",
             "installLocks": {
                 "fixture-cpu": {
                     "baseId": initial["base"]["fixture-cpu"]["id"],
@@ -938,6 +938,34 @@ def test_installed_wheel_pack_add_and_update_without_index_resolution(
         assert (root / "current").read_text() == "4\n"
         assert _run(root, "doctor")[1]["status"] == "clean"
         assert_part_values(root / "builds/4", 31)
+
+        files.update(_static_indexes(releases[:1]))
+        code, previous = _run(root, "update", "--plan")
+        assert code == 0, previous
+        assert not next(row for row in previous["components"] if row["kind"] == "pack")["changed"]
+        files.update(_static_indexes(releases))
+        code, refused = _run(root, "update", "--approve", previous["approval"], "--yes")
+        assert code != 0 and refused["errorCode"] == "plan-changed", refused
+        code, proposal = _run(root, "update", "--plan")
+        assert code == 0, proposal
+        pack = next(row for row in proposal["components"] if row["kind"] == "pack")
+        assert pack["target"] == {"version": "1.1.0", "digest": entries[1].artifact_digest}
+
+        # Even an equivalent lock with different published bytes needs fresh consent.
+        part = releases[1]["installLocks"]["fixture-cpu"]["parts"]["shared"]
+        raw = files["/static/" + part["url"]] + b"\n"
+        digest = artifact_digest(raw)
+        part.update(digest=digest, size=len(raw), url="locks/" + digest.replace(":", "/") + ".json")
+        files["/static/" + part["url"]] = raw
+        files.update(_static_indexes(releases))
+        code, refused = _run(root, "update", "--approve", proposal["approval"], "--yes")
+        assert code != 0 and refused["errorCode"] == "plan-changed", refused
+        assert (root / "current").read_text() == "4\n" and not (root / "builds/5").exists()
+        code, fresh = _run(root, "update", "--plan")
+        assert code == 0, fresh
+        code, applied = _run(root, "update", "--approve", fresh["approval"], "--yes")
+        assert code == 0 and applied["current"] == 5, applied
+        assert_part_values(root / "builds/5", 79)
         commands = [json.loads(line) for line in log.read_text().splitlines()]
         assert any(row[:2] == ["pip", "sync"] for row in commands), commands
         assert not any(row[:2] == ["pip", "compile"] for row in commands)
@@ -971,7 +999,6 @@ def test_managed_pack_install_requires_exact_security_approval(
     repair_action: str,
 ):
     import tomllib
-    from importlib.metadata import version
     from uuid import UUID
 
     import test_installer
@@ -979,11 +1006,11 @@ def test_managed_pack_install_requires_exact_security_approval(
     from dinkster_registry import LockedPack, Lockfile, artifact_digest
     from dinkster_security.store import SecurityStore
     from dinkster_workers.pack_lock import LockedDistribution, LockedWheel, PackLock
+    from packaging.utils import parse_wheel_filename
     from test_security_notices import NOTICE, _feed, _signed, _trust
 
     from dinkster.pack_archive import build_pack_archive
 
-    engine_range = f">={version('dinkster-api')},<3"
     original_run = _run
     original_server = test_installer._serve_artifacts
     registry_files: dict[str, bytes] = {}
@@ -999,6 +1026,8 @@ def test_managed_pack_install_requires_exact_security_approval(
     def run(root: Path, *arguments, **kwargs):
         if not arguments or arguments[0] != "packs-apply":
             return original_run(root, *arguments, **kwargs)
+        api_wheel = next((tmp_path / "api-wheels").glob("*.whl"))
+        engine_range = f">={parse_wheel_filename(api_wheel.name)[1]},<3"
         registry = tomllib.loads((root / "registries.toml").read_text())["registries"]["official"][
             "endpoint"
         ]
@@ -1553,6 +1582,7 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
     from dinkster_security.store import SecurityStore
     from dinkster_workers.boundary import PROTOCOL_VERSION
     from dinkster_workers.pack_lock import LockedDistribution, LockedWheel, PackLock
+    from packaging.utils import parse_wheel_filename
     from test_doctor import HEALTHY_MANIFEST, HEALTHY_NODES
     from test_environment_generations import _workspace_tree
     from test_installer import _serve_artifacts, _static_indexes, _static_release, run_cli
@@ -1562,7 +1592,6 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
     from tests.fixtures.environments import build as publisher
 
     original_wheel, encode = publisher.wheel, publisher.canonical_json
-    engine_range = f">={version('dinkster-api')},<3"
     api_wheels = tmp_path / "api-wheels"
     subprocess.run(
         ["uv", "build", "--package", "dinkster-api", "--wheel", "--out-dir", str(api_wheels)],
@@ -1570,6 +1599,8 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
         check=True,
     )
     api_wheel = next(api_wheels.glob("*.whl"))
+    api_version = str(parse_wheel_filename(api_wheel.name)[1])
+    engine_range = f">={api_version},<3"
 
     def published_wheel(*args, **kwargs):
         path = original_wheel(*args, **kwargs, pack_tools=True)
@@ -1589,8 +1620,8 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
                 {
                     **publisher.artifact(api_wheel.name, api_wheel.read_bytes(), key="filename"),
                     "name": "dinkster-api",
-                    "version": version("dinkster-api"),
-                    "lockedVersion": version("dinkster-api"),
+                    "version": api_version,
+                    "lockedVersion": api_version,
                     "index": "https://pypi.org/simple",
                     "url": "https://example.invalid/" + api_wheel.name,
                     "verification": "lock",
@@ -1783,6 +1814,7 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
             assert "Shared inference members: healthy" in output
         else:
             from dinkster_library import LibraryClient
+            from dinkster_supervisor.environment_library import project_preference
 
             project_arguments: tuple[str, ...] = ()
             scope_arguments: tuple[str, ...] = ()
@@ -1801,7 +1833,13 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
                         "sibling",
                         *(f"shared-{index:03}" for index in range(199)),
                     ):
-                        helper.call("projects.register", id=identifier)
+                        project_preference(
+                            cast(
+                                dict[str, object],
+                                helper.call("projects.register", id=identifier)["project"],
+                            ),
+                            remember=identity,
+                        )
                         helper.call(
                             "projects.patch",
                             id=identifier,
@@ -1983,16 +2021,13 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
                     selected = cast(
                         dict[str, object], helper.call("projects.get", id="film")["project"]
                     )
-                    assert selected["revision"] == 3
-                    assert selected["environment"] == {
-                        "id": fork_id,
-                        "lastSnapshot": None,
-                        "lastRunAt": None,
-                    }
+                    assert selected == planned["packPlan"]["projectReview"]["project"]
+                    assert result["preferredEnvironmentId"] == fork_id
+                    assert project_preference(selected) == fork_id
                     assert helper.call("projects.get", id="sibling")["project"] == sibling
                     shared = helper.call("projects.list", environment=identity, limit=200)
                     assert len(cast(list[object], shared["items"])) == 200
-                    assert shared["cursor"] is None
+                    assert shared["cursor"] is not None
                 assert (
                     Lockfile.from_record_json(
                         (fork_destination / "builds/1/dinkster.lock").read_text()
@@ -2056,8 +2091,11 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
                 "members": ["healthy"],
                 "environment": "inference/shared-inference",
                 "parentVersions": {
-                    name: version(name)
-                    for name in ("torch", "dinkster-inference", "comfy-aimdo", "dinkster-api")
+                    **{
+                        name: version(name)
+                        for name in ("torch", "dinkster-inference", "comfy-aimdo")
+                    },
+                    "dinkster-api": api_version,
                 },
             }
             if pack_route == "command"
@@ -2320,6 +2358,7 @@ def test_restore_plan_reports_only_required_pack_wheels_without_writing(
             "identity": identity if name == "example" else name,
             "artifact": source.name,
             "sha256": sha,
+            "size": len(payload),
             "locations": [source.as_uri()],
         }
         for name in ([shared_name, "example"] if in_process else ["example"])
@@ -2552,7 +2591,8 @@ def test_restore_plan_reports_only_required_pack_wheels_without_writing(
         query = "/required_extra-1.0-py3-none-any.whl?token=a/b"
         query_payload = cached.read_bytes()
         cached.unlink()
-        with artifact_server(query_payload, head_path=query) as mirror:
+        payload_gets: list[str | None] = []
+        with artifact_server(query_payload, head_path=query, ranges=payload_gets) as mirror:
             candidate = json.loads(json.dumps(entry["snapshot"]))
             recorded = json.loads(candidate["metadata"]["packs/example/pack-lock.json"])
             recorded["packages"][1]["wheels"] = [
@@ -2564,7 +2604,11 @@ def test_restore_plan_reports_only_required_pack_wheels_without_writing(
                 }
             ]
             candidate["metadata"]["packs/example/pack-lock.json"] = json.dumps(recorded)
-            assert not missing_inputs(candidate, store)
+            assert any(
+                "metadata is not retained" in str(row.get("error", ""))
+                for row in missing_inputs(candidate, store)
+            )
+            assert payload_gets == []
             assert not cached.exists()
             with monkeypatch.context() as offline:
                 offline.setattr(
@@ -2572,6 +2616,8 @@ def test_restore_plan_reports_only_required_pack_wheels_without_writing(
                     lambda *args: pytest.fail("offline planning contacted a remote source"),
                 )
                 assert missing_inputs(candidate, store, offline=True)
+            cached.write_bytes(query_payload)
+            assert not missing_inputs(candidate, store)
 
     journal = next((root / "journal").glob("*.json"))
     replace(Journal.read(journal), history_entry=None).write(journal)
@@ -2934,6 +2980,78 @@ def test_local_restore_reuses_retained_inputs_without_checkout_resolution(
         _run(root, "stop", "--yes")
 
 
+def test_restore_review_reports_local_download_and_unavailable_without_payloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from dinkster_supervisor.environment_restore_plan import plan_restore
+    from test_environment_downloads import artifact_server
+
+    from tests.fixtures.environments.build import build
+
+    for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
+        monkeypatch.setenv(variable, str(tmp_path / "user-data"))
+    fixture = build(tmp_path / "fixture", "fixture-cpu", free_port())
+    root, store = Path(fixture["root"]), Path(fixture["store"])
+    setup = fixture["commands"]["setup"]
+    code, installed = _run(root, *setup[setup.index("setup") : -1])
+    assert code == 0, installed
+    assert _run(root, "stop", "--yes")[0] == 0
+    generation = root / "builds/1"
+    manifest = json.loads((generation / "engine-manifest.json").read_text())
+    wheel_row = next(row for row in manifest["artifacts"] if row["name"].endswith(".whl"))
+    filename, sha = wheel_row["name"], wheel_row["sha256"]
+    cached = object_path(store / "wheels", "sha256:" + sha) / filename
+    payload = cached.read_bytes()
+    cached.unlink()
+    gets: list[str | None] = []
+    for available in (True, False):
+        with artifact_server(
+            payload, head_path="/" + filename if available else "/absent", ranges=gets
+        ) as url:
+            path = generation / "artifact-sources.json"
+            provenance = json.loads(path.read_text())
+            provenance["engine"] = [url]
+            path.write_text(json.dumps(provenance))
+            record = Generation.read(generation / "build.json")
+            files = dict(record.files)
+            files[path.name] = content_digest(path)
+            replace(record, files=tuple(files.items())).write(generation / "build.json")
+            entry = prepare_entry(root, generation, operation=str(available), reason="update")
+            publish_entry(root, entry)
+            before = {
+                path: content_digest(path)
+                for directory in (root, store)
+                for path in directory.rglob("*")
+                if path.is_file()
+            }
+            plan = plan_restore(root, cast("int", entry["id"]))
+            assert plan["restartRequired"] is True
+            assert plan["currentSoftware"] == plan["requestedSoftware"]
+            availability = cast("dict", plan["availability"])
+            assert availability["availableLocally"] is False
+            assert plan["exact"] is available
+            rows = availability["downloadRequired" if available else "unavailableExact"]
+            assert len(rows) == 1 and rows[0]["artifact"] == filename
+            assert rows[0]["size"] == len(payload) and rows[0]["sha256"] == sha
+            assert not availability["unavailableExact" if available else "downloadRequired"]
+            assert {
+                path: content_digest(path)
+                for directory in (root, store)
+                for path in directory.rglob("*")
+                if path.is_file()
+            } == before
+            assert gets == []
+            if available:
+                cached.write_bytes(payload)
+                local = plan_restore(root, cast("int", entry["id"]))
+                assert local["availability"] == {
+                    "availableLocally": True,
+                    "downloadRequired": [],
+                    "unavailableExact": [],
+                }
+                cached.unlink()
+
+
 def test_history_preserves_software_and_diffs_after_generation_is_pruned(tmp_path: Path):
     first_generation = _generation(tmp_path, 1).parent
     for name in ("workflows", "models", "outputs"):
@@ -3160,9 +3278,17 @@ def test_project_restore_binds_scope_and_rechecks_affected_projects(
         identity = (source / "environment-id").read_text().strip()
         library = Path(json.loads((source / "environment.json").read_text())["libraryRoot"])
         with LibraryClient(library) as helper:
+            from dinkster_supervisor.environment_library import project_preference
+
             projects = {}
             for identifier in ("film", "sibling"):
-                helper.call("projects.register", id=identifier, name=identifier)
+                project_preference(
+                    cast(
+                        dict[str, object],
+                        helper.call("projects.register", id=identifier, name=identifier)["project"],
+                    ),
+                    remember=identity,
+                )
                 projects[identifier] = helper.call(
                     "projects.patch",
                     id=identifier,
@@ -3219,13 +3345,9 @@ def test_project_restore_binds_scope_and_rechecks_affected_projects(
             assert engine_status(source)[0]["state"] == "ready"
             assert history(source) == original_history
             assert restored["current"] == 1
-            assert film["uid"] == projects["film"]["uid"] and film["revision"] == 3
-            assert film["environment"] == {
-                "id": (target / "environment-id").read_text().strip(),
-                "lastSnapshot": None,
-                "lastRunAt": None,
-            }
-            assert film["environment"]["id"] != identity
+            assert film == projects["film"]
+            assert project_preference(film) == (target / "environment-id").read_text().strip()
+            assert restored["preferredEnvironmentId"] != identity
             assert history(target)[0]["snapshot"] == original_history[0]["snapshot"]
         else:
             assert restored["current"] == 3
@@ -3452,6 +3574,14 @@ environment.main()
         command = ("restore", "1") if operation == "restore" else ("rollback",)
         code, result = _run(root, *command, "--plan")
         assert code == 0 and result["status"] == "planned", result
+        review = result["restorePlan"]
+        assert review["currentSoftware"][0]["version"] == "2.0"
+        assert review["requestedSoftware"][0]["version"] == "1.0"
+        assert review["availability"] == {
+            "availableLocally": True,
+            "downloadRequired": [],
+            "unavailableExact": [],
+        }
         assert len(history(root)) == 2 and not (root / "builds/3").exists()
         code, result = _run(root, *command, "--yes")
         assert code == 0 and result["current"] == 3 and result["exact"] is True, result

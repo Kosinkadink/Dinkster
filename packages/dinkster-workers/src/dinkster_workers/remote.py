@@ -39,6 +39,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 import math
 import os
 import secrets
@@ -50,7 +51,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Protocol, cast
 
-from dinkster_assets import DeclaredAsset, RemoteSource
+from dinkster_assets import AssetNeed, DeclaredAsset, RemoteSource
 from dinkster_memory import MemoryGovernor, ReportedTelemetry, ReservationService
 from dinkster_protocol import (
     AccountSecretResolver,
@@ -153,6 +154,7 @@ class RemoteWorker(SessionWorker):
         connect_timeout: float = 30.0,
         asset_endpoint: str | None = None,
         asset_endpoint_token: str | None = None,
+        require_transfer_review: bool = False,
         value_store: ValueStore | None = None,
         tls_ca_file: Path | None = None,
         engine_instance_id: str | None = None,
@@ -170,6 +172,8 @@ class RemoteWorker(SessionWorker):
         self._port = port
         self._token = token.encode("utf-8")
         self._name = name
+        self._transfer_scope = secrets.token_hex(16)
+        self._require_transfer_review = require_transfer_review
         self._connect_timeout = connect_timeout
         self._tls_ca_file = tls_ca_file
         # This engine's advertised asset base URL (bytes at
@@ -474,6 +478,9 @@ class RemoteWorker(SessionWorker):
     def lease_capabilities(self) -> LeaseCapabilities:
         return self._session.lease_capabilities
 
+    def resident_models(self) -> frozenset[str]:
+        return self._session.resident_models()
+
     @property
     def last_execution_usage(self) -> ExecutionUsage:
         return self._last_execution_usage
@@ -728,13 +735,12 @@ class RemoteWorker(SessionWorker):
 
     @staticmethod
     def _provider_asset_plan(
-        declared: DeclaredAsset,
+        need: AssetNeed,
         *,
         status: str,
         sources: Sequence[str],
         detail: str = "",
     ) -> dict[str, object]:
-        need = declared.need
         entry: dict[str, object] = {
             "digest": need.digest,
             "name": need.name,
@@ -849,19 +855,18 @@ class RemoteWorker(SessionWorker):
         if assets:
             await self._run_stage(assets, "prewarmed assets")
 
+    async def held_assets(self, digests: Sequence[str]) -> set[str]:
+        if not self.alive or not self.asset_staging or not digests:
+            return set()
+        return set(digests) - await self._query_missing(digests)
+
     async def preflight_provider_assets(
         self,
         asset_ids: Sequence[str],
         consented: frozenset[str],
         hinted_sources: Mapping[str, Sequence[str]],
     ) -> list[dict[str, object]]:
-        """Materialize selected provider artifacts before a job queues.
-
-        An older daemon without staging is unknown rather than unsupported;
-        invocation still gets a download-free read and an actionable error
-        if the artifact is absent. A current daemon is queried first, so
-        bytes it already holds never require consent or transfer.
-        """
+        """Materialize selected provider artifacts before a job queues."""
         declared_by_id = {asset.id: asset for asset in self._session.declared_assets}
         unknown = sorted(set(asset_ids) - declared_by_id.keys())
         if unknown:
@@ -869,12 +874,21 @@ class RemoteWorker(SessionWorker):
                 f"remote worker '{self._name}': provider names undeclared assets: "
                 f"{', '.join(unknown)}"
             )
-        needed = {
-            declared_by_id[asset_id].need.digest: declared_by_id[asset_id] for asset_id in asset_ids
-        }
-        if not needed or not self._session.asset_staging:
+        needs = [declared_by_id[asset_id].need for asset_id in asset_ids]
+        return await self.preflight_inputs(needs, consented, hinted_sources)
+
+    async def preflight_inputs(
+        self,
+        needs: Sequence[AssetNeed],
+        consented: frozenset[str],
+        hinted_sources: Mapping[str, Sequence[str]],
+    ) -> list[dict[str, object]]:
+        needed = {need.digest: need for need in needs}
+        if not needed:
             return []
         try:
+            if not self.asset_staging:
+                raise TransportError(f"Update worker '{self._name}' to support asset staging.")
             missing = await self._query_missing(sorted(needed))
         except TransportError as exc:
             return [
@@ -890,42 +904,28 @@ class RemoteWorker(SessionWorker):
         for digest in sorted(missing):
             declared = needed[digest]
             remote_urls = [
-                source.url for source in declared.need.sources if isinstance(source, RemoteSource)
+                source.url for source in declared.sources if isinstance(source, RemoteSource)
             ]
             for url in hinted_sources.get(digest, ()):
                 if url not in remote_urls:
                     remote_urls.append(url)
-            if digest not in consented:
-                endpoint = self._endpoint_source(digest)
-                if endpoint is not None:
-                    try:
-                        await self._run_stage(
-                            (
-                                StageAsset(
-                                    digest=digest,
-                                    name=declared.need.name,
-                                    size=declared.need.size,
-                                    sources=(endpoint,),
-                                ),
-                            ),
-                            "provider asset",
-                        )
-                    except TransportError:
-                        pass
-                    else:
-                        continue
-                plan.append(
-                    self._provider_asset_plan(
-                        declared,
-                        status="missing",
-                        sources=remote_urls,
-                    )
-                )
+            private = declared.kind == "input/private"
+            endpoint = self._endpoint_source(digest) if private else None
+            identity = json.dumps(
+                [self._transfer_scope, digest, declared.kind, declared.size, remote_urls]
+            )
+            review = hashlib.sha256(identity.encode()).hexdigest()
+            if review not in consented:
+                entry = self._provider_asset_plan(declared, status="missing", sources=remote_urls)
+                entry["review"] = review
+                if private:
+                    entry["fetchable"] = endpoint is not None
+                plan.append(entry)
                 continue
-            sources = self._staging_sources(
-                digest,
-                declared,
-                hinted_sources.get(digest, ()),
+            # Use only the mirrors in the review. A coordinator endpoint is a
+            # separate transfer, not a fallback when a model source is down.
+            sources = (
+                (endpoint,) if endpoint else tuple(StagingSource(url=url) for url in remote_urls)
             )
             if not sources:
                 plan.append(
@@ -945,8 +945,8 @@ class RemoteWorker(SessionWorker):
                     (
                         StageAsset(
                             digest=digest,
-                            name=declared.need.name,
-                            size=declared.need.size,
+                            name=declared.name,
+                            size=declared.size,
                             sources=sources,
                         ),
                     ),
@@ -1018,6 +1018,10 @@ class RemoteWorker(SessionWorker):
         assets: list[StageAsset] = []
         for digest in to_stage:
             declared = needed[digest]
+            # Preparation visits every arm. Only admission can authorize the
+            # selected arm's model download, even after a cache eviction.
+            if self._require_transfer_review and declared.need.kind.startswith("model/"):
+                continue
             sources = self._staging_sources(digest, declared)
             if not sources:
                 raise TransportError(
@@ -1034,7 +1038,8 @@ class RemoteWorker(SessionWorker):
                     sources=sources,
                 )
             )
-        await self._run_stage(assets, "declared assets")
+        if assets:
+            await self._run_stage(assets, "declared assets")
 
     async def _stage_job_assets(self, invocation: Invocation, *, run_scope: object = None) -> None:
         """Materialize every asset the invocation's input values reference.
@@ -1101,6 +1106,11 @@ class RemoteWorker(SessionWorker):
         to_stage = sorted(set(needed) & missing)
         if not to_stage:
             return
+        if self._require_transfer_review:
+            raise TransportError(
+                f"Worker '{self._name}' needs {', '.join(to_stage)}. "
+                "Review input transfers before running, or put the files on the worker."
+            )
         assets: list[StageAsset] = []
         for digest in to_stage:
             sources = list(self._external_sources(digest))

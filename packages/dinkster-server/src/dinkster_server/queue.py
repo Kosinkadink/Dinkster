@@ -69,7 +69,6 @@ from dinkster_values import (
 )
 
 from .preflight import ModelLicenseRequired
-from .projects import ProjectEnvironmentError
 from .redaction import PathRedactor
 
 JobState = Literal["queued", "running", "completed", "failed", "cancelled"]
@@ -122,6 +121,7 @@ class Job:
     scope: str = "local"
     project: str = field(default="default", kw_only=True)
     project_uid: str | None = field(default=None, kw_only=True)
+    check_destination: Callable[[], None] | None = field(default=None, kw_only=True)
     principal_id: str = "local"
     principal_kind: str = "human"
     owner_id: str | None = field(default=None, kw_only=True)
@@ -319,6 +319,7 @@ class JobQueue:
         scope: str = "local",
         project: str = "default",
         project_uid: str | None = None,
+        check_destination: Callable[[], None] | None = None,
         principal_id: str = "local",
         principal_kind: str = "human",
         owner_id: str | None = None,
@@ -430,6 +431,7 @@ class JobQueue:
             scope=scope,
             project=project,
             project_uid=project_uid,
+            check_destination=check_destination,
             principal_id=principal_id,
             principal_kind=principal_kind,
             owner_id=owner_id,
@@ -679,8 +681,13 @@ class JobQueue:
         terminal_state: JobState = "completed"
         error: dict[str, Any] | None = None
         try:
+            if job.check_destination is not None:
+                job.check_destination()
             if self._prepare_job is not None:
                 await self._prepare_job(job)
+            if job.check_destination is not None:
+                job.check_destination()
+                job.check_destination = None
             if self._job_context is not None:
                 context = self._job_context(job)
                 if isinstance(context, AbstractAsyncContextManager):
@@ -797,9 +804,6 @@ class JobQueue:
                     }
                     for hint in exc.error.hints
                 ]
-        except ProjectEnvironmentError as exc:
-            terminal_state = "failed"
-            error = {"kind": "project-environment", "message": self._clean(str(exc))}
         except Exception as exc:  # noqa: BLE001 - a job must never kill the server
             terminal_state = "failed"
             log.exception("job %s failed with %s", job.key, type(exc).__name__)

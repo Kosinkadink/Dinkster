@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib
 import io
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, cast
 
 from dinkster_values import (
     IMAGE_TYPE,
@@ -29,6 +29,7 @@ from dinkster_values.image_codec import (
     media_semantics,
     normalize_image_png_request,
     normalize_mask_png_request,
+    register_image_thumbnail,
 )
 from dinkster_values.image_edits import (
     ArrayPixelSource,
@@ -148,13 +149,16 @@ def _publish_array(
         for block in np.nditer(
             arr,
             flags=["external_loop", "buffered", "zerosize_ok"],
+            # A view with one stride throughout would otherwise arrive as strided
+            # blocks, which have no byte view; contiguous pixels are still borrowed.
+            op_flags=[["readonly", "contig"]],
             order="C",
             buffersize=MEBIBYTE // arr.itemsize,
         ):
-            # Hash and write the same immutable snapshot of mutable pixels.
-            yield block.tobytes()
+            # No snapshot of mutable pixels is needed: the digest is taken from the file.
+            yield cast(bytes, memoryview(block).cast("B"))
 
-    digest = target_vault.publish_generated(chunks())
+    digest = target_vault.publish_generated(chunks(), digest_staged=True)
     active_resolver = resolver_from_env() if resolver is None else resolver
     ref = AssetRef(
         digest,
@@ -255,6 +259,7 @@ def register_image_value_type(
             defaults={"batch": "0"},
             normalize=normalize_image_png_request,
         )
+    register_image_thumbnail(registry, type_id)
 
 
 def register_mask_value_type(

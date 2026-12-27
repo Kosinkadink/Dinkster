@@ -21,7 +21,7 @@ from .environment_artifacts import (
     validate_manifest,
 )
 from .environment_constraints import effective_constraints
-from .environment_frontend import select_frontend
+from .environment_frontend import select_frontend, verify_compiler_wheel
 from .environment_state import (
     Channel,
     EnvironmentError,
@@ -56,6 +56,11 @@ def write_channel(
     output_root: Path,
     minimum_desktop_version: str,
     frontend: dict[str, object] | None = None,
+    compiler: dict[str, object] | None = None,
+    compiler_wheel: Path | None = None,
+    component_compatibility: dict[str, object] | None = None,
+    tools: dict[str, object] | None = None,
+    tools_manifest: bytes | None = None,
 ) -> dict[str, object]:
     """Validate all inputs before atomically replacing one local channel document."""
     if channel not in {"stable", "nightly"}:
@@ -74,6 +79,7 @@ def write_channel(
             raise EnvironmentError(f"engine artifact {artifact.name} differs from release manifest")
     constraints = read_bytes(release / "constraints.txt")
     selected: dict[str, object] = {}
+    manifests: dict[str, dict[str, object]] = {}
     for path in bases:
         base_data = read_bytes(path)
         raw = parse_metadata(base_data)
@@ -81,6 +87,7 @@ def write_channel(
         if not isinstance(variant, str) or not isinstance(base_id, str):
             raise EnvironmentError("base manifest must name its variant and id")
         base = validate_manifest(base_data, base_id, variant)
+        manifests[variant] = base
         if variant in selected:
             raise EnvironmentError(f"duplicate selected base variant: {variant}")
         if not supports_base_protocol(engine, base):
@@ -116,9 +123,24 @@ def write_channel(
         "minimumDesktopVersion": minimum_desktop_version,
         "signature": None,
     }
+    if compiler is not None:
+        document["compiler"] = compiler
+    if component_compatibility is not None:
+        document["componentCompatibility"] = component_compatibility
     if frontend is not None:
-        select_frontend(engine, {"frontend": frontend})
         document["frontend"] = frontend
+    select_frontend(engine, document)
+    if compiler is not None:
+        if compiler_wheel is None:
+            raise EnvironmentError("channel compiler requires verified wheel bytes")
+        verify_compiler_wheel(compiler_wheel, engine, document, manifests)
+    if tools is not None:
+        from .environment_tools import tools_reference, validate_tools_selection
+
+        document["tools"] = tools_reference(tools)
+        if tools_manifest is None:
+            raise EnvironmentError("channel tools require verified manifest bytes")
+        validate_tools_selection(engine, tools_manifest, document)
     Channel.parse(document)
     write_document(output_root / "channels" / f"{channel}.json", document)
     return document
@@ -132,6 +154,13 @@ def main() -> None:
     parser.add_argument("--output-root", type=Path, required=True)
     parser.add_argument("--minimum-desktop-version", required=True)
     parser.add_argument("--frontend", type=Path, help="optional published frontend reference JSON")
+    parser.add_argument("--compiler", type=Path, help="matching immutable compiler reference JSON")
+    parser.add_argument("--compiler-wheel", type=Path)
+    parser.add_argument(
+        "--component-compatibility", type=Path, help="exact reviewed compatibility JSON"
+    )
+    parser.add_argument("--tools", type=Path, help="immutable tools reference JSON")
+    parser.add_argument("--tools-manifest", type=Path)
     args = parser.parse_args()
     try:
         write_channel(
@@ -143,6 +172,13 @@ def main() -> None:
             frontend=parse_metadata(read_bytes(args.frontend))
             if args.frontend is not None
             else None,
+            compiler=parse_metadata(read_bytes(args.compiler)) if args.compiler else None,
+            compiler_wheel=args.compiler_wheel,
+            component_compatibility=parse_metadata(read_bytes(args.component_compatibility))
+            if args.component_compatibility
+            else None,
+            tools=parse_metadata(read_bytes(args.tools)) if args.tools else None,
+            tools_manifest=read_bytes(args.tools_manifest) if args.tools_manifest else None,
         )
     except (OSError, ValueError) as exc:
         print(f"channel refused: {exc}", file=sys.stderr)

@@ -113,7 +113,6 @@ def _own_agents(request: web.Request, caller: Principal) -> dict[str, dict[str, 
     return agents
 
 
-@principal_routes.get("/api/principals", audience={"frontend", "operator"}, capability=None)
 async def principals(request: web.Request) -> web.Response:
     caller = _human(request)
     store = request.app[PRINCIPAL_PERMISSIONS_KEY]

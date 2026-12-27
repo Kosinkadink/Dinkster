@@ -350,6 +350,13 @@ def test_api_asset_get_and_metadata_refuse_stale_vault_content(tmp_path: Path) -
             assert (await metadata.json())["metadata"] == {"format": "unknown"}
             stored = vault.resolve(digest)
             assert stored is not None
+            # A copied vault keeps the ingest sidecar but gets a new file identity.
+            copy = tmp_path / "copy"
+            copy.write_bytes(data)
+            copy.replace(stored)
+            copied = await client.get(f"/api/assets/{digest}")
+            assert copied.status == 200
+            assert await copied.read() == data
             stored.write_bytes(b"Q" * len(data))  # corrupt in place
 
             stale = await client.get(f"/api/assets/{digest}")

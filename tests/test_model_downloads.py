@@ -890,6 +890,9 @@ def test_declared_model_plan_pins_metadata_without_downloading_and_respects_fold
 
             from dinkster import model_settings
 
+            # Other requests in the same process still need real kernel32 file handles.
+            win_dll = getattr(ctypes, "WinDLL", None)
+            kernel = win_dll("kernel32", use_last_error=True) if win_dll else Mock()
             for free in (4096, 136, 0, None):
                 with monkeypatch.context() as disk:
 
@@ -913,8 +916,7 @@ def test_declared_model_plan_pins_metadata_without_downloading_and_respects_fold
                         return 1
 
                     disk.setattr("dinkster.model_settings.shutil.disk_usage", disk_usage)
-                    kernel = Mock()
-                    kernel.GetDiskFreeSpaceExW.side_effect = windows_space
+                    disk.setattr(kernel, "GetDiskFreeSpaceExW", Mock(side_effect=windows_space))
                     disk.setattr(ctypes, "WinDLL", Mock(return_value=kernel), raising=False)
                     response = await client.post("/api/models/downloads/plan", json=body)
                     assert response.status == 200
@@ -934,8 +936,6 @@ def test_declared_model_plan_pins_metadata_without_downloading_and_respects_fold
                 disk.setattr(
                     model_settings.shutil, "disk_usage", lambda _: SimpleNamespace(free=4096)
                 )
-                kernel = Mock()
-                kernel.GetDiskFreeSpaceExW.side_effect = windows_space
                 disk.setattr(ctypes, "WinDLL", Mock(return_value=kernel), raising=False)
 
                 # The volume has 4096 free bytes, but this account can use only 73.
@@ -944,7 +944,7 @@ def test_declared_model_plan_pins_metadata_without_downloading_and_respects_fold
                 ) -> int:
                     return windows_space(path, pointer, total, free, 73)
 
-                kernel.GetDiskFreeSpaceExW.side_effect = caller_space
+                disk.setattr(kernel, "GetDiskFreeSpaceExW", Mock(side_effect=caller_space))
                 response = await client.post("/api/models/downloads/plan", json=body)
                 assert response.status == 200
                 assert (await response.json())["destinationSpace"]["freeBytes"] == 73
@@ -3299,6 +3299,7 @@ def test_model_settings_report_each_location_space_without_changing_settings(
     save_model_settings(settings)
     original = ModelSettings.load().revision
     measured = {roots[0]: 9000, roots[1]: 120}
+    monkeypatch.setattr("dinkster.model_settings.sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(
         "dinkster.model_settings.shutil.disk_usage",
         lambda path: SimpleNamespace(free=measured[path]),

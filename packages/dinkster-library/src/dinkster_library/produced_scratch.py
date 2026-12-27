@@ -33,7 +33,7 @@ class ProducedScratchState:
     """
 
     def __init__(self, root: Path) -> None:
-        self._root = root.absolute()
+        self._root = filesystem_path(root.absolute())
         self._path = self._root / ".produced-scratch.sqlite"
         if is_link_or_junction(self._root) or is_link_or_junction(self._path):
             raise AssetError("produced scratch state must not be a symlink")

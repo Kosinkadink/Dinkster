@@ -28,9 +28,12 @@ from .environment_channel_signatures import verify_channel
 from .environment_constraints import effective_constraints, validate_base_requirements
 from .environment_downloads import STAGING_ROOT, fetch_artifact, read_metadata
 from .environment_frontend import (
+    compiler_filename,
     frontend_filename,
     frontend_requirements,
+    select_compiler,
     select_frontend,
+    verify_compiler_wheel,
     verify_frontend_wheel,
 )
 from .environment_state import (
@@ -833,6 +836,7 @@ def runtime_inputs(
             record(
                 object_path(store / "wheels", "sha256:" + cast("str", row["sha256"])) / name, row
             )
+    compiler = select_compiler(catalog.engine, catalog.document)
     if catalog.engine.get("dependencies") is not None:
         selection = (
             inference
@@ -841,6 +845,8 @@ def runtime_inputs(
         )
         validate_dependency_base(selection, base)
         for row in dependency_wheels(selection):
+            if compiler is not None and row["name"] == "dinkster-workflow":
+                continue
             if (
                 inference is not None
                 and row["name"] == "dinkster-inference"
@@ -854,11 +860,13 @@ def runtime_inputs(
                     row,
                 )
     frontend = select_frontend(catalog.engine, catalog.document)
-    if frontend is not None:
-        name = frontend_filename(frontend)
+    for component, filename in ((frontend, frontend_filename), (compiler, compiler_filename)):
+        if component is None:
+            continue
+        name = filename(component)
         record(
-            object_path(store / "wheels", "sha256:" + cast("str", frontend["sha256"])) / name,
-            frontend,
+            object_path(store / "wheels", "sha256:" + cast("str", component["sha256"])) / name,
+            component,
         )
     return tuple(inputs.values())
 
@@ -896,6 +904,8 @@ def acquire(
     custom = base is not None
     if custom != (base_sources is not None):
         raise EnvironmentError("custom acquisition requires paired base and base_sources")
+    if custom and catalog.document.get("compiler") is not None:
+        raise EnvironmentError("independent compiler requires its exact supported base lock")
     if base is None:
         base = published_base
         base_sources = catalog.base_sources[variant]
@@ -961,8 +971,11 @@ def acquire(
             cast("int", row["size"]),
         )
     requirements = read_text(release_root / "constraints.txt", encoding="utf-8")
+    compiler = select_compiler(catalog.engine, catalog.document)
     if selected is not None:
         for row in selected:
+            if compiler is not None and row["name"] == "dinkster-workflow":
+                continue
             name, sha = cast("str", row["filename"]), cast("str", row["sha256"])
             if (
                 inference is not None
@@ -992,17 +1005,22 @@ def acquire(
                     fetch_artifact((source,), name, destination, sha, cast("int", row["size"]))
         requirements = engine_constraints(catalog.engine, variant)
     frontend = select_frontend(catalog.engine, catalog.document)
-    if frontend is not None:
-        name, sha = frontend_filename(frontend), cast("str", frontend["sha256"])
+    for component, filename in ((frontend, frontend_filename), (compiler, compiler_filename)):
+        if component is None:
+            continue
+        name, sha = filename(component), cast("str", component["sha256"])
         destination = (
             object_path(store / "wheels", "sha256:" + sha, label=readable_label(Path(name).stem))
             / name
         )
         source = (
-            str(destination.parent) if offline else cast("str", frontend["url"]).rsplit("/", 1)[0]
+            str(destination.parent) if offline else cast("str", component["url"]).rsplit("/", 1)[0]
         )
-        fetch_artifact((source,), name, destination, sha, cast("int", frontend["size"]))
-        verify_frontend_wheel(destination, frontend)
+        fetch_artifact((source,), name, destination, sha, cast("int", component["size"]))
+        if component is frontend:
+            verify_frontend_wheel(destination, component)
+        else:
+            verify_compiler_wheel(destination, catalog.engine, catalog.document, catalog.bases)
         nonbase_wheels.append(destination)
     requirements = frontend_requirements(requirements, catalog.engine, catalog.document)
     context = published_base if custom else None

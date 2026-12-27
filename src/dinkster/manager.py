@@ -1416,6 +1416,7 @@ def _cmd_plan_registry_sources(args: argparse.Namespace) -> None:
                 installed,
                 selections=tuple(args.add),
                 updates=tuple(args.update) if args.update is not None else None,
+                engine_update=args.engine_update,
                 engine_version=cast("str", engine["version"]),
                 engine_packages=engine_packages,
                 markers=markers,
@@ -1432,7 +1433,7 @@ def _cmd_plan_registry_sources(args: argparse.Namespace) -> None:
             errors.append(str(exc))
             sources, locks = installed, ()
     else:
-        if args.add or args.update is not None:
+        if args.add or args.update is not None or args.engine_update:
             raise InstallError("pack changes require --installed-lock")
         sources, locks = plan_registry_sources(
             config,
@@ -1453,14 +1454,16 @@ def _cmd_plan_registry_sources(args: argparse.Namespace) -> None:
         for wheel in package.wheels
     }
     source_wheels: dict[str, object] = {}
+    bindings: dict[str, object] = {}
     selected_registry = select_registry(config, args.registry) if args.registry else None
     for entry in sources.packs:
         if entry in installed.packs and entry.pack not in {lock.pack for lock in locks}:
             continue
         registry = config.registry_for(entry, selected_registry)
-        wheel, identity = static_release_wheel(
-            registry, static_pack_release(registry, entry.pack, entry.version, index=index)
-        )
+        release = static_pack_release(registry, entry.pack, entry.version, index=index)
+        wheel, identity = static_release_wheel(registry, release)
+        if args.engine_update:
+            bindings[entry.pack] = cast("dict[str, object]", release["installLocks"])[args.variant]
         if identity != entry.artifact_digest:
             raise InstallError(f"{entry.pack}: published source identity changed")
         source_wheels[entry.pack] = {
@@ -1481,6 +1484,7 @@ def _cmd_plan_registry_sources(args: argparse.Namespace) -> None:
                 if args.installed_lock is not None
                 else {"packs": []},
                 "sourceWheels": source_wheels,
+                **({"publishedBindings": bindings} if args.engine_update else {}),
                 "securityRegistries": {
                     entry.source: config.registry_for(entry, selected_registry).endpoint
                     if entry.source == "registry" or entry.source.startswith("registry:")
@@ -1522,6 +1526,8 @@ def _cmd_prepare_registry_sources(args: argparse.Namespace) -> None:
         raise InstallError("--retain-sources requires an installed snapshot source lock")
     if args.add and not (args.installed_lock and args.retain_sources):
         raise InstallError("--add requires --installed-lock and --retain-sources")
+    if args.retain_only and (not args.retain_sources or args.add):
+        raise InstallError("--retain-only requires --retain-sources without --add")
     if args.installed_lock and args.installed_lock.resolve() == args.catalog_lock.resolve():
         raise InstallError("candidate source lock must differ from --installed-lock")
     minimums: dict[str, str] = {}
@@ -1584,6 +1590,8 @@ def _cmd_prepare_registry_sources(args: argparse.Namespace) -> None:
                     )
                     entries.append(entry)
                 lock = Lockfile.of(entries)
+            elif args.retain_only:
+                lock = installed
             else:
                 lock = prepare_registry_update_sources(
                     config,
@@ -1970,6 +1978,7 @@ def main() -> None:
     source_plan.add_argument("--offline", action="store_true")
     source_plan.add_argument("--installed-lock", type=Path)
     source_plan.add_argument("--collect-errors", action="store_true")
+    source_plan.add_argument("--engine-update", action="store_true")
     source_plan.add_argument("--add", action="append", default=[], metavar="PACK@VERSION")
     source_plan.add_argument(
         "--update", nargs="*", metavar="PACK", help="update selected registry packs; default: all"
@@ -2007,6 +2016,9 @@ def main() -> None:
         "--retain-sources",
         action="store_true",
         help="cache unchanged sources from the installed snapshot's pack-sources tree",
+    )
+    sources.add_argument(
+        "--retain-only", action="store_true", help="retain every installed source without updates"
     )
     sources.add_argument(
         "--add",

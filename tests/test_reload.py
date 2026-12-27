@@ -666,6 +666,64 @@ def test_reload_waits_for_startup_publication_or_discard(
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("served", ["generation", "another-generation", None])
+def test_startup_reads_an_installed_manifest_once_and_a_reload_reads_it_anew(
+    tmp_path: Path, served: str | None
+) -> None:
+    """A startup that serves an installed generation looks at one reading of that
+    generation's manifests. It reads a manifest outside the generation at every step,
+    as a startup that serves none does, and so does every later add and reload."""
+    generation = tmp_path / "generation"
+
+    def write(name: str, shown: str) -> Path:
+        manifest = write_group_pack(generation / name, name, "v1")
+        manifest.write_text(
+            manifest.read_text() + f'\n[pack.presentation]\ndisplay_name = "{shown}"\n'
+        )
+        return manifest
+
+    async def scenario() -> None:
+        manifests = (
+            write("alpha", "Alpha"),
+            write("beta", "Beta one"),
+            write("gamma", "Gamma one"),
+        )
+        env = {"PYTHONPATH": os.pathsep.join(str(path.parent) for path in manifests)}
+        # Adding one member of a worker group reads every member's manifest.
+        alpha, beta, gamma = (
+            PackSpec(path, env=env, worker_group="models", group_manifests=manifests)
+            for path in manifests
+        )
+        composer = ServingComposer()
+        state = create_app(composer.composition.make_engine, {})[STATE_KEY]
+        names = ["alpha", "beta"]
+        keys = dict(zip(names, state.seed_composition(names), strict=True))
+        try:
+            async with startup_generation(
+                state,
+                composer,
+                keys,
+                strict=True,
+                installed_generation=None if served is None else tmp_path / served,
+            ) as staged:
+                await staged.add_pack(alpha)
+                write("beta", "Beta two")
+                added = await staged.add_pack(beta)
+                assert added.packs["beta"].display_name == (
+                    "Beta one" if served == "generation" else "Beta two"
+                )
+            # The reading ended with the startup: a later add and a reload read the files.
+            write("gamma", "Gamma two")
+            added = await composer.add_pack(gamma)
+            assert added.packs["gamma"].display_name == "Gamma two"
+            reloaded = await composer.reload_pack("beta")
+            assert reloaded.delta.packs["beta"].display_name == "Beta two"
+        finally:
+            await composer.close()
+
+    run_scenario(scenario())
+
+
 def test_concurrent_reload_and_removal_publish_in_composer_order(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

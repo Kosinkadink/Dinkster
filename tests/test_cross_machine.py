@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -33,7 +33,9 @@ from dinkster_graph import (
     resolve_hierarchical_placement,
 )
 from dinkster_schema import Input, Node, NodeSchema, Output, TypeExpr
+from dinkster_server.app import WorkerInfo
 from dinkster_server.asset_stream import open_verified_sized
+from dinkster_server.worker_routes import automatic_placement
 from dinkster_values import (
     CORE_INT,
     CORE_STRING,
@@ -314,6 +316,38 @@ def test_compute_affinity_pure_cpu_fastpath_and_anti_ping_pong_model_routing() -
     for gpu_or_sandwiched in ("ckpt", "dec1", "blur", "enc", "dec2"):
         assert plan.worker_for(gpu_or_sandwiched) == "cloud-a100"
     assert plan.worker_for("save") is None
+
+    async def held(digests: Sequence[str]) -> set[str]:
+        return {flux_digest}.intersection(digests)
+
+    workers = [
+        WorkerInfo(name="cold", status="connected", node_types=tuple(schemas), gpu_count=1),
+        WorkerInfo(
+            name="warm",
+            status="connected",
+            node_types=tuple(schemas),
+            gpu_count=1,
+            held_assets=held,
+        ),
+    ]
+    hints = dict.fromkeys(hybrid_graph.nodes, "auto")
+    routes = asyncio.run(automatic_placement(hybrid_graph, schemas, hints, workers))
+    assert routes == {**dict.fromkeys(hints, "warm"), "save": "local"}
+    workers.append(
+        WorkerInfo(
+            name="loaded",
+            status="connected",
+            node_types=tuple(schemas),
+            gpu_count=1,
+            held_assets=held,
+            resident_models=lambda: frozenset({"flux1-dev.safetensors"}),
+        )
+    )
+    routes = asyncio.run(automatic_placement(hybrid_graph, schemas, hints, workers))
+    assert routes == {**dict.fromkeys(hints, "loaded"), "save": "local"}
+    hints["ckpt"] = "cold"
+    routes = asyncio.run(automatic_placement(hybrid_graph, schemas, hints, workers))
+    assert routes == {**dict.fromkeys(hints, "cold"), "save": "local"}
 
 
 def test_worker_endpoint_provider_lease_and_direct_asset_sink_push(tmp_path: Path) -> None:

@@ -55,6 +55,7 @@ class WslContext:
             f"DINKSTER_SERVICES={os.environ.get('DINKSTER_SERVICES', 'production')}",
             self.python,
             "-I",
+            "-B",
             "-m",
             module,
             *(self.guest_path(value) if _UNC.fullmatch(value) else value for value in arguments),
@@ -224,12 +225,13 @@ def _dispatch(root: Path, operation: str, arguments: list[object]) -> object:
     if operation == "project-usage":
         from dinkster_library import LibraryError
 
-        roots, preferred = arguments
+        roots, preferred, details = arguments
         try:
             return home.installation_project_usage(
                 root,
                 frozenset(Path(value) for value in cast("list[str]", roots)),
                 Path(preferred) if isinstance(preferred, str) else None,
+                details=bool(details),
             )
         except LibraryError as error:
             return {"errorCode": error.code, "message": str(error)}
@@ -247,8 +249,6 @@ def _dispatch(root: Path, operation: str, arguments: list[object]) -> object:
             )
         except LibraryError as error:
             return {"errorCode": error.code, "message": str(error)}
-    if operation == "update-facts":
-        return home_setup.update_facts(root)
     if operation == "restore-plan":
         return home_setup.restore_facts(root, cast("int", arguments[0]))
     if operation == "current":
@@ -325,7 +325,7 @@ def main() -> None:
 
             command = library_command(Path(arguments.pop(0)), {}, acquire=False)
         else:
-            command = [sys.executable, "-I", "-m", "dinkster_supervisor.environment"]
+            command = [sys.executable, "-I", "-B", "-m", "dinkster_supervisor.environment"]
         os.execv(command[0], [*command, *arguments])
     try:
         request = json.load(sys.stdin)
