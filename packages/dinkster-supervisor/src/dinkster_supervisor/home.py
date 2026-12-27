@@ -215,6 +215,7 @@ from dinkster_store.http_endpoints import (
 )
 from dinkster_store.http_policy import install_response_compression
 from dinkster_store.primitives import read_text, replace_file
+from dinkster_store.run_selection import hold_selection
 from filelock import FileLock
 from yarl import URL
 
@@ -795,6 +796,8 @@ class Home:
         self.desktop_update = DesktopUpdate(self)
         self.updating = False
         self.selection_epoch = 0
+        self.run_selection = contextlib.ExitStack()
+        self.bound_epoch: int | None = None
         self.target: OpenTarget | None = None
         self.opened: list[OpenTarget] = []
         """Every engine this process opened, in order; shutdown stops them all."""
@@ -931,6 +934,7 @@ class Home:
             if self.target != target:
                 raise LookupError("The open installation changed during restart.")
             if self._task is not None and not self._task.done() and self.link.state != "starting":
+                self.run_selection.close()
                 self.selection_epoch += 1
                 self._set(state="starting")
                 # Allow graceful exit and termination (10 s each), descendant
@@ -1063,6 +1067,8 @@ class Home:
         await asyncio.to_thread(self.readers.close)
 
     async def _cancel(self) -> None:
+        self.run_selection.close()
+        self.bound_epoch = None
         if self._task is not None:
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -1547,6 +1553,15 @@ async def _route(request: web.Request) -> web.StreamResponse:
             return refused
         headers = request.headers.copy()
         del headers["X-Dinkster-Execution"]
+        request = request.clone(headers=headers)
+    if request.path in {"/api/environment", "/api/project-runs", "/api/workflows/check"}:
+        if home.bound_epoch != home.selection_epoch and home.link.state == "ready":
+            with contextlib.suppress(OSError):
+                home.run_selection.enter_context(hold_selection(home.home_id, home.selection_epoch))
+                home.bound_epoch = home.selection_epoch
+        headers = request.headers.copy()
+        headers["X-Dinkster-Home"] = home.home_id
+        headers["X-Dinkster-Selection"] = str(home.selection_epoch)
         request = request.clone(headers=headers)
     # No suspension after binding validation: the proxy captures this selection's
     # URL and registers for selection-change cancellation before its first await.

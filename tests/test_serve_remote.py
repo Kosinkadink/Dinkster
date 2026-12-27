@@ -624,7 +624,7 @@ def test_remote_vision_provider_preflights_with_consent_and_reports_actual_execu
             provider_manifest.read_text(encoding="utf-8")
             .replace(
                 'file = "assets/model.bin"',
-                f'urls = ["{source.make_url("/model.bin")}"]',
+                f'size = {len(model_bytes)}\nurls = ["{source.make_url("/model.bin")}"]',
             )
             .replace('artifacts = ["model"]', 'artifacts = ["model", "preview"]')
             + f'''\n[[pack.assets]]
@@ -714,6 +714,7 @@ file = "assets/preview.bin"
                 assert license_body["models"][0]["category"] == "unknown"
                 assert source_requests == 0
                 assert not AssetVault(daemon_vault).has(model_digest)
+                local_path.unlink()
                 body["assetSources"] = {model_digest: [str(source.make_url("/alternate.bin"))]}
                 changed_source = await client.post(
                     "/api/jobs", json={**body, "acquireAssets": [model_digest]}
@@ -733,6 +734,7 @@ file = "assets/preview.bin"
                 refused = await client.post("/api/jobs", json=body)
                 refused_body = await refused.json()
                 assert refused.status == 409, refused_body
+                review = refused_body["assets"][0].pop("review")
                 assert refused_body == {
                     "error": "assets-missing",
                     "message": "Required assets are unavailable.",
@@ -740,6 +742,8 @@ file = "assets/preview.bin"
                         {
                             "digest": model_digest,
                             "name": "Test model",
+                            "size": len(model_bytes),
+                            "worker": "box1",
                             "status": "missing",
                             "sources": [
                                 str(source.make_url("/model.bin")),
@@ -753,7 +757,11 @@ file = "assets/preview.bin"
                 assert not AssetVault(daemon_vault).has(model_digest)
                 assert app[STATE_KEY].queue.jobs() == []
 
-                body["acquireAssets"] = [model_digest]
+                stale = await client.post(
+                    "/api/jobs", json={**body, "assetSources": {}, "workerTransfers": [review]}
+                )
+                assert stale.status == 409 and source_requests == 0
+                body["workerTransfers"] = [review]
                 accepted = await client.post("/api/jobs", json=body)
                 assert accepted.status == 202
                 status = await wait_for_job(client, "provider", "first")
@@ -771,6 +779,13 @@ file = "assets/preview.bin"
                 }
                 assert source_requests == 2
                 assert AssetVault(daemon_vault).has(model_digest)
+                assert not vault.has(model_digest)
+                repeat = await client.post(
+                    "/api/jobs", json={**body, "jobId": "repeat", "workerTransfers": []}
+                )
+                assert repeat.status == 202, await repeat.text()
+                assert (await wait_for_job(client, "provider", "repeat"))["state"] == "completed"
+                assert source_requests == 2
 
                 rules.update(
                     {"commercial": "allow", "non-commercial": "refuse", "unknown": "refuse"}, 2

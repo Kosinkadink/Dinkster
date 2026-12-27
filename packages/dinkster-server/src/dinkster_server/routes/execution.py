@@ -56,6 +56,18 @@ async def submit(request: web.Request, *, body: JsonBody) -> web.Response:
 
 
 @routes.post(
+    "/api/project-runs",
+    audience={"frontend"},
+    capability="jobs:submit",
+    body=JsonBody,
+    body_limit=WORKFLOW_BODY_LIMIT,
+)
+async def submit_project(request: web.Request, *, body: JsonBody) -> web.Response:
+    # A separate path keeps an older engine from accepting an unguarded job.
+    return await handle_submit(request, body.value, guarded=True)
+
+
+@routes.post(
     "/api/workflows/check",
     audience={"frontend", "operator"},
     capability="jobs:submit",

@@ -427,6 +427,7 @@ from .secrets import (
 )
 from .settings import SETTING_DEFAULTS, SETTINGS_CATEGORIES, RuntimeSettings, add_settings_routes
 from .training_sessions import TRAINING_SESSIONS_KEY, TrainingSessionStore
+from .worker_routes import automatic_placement, worker_inputs
 
 if TYPE_CHECKING:
     from .routes.assets import DigestParams, ScopeQuery, SelectionQuery
@@ -1127,6 +1128,16 @@ class WorkerInfo:
     status: str
     node_types: tuple[str, ...]
     device_qualifiers: tuple[str, ...] = ()
+    gpu_count: int = 0
+    resident_models: Callable[[], frozenset[str]] | None = None
+    held_assets: Callable[[Sequence[str]], Awaitable[set[str]]] | None = None
+    preflight_inputs: (
+        Callable[
+            [Sequence[AssetNeed], frozenset[str], Mapping[str, Sequence[str]]],
+            Awaitable[list[dict[str, object]]],
+        ]
+        | None
+    ) = None
     machine_id: str | None = None
     """Host-authenticated identity, not a worker-supplied display name."""
     last_machine_id: str | None = None
@@ -1496,8 +1507,6 @@ class ServerState:
         self,
         graph: Graph,
         hints: Mapping[str, str],
-        *,
-        submitted_graph: Graph | None = None,
     ) -> None:
         if not hints:
             return
@@ -1505,23 +1514,7 @@ class ServerState:
         supported = {name: set(worker.node_types) for name, worker in workers.items()}
         nodes = placement_nodes(graph)
         for node_id, worker_name in hints.items():
-            node = nodes.get(node_id)
-            if node is None:
-                submitted_node = (
-                    None if submitted_graph is None else submitted_graph.nodes.get(node_id)
-                )
-                if isinstance(submitted_node, GraphNode):
-                    schema = self.schemas.get(submitted_node.node_type)
-                    if schema is not None and schema.selector is not None:
-                        raise ValueError(
-                            f"placement hint {node_id!r} names a selector node removed by "
-                            "selector lowering"
-                        )
-                if submitted_node is not None:
-                    raise ValueError(
-                        f"placement hint {node_id!r} names a node that was pruned by "
-                        "selector lowering"
-                    )
+            if node_id not in nodes:
                 raise ValueError(f"placement hint {node_id!r} names unknown node path")
             worker = workers.get(worker_name)
             if worker is None or worker_name == "auto":
@@ -3247,7 +3240,7 @@ async def _with_source_document(
 
 
 async def handle_submit(
-    request: web.Request, payload: object, *, check_only: bool = False
+    request: web.Request, payload: object, *, check_only: bool = False, guarded: bool = False
 ) -> web.Response:
     state = request.app[STATE_KEY]
     if not isinstance(payload, dict):
@@ -3354,19 +3347,33 @@ async def handle_submit(
         raise invalid_request(previews)
     library = request.app.get(LIBRARY_KEY)
     project = body.get("project", "default")
-    from .projects import validate_project
+    from .projects import guard_run, validate_project
 
     project_uid = await validate_project(
         request, project, expected=body.get("expectedEnvironmentId")
     )
+    check_destination = None
+    if guarded or "destination" in body:
+        check_destination = guard_run(request, body, project_uid, scope)
+    elif "expectedProjectUid" in body and (
+        not project_uid or body["expectedProjectUid"] != project_uid
+    ):
+        raise EndpointError(409, "project-changed", "Choose the project again.")
     asset_folders = _project_asset_folders(library, project)
     parsed = parse_asset_consent(body)
     if isinstance(parsed, str):
         raise invalid_request(parsed)
     consented, hinted_sources = parsed
-    if check_only and (consented or hinted_sources):
+    transfers = body.get("workerTransfers", [])
+    if not isinstance(transfers, list) or not all(
+        isinstance(t, str) for t in cast("list[object]", transfers)
+    ):
+        raise invalid_request("workerTransfers must be a list of review IDs")
+    reviews = frozenset(cast("list[str]", transfers))
+    if check_only and (consented or hinted_sources or transfers):
         raise invalid_request("workflow checks cannot acquire assets")
 
+    direct_models: set[str] = set()
     observations_recovered = False
     verified_local_digests: set[str] = set()
     acquired_any_assets = False
@@ -3385,7 +3392,7 @@ async def handle_submit(
         unchecked = {
             digest: name
             for digest, name in referenced.items()
-            if digest not in verified_local_digests
+            if digest not in verified_local_digests and digest not in direct_models
         }
         if not unchecked:
             return []
@@ -3432,6 +3439,9 @@ async def handle_submit(
         fingerprint_payload["workflowName"] = workflow_name
     if "project" in body:
         fingerprint_payload["project"] = project
+    if check_destination is not None:
+        fingerprint_payload["destination"] = body["destination"]
+        fingerprint_payload["projectUid"] = project_uid
     if export_snapshot is not None:
         fingerprint_payload["exportSnapshot"] = {
             "prompt": export_snapshot.prompt,
@@ -3469,7 +3479,11 @@ async def handle_submit(
     ).hexdigest()
     async with state.job_admission(client_id, job_id):
         existing = state.queue.get(client_id, job_id)
-        if not check_only and existing is not None and existing.state not in TERMINAL_STATES:
+        if (
+            not check_only
+            and existing is not None
+            and (check_destination is not None or existing.state not in TERMINAL_STATES)
+        ):
             if (
                 existing.authority_id != principal.authority_id
                 or existing.fingerprint != fingerprint
@@ -3512,18 +3526,32 @@ async def handle_submit(
                 ],
             )
         try:
-            state.validate_placement(
-                lowered.graph,
-                placement,
-                submitted_graph=graph,
-            )
+            # A selector can remove an entire branch, including nested overrides.
+            # Keep unknown paths so validation still rejects malformed requests.
+            if placement and lowered.graph is not graph:
+                for path in placement_nodes(graph).keys() - placement_nodes(lowered.graph).keys():
+                    placement.pop(path, None)
+            if "auto" in placement.values():
+                placement = await automatic_placement(
+                    lowered.graph, execution.schemas, placement, state.workers()
+                )
+            state.validate_placement(lowered.graph, placement)
         except ValueError as exc:
             raise invalid_request(str(exc)) from exc
         graph = lowered.graph
         targets = list(lowered.targets)
         # Facts and FILE_3D binding read source bytes, so admission must precede both.
+        remote_inputs: dict[str, list[AssetNeed]] = {}
         try:
             referenced = graph_asset_names(graph, execution.schemas, allow_local=allow_local)
+            if library is not None and any(name != "local" for name in placement.values()):
+                remote_inputs, direct_models = await asyncio.to_thread(
+                    worker_inputs, graph, execution.schemas, placement, library, scope, project
+                )
+                if direct_models:
+                    resolve_scope(principal, "assets:read", scope)
+                for digest in direct_models:
+                    referenced.pop(digest, None)
         except AssetError as error:
             raise invalid_request(str(error)) from error
         early_plan = await preflight_assets(referenced, graph)
@@ -3706,14 +3734,16 @@ async def handle_submit(
             (
                 remote_provider_digests,
                 remote_provider_plan,
-            ) = await execution.preflight_provider_assets(
-                preflight_graph, frozenset(consented), hinted_sources
-            )
-        remote_missing = {
-            digest
-            for entry in remote_provider_plan
-            if isinstance((digest := entry.get("digest")), str)
-        }
+            ) = await execution.preflight_provider_assets(preflight_graph, reviews, hinted_sources)
+        if remote_inputs:
+            workers = {worker.name: worker for worker in state.workers()}
+            for name, needs in remote_inputs.items():
+                worker = workers.get(name)
+                stage = worker.preflight_inputs if worker else None
+                if stage is None:
+                    raise invalid_request(f"Worker {name} cannot check input transfers.")
+                for entry in await stage(needs, reviews, {}):
+                    remote_provider_plan.append({**entry, "worker": name})
         local_plan: list[dict[str, object]] = []
         # Asset preflight (roadmap "templates/asset distribution"): with a
         # library configured, every asset identity the graph references must
@@ -3746,27 +3776,11 @@ async def handle_submit(
                     linked_provider_nodes=linked_provider_nodes,
                 )
                 for digest, need in declared.items():
-                    if digest in remote_provider_digests and digest not in remote_missing:
+                    if digest in remote_provider_digests:
                         continue
                     referenced.setdefault(digest, need.name)
         local_plan = await preflight_assets(referenced, preflight_graph)
-        if (
-            execution.preflight_provider_assets is not None
-            and remote_provider_plan
-            and any(digest in consented for digest in remote_missing)
-        ):
-            _digests, remote_provider_plan = await execution.preflight_provider_assets(
-                preflight_graph, frozenset(consented), hinted_sources
-            )
-        missing_assets: list[dict[str, object]] = []
-        seen_missing: set[str] = set()
-        for entry in [*local_plan, *remote_provider_plan]:
-            digest = entry.get("digest")
-            if isinstance(digest, str) and digest in seen_missing:
-                continue
-            if isinstance(digest, str):
-                seen_missing.add(digest)
-            missing_assets.append(entry)
+        missing_assets = [*local_plan, *remote_provider_plan]
         if missing_assets:
             raise EndpointError(
                 409, "assets-missing", "Required assets are unavailable.", assets=missing_assets
@@ -3802,6 +3816,8 @@ async def handle_submit(
         )
         if await validate_project(request, project) != project_uid:
             raise invalid_request("project is unavailable")
+        if check_destination is not None:
+            check_destination()
         # No await between this check and submit: preparation must not race an upload.
         if state.update_lease is not None and time.monotonic() < state.update_lease[1]:
             raise EndpointError(409, "update-pending", "Desktop is preparing to restart.")
@@ -3815,6 +3831,7 @@ async def handle_submit(
                 scope=scope,
                 project=project,
                 project_uid=project_uid,
+                check_destination=check_destination,
                 principal_id=principal.principal_id,
                 principal_kind=principal.kind,
                 owner_id=principal.owner_id,

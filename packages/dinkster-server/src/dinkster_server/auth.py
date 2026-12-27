@@ -485,22 +485,30 @@ def principal_for(request: web.Request) -> Principal:
     if RAW_PRINCIPAL_KEY not in request:
         return principal
     principal = request[RAW_PRINCIPAL_KEY]
+    return current_principal(
+        request.app, principal, stream=request.headers.get("Upgrade", "").lower() == "websocket"
+    )
+
+
+def current_principal(
+    app: web.Application, principal: Principal, *, stream: bool = False
+) -> Principal:
+    if principal is LOCAL_PRINCIPAL:
+        return principal
     if principal.browser_session_id is not None:
-        browser = request.app.get(BROWSER_AUTH_KEY)
+        browser = app.get(BROWSER_AUTH_KEY)
         if browser is None or not browser.current(principal):
             return replace(principal, grants={}, authorization_error="account-session-ended")
     if principal.expires_at is not None and principal.expires_at <= time.time():
         return replace(principal, grants={})
     try:
         if principal.delegation_id is not None:
-            authorization_error, owner_kind = request.app[DELEGATIONS_KEY].status(
-                principal.delegation_id
-            )
+            authorization_error, owner_kind = app[DELEGATIONS_KEY].status(principal.delegation_id)
             if authorization_error is not None:
                 return replace(principal, grants={}, authorization_error=authorization_error)
             if not principal.local:
                 assert principal.owner_id is not None
-                owner = _owner_authority(request.app, principal.owner_id, owner_kind)
+                owner = _owner_authority(app, principal.owner_id, owner_kind)
                 if isinstance(owner, str):
                     return replace(principal, grants={}, authorization_error=owner)
                 principal = replace(
@@ -511,9 +519,9 @@ def principal_for(request: web.Request) -> Principal:
                     },
                     issuer=owner.issuer,
                 )
-        return request.app[PRINCIPAL_PERMISSIONS_KEY].apply(principal)
+        return app[PRINCIPAL_PERMISSIONS_KEY].apply(principal)
     except web.HTTPServiceUnavailable:
-        if request.headers.get("Upgrade", "").lower() != "websocket":
+        if not stream:
             raise
         # Streams must withdraw authority, not write an HTTP error into a WebSocket.
         return replace(principal, grants={}, authorization_error="authorization-store-unavailable")
