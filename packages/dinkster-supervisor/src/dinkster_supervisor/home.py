@@ -1913,12 +1913,12 @@ def _plan_refusal(error: OSError | ValueError, unavailable: str) -> EndpointErro
 
 
 async def _plan_update(
-    request: web.Request, value: str, channel: str | None = None
+    request: web.Request, value: str, channel: str | None = None, selected: list[str] | None = None
 ) -> web.Response:
     root = await _known_root(request, value)
     try:
         jobs = request.app[SETUP_KEY]
-        plan = await jobs.plan_update(root, channel)
+        plan = await jobs.plan_update(root, channel, selected)
         return web.json_response({"plan": plan, "activeJob": jobs.active_job})
     except (OSError, ValueError) as error:
         raise _plan_refusal(error, "update-unavailable") from error

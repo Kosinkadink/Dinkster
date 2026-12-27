@@ -770,7 +770,9 @@ def prepare_registry_inputs(
             additions = tuple(
                 f"{row['pack']}@{row['version']}"
                 for row in reviewed
-                if row["publisher"] == "dinkster" and row["source"].partition(":")[0] == "registry"
+                if row["publisher"] == "dinkster"
+                and row["source"].partition(":")[0] == "registry"
+                and row["pack"] in cast("dict[str, object]", reviewed_registry["sourceWheels"])
             )
             if not pack_locks and prepare_locks is None:
                 output.mkdir()
@@ -783,6 +785,8 @@ def prepare_registry_inputs(
             if installed_lock is not None
             else ["--allow-missing"]
         )
+        if reviewed_registry is not None and reviewed_registry.get("retainSourcesOnly"):
+            selection.append("--retain-only")
         for addition in additions:
             selection.extend(["--add", addition])
         snapshot: list[str] = []

@@ -1613,6 +1613,7 @@ observed.preparation_progress = progress
         params = {"root": str(root), **({"entry": "1"} if operation == "restore" else {})}
         if operation == "update":
             params["channel"] = "nightly"
+            params["selected"] = "runtime"
         async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
             if opened:
                 await home.open(root, "main")
@@ -1656,6 +1657,8 @@ observed.preparation_progress = progress
                 plan_id = plan["id"]
                 if operation == "update":
                     assert plan["channel"] == "nightly" and plan["downloadBytes"] is None
+                    assert plan["selected"] == ["runtime"]
+                    assert plan["selectedChangeCount"] == plan["availableChangeCount"] == 1
             assert (root / "environment.json").read_bytes() == settings
             assert (root / "builds" / str(current) / "build.json").read_bytes() == previous
             expected_state = "ready" if opened else "stopped"

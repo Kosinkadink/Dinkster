@@ -1134,7 +1134,23 @@ def plan_restore(
         source_lock = _metadata(candidate).get("dinkster.lock")
         if source_lock not in sources:
             sources[source_lock] = _pack_source_missing(candidate, store)
-        return [*missing_inputs(candidate, store), *sources[source_lock]]
+        unavailable = missing_inputs(candidate, store)
+        provenance = json.loads(_metadata(candidate).get("artifact-sources.json", "{}"))
+        for row in sources[source_lock]:
+            # A recorded Git commit and archive digest bind the exact download.
+            # Only the approved restore may contact Git and verify the bytes.
+            pin = provenance.get("packs", {}).get(row["pack"], {})
+            source = str(row["source"])
+            if (
+                source.startswith("git:")
+                and pin.get("source") == source
+                and pin.get("artifactDigest") == row["identity"]
+                and re.fullmatch(r"[0-9a-f]{40}", str(pin.get("commit")))
+                and source.endswith("@" + pin["commit"])
+            ):
+                continue
+            unavailable.append(row)
+        return unavailable
 
     def availability(
         candidate: dict[str, object], unavailable: list[dict[str, object]]
@@ -1146,7 +1162,9 @@ def plan_restore(
             local_missing.extend(_pack_source_missing(candidate, store))
         blocked = {(row["kind"], str(row["identity"]), row["artifact"]) for row in unavailable}
         downloads = {
-            (row["kind"], str(row["identity"]), row["artifact"]): row
+            (row["kind"], str(row["identity"]), row["artifact"]): {
+                key: value for key, value in row.items() if key != "error"
+            }
             for row in local_missing
             if (row["kind"], str(row["identity"]), row["artifact"]) not in blocked
         }

@@ -404,7 +404,11 @@ class SetupJobs:
             del self._pack_identities[oldest]
         return facts
 
-    async def plan_update(self, root: Path, channel: str | None = None) -> dict[str, object]:
+    async def plan_update(
+        self, root: Path, channel: str | None = None, selected: list[str] | None = None
+    ) -> dict[str, object]:
+        if selected is not None and not selected:
+            raise SetupRefused("empty-selection", "Select at least one update choice.")
         if not root.is_absolute() or self._installations is None:
             raise SetupRefused("unknown-installation", "Choose a registered installation.")
         root = await asyncio.to_thread(resolve_installation_root, root)
@@ -419,10 +423,17 @@ class SetupJobs:
         ):
             if (channel or running["sourceChannel"]) != running["channel"]:
                 raise SetupRefused("setup-active", "An update for another channel is running.")
+            if selected is not None and sorted(selected) != running.get("selected"):
+                raise SetupRefused("setup-active", "An update with another selection is running.")
             return running
         facts = await self._plan_command(
-            root, "update", *(("--channel", channel) if channel is not None else ())
+            root,
+            "update",
+            *(("--channel", channel) if channel is not None else ()),
+            *(argument for choice in selected or () for argument in ("--select", choice)),
         )
+        if selected is not None:
+            facts["explicitSelection"] = selected
         facts["root"] = str(root)
         plan_id = uuid4().hex
         facts["id"] = plan_id
@@ -499,9 +510,14 @@ class SetupJobs:
                     )
                 facts = previous
             elif operation == "update":
-                facts = await self.plan_update(
-                    Path(cast("str", previous["root"])), cast("str", previous["channel"])
-                )
+                try:
+                    facts = await self.plan_update(
+                        Path(cast("str", previous["root"])),
+                        cast("str", previous["channel"]),
+                        cast("list[str] | None", previous.get("explicitSelection")),
+                    )
+                except SetupRefused as exc:
+                    raise SetupRefused("plan-changed", "Review a fresh update proposal.") from exc
                 if facts["stale"] or facts["approval"] != previous["approval"]:
                     raise SetupRefused("plan-changed", "Review a fresh update proposal.")
             else:
@@ -733,7 +749,15 @@ class SetupJobs:
                 ]
             else:
                 if operation == "update":
-                    assignments = ["--approve", cast("str", plan["approval"])]
+                    assignments = [
+                        "--approve",
+                        cast("str", plan["approval"]),
+                        *(
+                            argument
+                            for choice in cast("list[str]", plan.get("explicitSelection") or [])
+                            for argument in ("--select", choice)
+                        ),
+                    ]
                 elif context is not None:
                     port = cast("int", await asyncio.to_thread(context.call, root, "port"))
                     assignments = ["--port", str(port)]
