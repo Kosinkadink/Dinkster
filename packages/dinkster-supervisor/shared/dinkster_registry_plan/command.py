@@ -54,7 +54,7 @@ def _cmd_plan_registry_sources(args: argparse.Namespace) -> None:
             raise InstallError(f"target engine metadata refused: {exc}") from exc
         errors.append(f"target engine metadata refused: {exc}")
         engine = {"version": args.engine_version}
-    engine_packages = (
+    engine_packages: dict[str, str] = (
         artifacts.engine_package_versions(engine, args.variant)
         if "artifacts" in engine or engine.get("source") == "git"
         else {}
