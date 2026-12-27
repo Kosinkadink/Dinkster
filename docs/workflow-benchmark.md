@@ -209,7 +209,23 @@ each sample's `system.available_bytes`. A monitor outside the benchmark that
 enforces the plain limit still stops such a run at 16384 pages; give it the
 same rule with `PressureGuard(ram_qualified=True)` and pass each sample's
 available bytes as the fourth argument of `observe`, which refuses a sample
-without them.
+without them. A driver that builds its own sampler passes
+`MemorySampler(..., ram_qualified=True)`.
+
+With the flag the plain limits are followed beside the diagnostic rule and stop
+nothing: the report keeps their state under `memory.plain_pressure_guard`, so
+it shows whether and when a run without the flag would have stopped.
+
+The first stop of each rule is written to `memory.stops.jsonl`, beside the
+samples, in the sampling thread and before the server is halted, so it is on
+disk whatever the teardown does to the report; it is handed to the system, not
+forced to the disk, so it does not outlast a host reset. A row has `applied`
+(false for the plain limits of a diagnostic run), `job_outstanding`,
+`rolling_pages_out` at that sample, the guard's state then under `guard`, with
+its limits, reason and `epoch_ns`, and the whole sample under `sample`. The
+sample is line `guard.samples` of `memory.jsonl`. A run without a stop writes
+no such file, and the report names it under `memory.pressure_stops_file` only
+when it exists.
 
 The limits are constants in `tools/workflow_benchmark_guard.py`, not options.
 Reports record them with the pages written out, the peak rolling volume and the

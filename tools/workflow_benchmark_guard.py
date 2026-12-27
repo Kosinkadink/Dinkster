@@ -71,6 +71,7 @@ class PressureGuard:
         self.latest: dict[str, Any] | None = None
         self.adverse_since: float | None = None
         self.qualified_at: float | None = None
+        self.rolling = 0.0
         self.window: deque[tuple[float, float]] = deque()
         self.state: dict[str, Any] = {
             "samples": 0,
@@ -104,7 +105,7 @@ class PressureGuard:
             self.window.append((seconds, written))
         while self.window and self.window[0][0] <= seconds - LIMITS["rolling_seconds"]:
             self.window.popleft()
-        rolling = math.fsum(pages for _, pages in self.window)
+        rolling = self.rolling = math.fsum(pages for _, pages in self.window)
         if self.rule and ram >= self.rule["qualifying_ram_percent"]:
             self.qualified_at = seconds
         adverse = (

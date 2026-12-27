@@ -1200,7 +1200,7 @@ def main(system: str, argv: Sequence[str] | None = None) -> int:
             args.output / "memory.jsonl",
             args.gpu_uuid,
             functools.partial(job_outstanding, report),
-            args.ram_qualified_rolling_limit,
+            ram_qualified=args.ram_qualified_rolling_limit,
         )
         sampler.start()
         mounts = wait_ready(args, server, base)
