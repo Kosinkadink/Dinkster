@@ -70,6 +70,12 @@ class HomeEnrollment:
     def _write(self, record: dict[str, str] | None) -> None:
         atomic_write(self._path, json.dumps(record), mode=0o600)
 
+    def active(self, identity: str) -> dict[str, str] | None:
+        record = self._read()
+        if record and record["identity"] == identity and self.consent.permits(record["revision"]):
+            return record
+        return None
+
     async def prepare(self, body: EnrollmentBody) -> dict[str, str]:
         async with self.lock:
             if not self.consent.permits(body.revision):

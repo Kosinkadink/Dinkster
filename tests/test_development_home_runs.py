@@ -32,7 +32,7 @@ from dinkster_supervisor.home import Home, OpenTarget, create_home_app
 from dinkster_supervisor.home_enrollment import EnrollmentBody
 from dinkster_supervisor.routes.home import SELECTED_WORKFLOW
 
-from dinkster.development_home_runs import DevelopmentHomeRuns
+from dinkster.development_home_runs import DevelopmentHomeRuns, InstalledHome
 from dinkster.development_home_workflow import (
     DevelopmentWorkflow,
     OwnerSelection,
@@ -76,6 +76,33 @@ async def _enroll(home: Home) -> dict[str, str]:
     return await home.enrollment.prepare(
         EnrollmentBody("http://127.0.0.1:1", "alice", "Studio", revision)
     )
+
+
+def test_installed_binding_ends_on_consent_loss_or_supervisor_shutdown(tmp_path, monkeypatch):
+    store, active, _ = _studios(tmp_path, monkeypatch)
+    monkeypatch.setenv("DINKSTER_HOME_RUN_ROOT", str(active))
+
+    async def scenario():
+        home = Home(installations=lambda: frozenset(installation_roots(store)), stop=lambda _: None)
+        home.target = OpenTarget(active, "main")
+        home.link.state = "ready"
+        record = await _enroll(home)
+        assert home.enrollment.active(record["identity"]) == record
+        assert home.enrollment.active("http://127.0.0.1:2") is None
+        async with TestServer(create_home_app(home, frontend=None)) as listener:
+            async with aiohttp.ClientSession() as client:
+                async with client.get(listener.make_url("/supervisor/status")) as response:
+                    status = await response.json()
+            installed = InstalledHome(
+                status["homeId"], status["selectionEpoch"], home.target, home.enrollment
+            )
+            assert installed.ready()
+            home.remote_access.set_enabled(False)
+            assert home.enrollment.active(record["identity"]) is None
+        await home.close()
+        assert not installed.ready()
+
+    run_scenario(scenario())
 
 
 @pytest.mark.parametrize(

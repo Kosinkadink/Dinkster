@@ -86,8 +86,24 @@ ambiguous credential. No new enrollment replaces an unresolved one.
 
 ## Development relay
 
-Directory status reports `execution:false`. Normal startup does not install the
-development relay. Enrollment alone never grants access to projects or jobs.
+Directory status reports `execution:false`. Enrollment alone never grants
+access to projects or jobs. Managed startup defaults to no relay.
+
+For a dedicated QA installation only, set `DINKSTER_HOME_RUN_ROOT` to the
+absolute installation root before starting Home with runtime offline and the
+configured QA Identity. Use a fresh loopback engine without other authentication.
+This engine requires relay authentication and disables secret execution. Install
+the trusted offline node implementations in that generation before starting it.
+
+After enrollment, put a private v1 auth file `remote-run.toml` in that root
+with the enrolled subject and exact project grants below. This enables project
+discovery. Review `remote-request.json` after signed-in discovery: verify the
+subject, grant, enrollment, Home and selection. To approve one saved record,
+atomically write a private `remote-approval.json` with the current `challenge`,
+project `uid`, local `record`, integer `revision`, content `digest`, trusted
+node type list `nodes` and ordered target node IDs `targets`. Discover again.
+Remove the approval to withdraw the choice. Reconnection requires a fresh
+challenge. Remove the auth file to stop discovery or revoke remote access.
 
 An isolated test host can compose `DevelopmentHomeRuns` with an offline engine,
 a loopback Identity mailbox and explicit owner grants. Home polls outbound and
@@ -110,4 +126,5 @@ unsupported. Admission and dispatch both check the live selection and grants.
 
 Desktop uses a separate opaque run choice, receives only job keys and state,
 and can look up a lost admission response without repeating the submission.
-The mailbox is transient and does not provide a production transport.
+The durable QA relay receives the record and revision with an opaque run
+handle. Home compiles the saved graph locally. This is not production hosting.

@@ -26,7 +26,12 @@ from dinkster_supervisor.environment_stores import installation_id
 from dinkster_supervisor.home import HOME_KEY
 from dinkster_supervisor.routes.home import SELECTED_WORKFLOW, WorkflowRead
 
-from .development_home_runs import DevelopmentHomeRuns, loopback_origin, run_fingerprint
+from .development_home_runs import (
+    DevelopmentHomeRuns,
+    InstalledHome,
+    loopback_origin,
+    run_fingerprint,
+)
 from .workflow_overview import OVERVIEW_FORMAT, project_overview
 
 
@@ -66,7 +71,7 @@ class DevelopmentWorkflow:
 
     async def select_run(
         self, grant: str, record: str, targets: tuple[str, ...], acl: Path
-    ) -> None:
+    ) -> OwnerSelection:
         """Only the Home operator chooses the local record, targets and grant file."""
         self.select(None)
         binding = self._binding
@@ -97,6 +102,7 @@ class DevelopmentWorkflow:
             raise PermissionError("Home execution not authorized")
         self.select(selection)
         self._execution = (secrets.token_hex(32), acl, targets, run_fingerprint(expected, targets))
+        return selection
 
     def _allowed(self, selection: OwnerSelection, acl: Path) -> bool:
         owner = load_authenticator(acl).principal(selection.account)
@@ -130,9 +136,7 @@ class DevelopmentWorkflow:
             raise denied
         try:
             await self.relay.resolve({**proof, "handle": permit.handle})
-            original = await read_selected_workflow(
-                self.relay.listener, token, permit.handle, permit.record
-            )
+            original = await self._original(permit, token)
             expected = _plain_graph(original, self.relay.offline_nodes)
             if (
                 self._binding is not binding
@@ -212,13 +216,10 @@ class DevelopmentWorkflow:
             or message.get("revision") != permit.revision
         ):
             raise denied
-        # Re-read through the authenticated listener on confirmation too. It checks
-        # the pinned digest and the current installation and grants on both sides.
+        # Recheck the pinned digest, installation and grants on confirmation too.
         principal = self.relay.principal()
         try:
-            original = await read_selected_workflow(
-                self.relay.listener, token, permit.handle, permit.record
-            )
+            original = await self._original(permit, token)
             # Confirmation verifies the same digest; do not delay key release
             # with another parse after the listener's final authorization check.
             data = (
@@ -282,6 +283,13 @@ class DevelopmentWorkflow:
             and database_identity(self.root) == self.library.database_identity == identity
         )
 
+    async def _original(self, permit: OwnerSelection, token: str) -> bytes:
+        if isinstance(self.relay.home, InstalledHome):
+            return await self._read(permit, token)
+        return await read_selected_workflow(
+            self.relay.listener, token, permit.handle, permit.record
+        )
+
     async def answer(self, request: web.Request, body: WorkflowRead) -> bytes:
         binding = self._binding
         permit, token = binding
@@ -296,6 +304,13 @@ class DevelopmentWorkflow:
             or body.record != permit.record
             or body.handle != permit.handle
         ):
+            raise denied
+        return await self._read(permit, token)
+
+    async def _read(self, permit: OwnerSelection, token: str) -> bytes:
+        binding = self._binding
+        denied = EndpointError(403, "workflow-unavailable", "Workflow unavailable")
+        if binding != (permit, token):
             raise denied
 
         async def check(selection: OwnerSelection) -> None:

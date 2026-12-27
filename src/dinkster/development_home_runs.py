@@ -1,4 +1,4 @@
-"""Opt-in, isolated Home relay. Never installed by normal startup."""
+"""Opt-in Home relay for a dedicated offline engine."""
 
 from __future__ import annotations
 
@@ -22,7 +22,8 @@ from dinkster_server.queue import Job
 from dinkster_store.http_endpoints import EndpointError
 from dinkster_supervisor.environment_state import read_current, read_environment_identity
 from dinkster_supervisor.environment_stores import installation_id, installation_name
-from dinkster_supervisor.home import Home
+from dinkster_supervisor.home import Home, OpenTarget
+from dinkster_supervisor.home_enrollment import HomeEnrollment
 
 if TYPE_CHECKING:
     from .development_home_workflow import DevelopmentWorkflow
@@ -61,6 +62,24 @@ def run_fingerprint(graph: object, targets: object) -> str:
     return digest_bytes(json.dumps([graph, targets], sort_keys=True, allow_nan=False).encode())
 
 
+@dataclass(frozen=True)
+class InstalledHome:
+    """The engine observes the live supervisor selection through its process lock."""
+
+    home_id: str
+    selection_epoch: int
+    target: OpenTarget
+    enrollment: HomeEnrollment
+
+    async def installations(self) -> frozenset[Path]:
+        return frozenset({self.target.root})
+
+    def ready(self) -> bool:
+        from dinkster_store.run_selection import selection_current
+
+        return selection_current(self.home_id, str(self.selection_epoch))
+
+
 @dataclass
 class Submission:
     operation: str
@@ -73,7 +92,7 @@ class DevelopmentHomeRuns:
 
     def __init__(
         self,
-        home: Home,
+        home: Home | InstalledHome,
         listener: str,
         record: Mapping[str, str],
         *,
@@ -82,7 +101,9 @@ class DevelopmentHomeRuns:
         job_for_run: Callable[[str], Job | None],
         offline_nodes: frozenset[str],
     ) -> None:
-        if home.target is None or home.link.state != "ready":
+        if home.target is None or not (
+            home.ready() if isinstance(home, InstalledHome) else home.link.state == "ready"
+        ):
             raise ValueError("Choose a ready installation")
         self.home = home
         self.target = home.target
@@ -177,7 +198,11 @@ class DevelopmentHomeRuns:
         if (
             self.home.target != self.target
             or self.epoch != self.home.selection_epoch
-            or self.home.link.state != "ready"
+            or not (
+                self.home.ready()
+                if isinstance(self.home, InstalledHome)
+                else self.home.link.state == "ready"
+            )
         ):
             raise EndpointError(409, "destination-changed", "Choose the installation again")
         return replace(person, grants=grants)
