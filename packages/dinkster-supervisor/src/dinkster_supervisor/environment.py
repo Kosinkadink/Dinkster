@@ -498,6 +498,8 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
         raise EnvironmentError("offline setup requires published source and dependency locks")
     developing = args.operation == "develop"
     source_engine = getattr(args, "engine_checkout", None)
+    if source_engine is not None and getattr(args, "select", None) is not None:
+        raise EnvironmentError("Selective updates require a published channel engine")
     if getattr(args, "source_approval", None) and source_engine is None:
         raise EnvironmentError("--source-approval requires --engine-source")
     frontend_version = getattr(args, "frontend_version", None)
@@ -1076,9 +1078,10 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
     update_review = None
     reviewed_registry = None
     if args.operation == "update" and source_engine is None:
-        from .environment_update import review_registry, review_update
+        from .environment_update import review_registry, review_update, select_update_inputs
 
         assert catalog is not None and previous_root is not None
+        selected_changes = cast("list[str] | None", getattr(args, "select", None))
         review_base = custom or catalog.bases[dependency_variant]
         if args.catalog_lock is None:
             reviewed_registry = review_registry(root, previous_root, catalog, review_base)
@@ -1108,18 +1111,27 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
             base=review_base,
             base_id=review_base_id,
             desktop_version=args.desktop_version,
+            selected=selected_changes,
         )
         result.update(update_review)
         plan.append("components: " + json.dumps(update_review["components"], ensure_ascii=True))
         plan.append("affected projects: " + json.dumps(update_review["impact"], ensure_ascii=True))
-        plan.append(f"apply with --channel {channel} --approve {update_review['approval']} --yes")
+        apply_args = "".join(f" --select {choice}" for choice in selected_changes or [])
+        apply_args += f" --approve {update_review['approval']} --yes"
+        plan.append(f"apply with --channel {channel}{apply_args}")
         if args.approve is not None and args.approve != update_review["approval"]:
             result["errorCode"] = "plan-changed"
             raise EnvironmentError("Update proposal changed; review a new plan")
         if update_review["channelChanged"] and not args.plan and args.approve is None:
             raise EnvironmentError("Changing channel requires --plan, then --approve its digest")
+        if selected_changes is not None and not args.plan and args.approve is None:
+            raise EnvironmentError("Selective updates require --plan, then --approve its digest")
         if update_review["stale"] and not args.plan:
             raise EnvironmentError("Release metadata is stale; check online before applying")
+        if selected_changes is not None:
+            catalog, reviewed_registry = select_update_inputs(
+                previous_root, catalog, reviewed_registry, result, store
+            )
     if not _confirmed(args, plan):
         return 0
 
@@ -1197,6 +1209,8 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
                 if custom is not None
                 else refreshed.channel.base_for(dependency_variant),
                 desktop_version=args.desktop_version,
+                selected=selected_changes,
+                refresh_registry=True,
             )
             if observed["stale"] or observed["approval"] != update_review["approval"]:
                 result["errorCode"] = "plan-changed"
@@ -2803,6 +2817,9 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     develop.set_defaults(from_scratch=True, engine_release=None, base_id=None)
     update = commands.add_parser("update", help="build and activate a channel's next snapshot")
     update.add_argument("--approve", help="require the exact reviewed update proposal digest")
+    update.add_argument(
+        "--select", action="append", help="apply only this reviewed choice id; repeat for a subset"
+    )
     update.add_argument(
         "--desktop-version", help="running Desktop version, when launched by Desktop"
     )

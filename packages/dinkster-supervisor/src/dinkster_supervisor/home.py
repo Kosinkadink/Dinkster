@@ -88,6 +88,15 @@ unknown requests. Origins include execution parts, not operator grants.
 and returns ``root``, ``current`` and the recorded ``history``, including entries
 whose build trees were collected. Unreadable history answers 503, not an empty list.
 History entries with ``buildKind: development`` identify builds from selected sources.
+Each entry's ``software`` lists recorded engine, base, editor, compiler and pack
+names, versions and digests; missing historical versions stay null.
+``GET /supervisor/installations/restore`` reviews ``currentSoftware`` against
+``requestedSoftware``, ``restartRequired`` and ``affectedProjects`` (null when
+unknown, with ``affectedProjectsError`` when a read fails). ``availability``
+distinguishes ``availableLocally``, ``downloadRequired`` and ``unavailableExact``;
+artifact sizes are included when recorded. Alternatives include their software
+and availability alongside the existing substitutions and approval. Review never
+acquires payloads or changes software, projects or the next update channel.
 ``GET /supervisor/installations/facts`` returns the registered root's selected
 ``current`` generation, recorded ``build`` identity with its friendly ``label``,
 observed ``engines`` and ``host`` (``kind: local`` or configured ``kind: wsl``
@@ -1904,12 +1913,12 @@ def _plan_refusal(error: OSError | ValueError, unavailable: str) -> EndpointErro
 
 
 async def _plan_update(
-    request: web.Request, value: str, channel: str | None = None
+    request: web.Request, value: str, channel: str | None = None, selected: list[str] | None = None
 ) -> web.Response:
     root = await _known_root(request, value)
     try:
         jobs = request.app[SETUP_KEY]
-        plan = await jobs.plan_update(root, channel)
+        plan = await jobs.plan_update(root, channel, selected)
         return web.json_response({"plan": plan, "activeJob": jobs.active_job})
     except (OSError, ValueError) as error:
         raise _plan_refusal(error, "update-unavailable") from error
@@ -1932,6 +1941,20 @@ async def _plan_restore(request: web.Request, query: RestoreQuery) -> web.Respon
     try:
         jobs = request.app[SETUP_KEY]
         plan = await jobs.plan_restore(root, query.entry)
+        home = request.app[HOME_KEY]
+        try:
+            usage = await asyncio.to_thread(
+                installation_project_usage,
+                root,
+                await home.installations(),
+                home.target.root if home.target is not None else home.default_root,
+                home.readers,
+                details=True,
+            )
+            plan["affectedProjects"] = usage.get("items")
+        except (OSError, ValueError, LibraryError) as error:
+            plan["affectedProjects"] = None
+            plan["affectedProjectsError"] = str(error)
         return web.json_response({"plan": plan, "activeJob": jobs.active_job})
     except (OSError, ValueError) as error:
         raise _plan_refusal(error, "restore-unavailable") from error
@@ -2334,7 +2357,7 @@ async def _open_installation_folder(request: web.Request, value: str) -> web.Res
 
 
 async def _installation_history(request: web.Request, value: str) -> web.Response:
-    from .environment_history import history
+    from .environment_history import history, software_components
     from .environment_state import read_current
 
     root = await _known_root(request, value)
@@ -2345,6 +2368,7 @@ async def _installation_history(request: web.Request, value: str) -> web.Respons
         entries = [
             {
                 **entry,
+                "software": software_components(cast("dict[str, object]", entry["snapshot"])),
                 **(
                     {"buildKind": "development"}
                     if "development-sources.json"

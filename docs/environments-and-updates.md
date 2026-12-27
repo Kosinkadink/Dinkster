@@ -824,6 +824,30 @@ settings, source and target channels, variant, mirrors, component metadata,
 explicit inputs and named affected projects. Both paths recheck those inputs
 under the writer lock and after candidate health. Changed inputs require a new
 review. Cached channel metadata is labeled stale and cannot be applied.
+The review's `choices` count selectable changes, not component rows:
+engine, editor, compiler and base changes form one `runtime` choice. A changed
+pack gets its own `pack:<name>` choice only when its published source and locks
+work with both the retained and target runtime, and retaining its old source
+needs no dependency-lock change. Otherwise it travels with the runtime.
+Unchanged components and launcher offers never become choices.
+`availableChangeCount` counts choices; `selectedChangeCount` counts the selected
+subset. Repeat `--select <choice-id>` when reviewing a subset, then repeat the
+same selection with `--approve <digest> --yes` to apply it. Omitting `--select`
+preserves the default complete update. Empty, duplicate and unknown choices
+are refused. Channel switches require the complete compatible target selection.
+Selective plans require published inputs and unchanged variant and pack placement;
+local overrides keep the existing complete-update CLI flow. A target engine
+without exact-retention support refuses a runtime-only update rather than
+refreshing unselected packs.
+Home's existing update GET accepts repeated `selected` query values and returns
+a new plan ID for that subset; its update POST still accepts only `planId`.
+The supervisor retains unselected runtime manifests, source identities and pack
+locks through activation, and rechecks published registry metadata before
+candidate publication and activation. Selected updates report affected projects
+or explicitly unknown impact (`impactKnown: false`), and require a candidate
+activation/restart. Channel switching refuses unknown impact. Download estimates
+remain explicitly unknown when pack and helper payloads cannot be counted; review
+fetches metadata only and never stages their artifacts.
 `--desktop-version` checks the channel's minimum Desktop version before staging;
 Home forwards `DINKSTER_DESKTOP_VERSION` when supplied by its launcher.
 The component preview distinguishes native tools offers (`application: launcher`)

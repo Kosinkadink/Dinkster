@@ -840,7 +840,33 @@ environment.main()
             response = await client.get(
                 "/supervisor/installations/restore", params={"root": str(root), "entry": "1"}
             )
+            assert response.status == 200, await response.text()
             restore = (await response.json())["plan"]
+            assert restore["restartRequired"] is True
+            assert restore["currentSoftware"][0]["kind"] == "engine"
+            assert restore["requestedSoftware"][0]["kind"] == "engine"
+            assert restore["availability"]["availableLocally"] is True
+            assert restore["affectedProjects"] is None
+            assert "library is missing" in restore["affectedProjectsError"]
+            from dinkster_library import LibraryClient
+            from dinkster_supervisor.environment_library import project_preference
+
+            with LibraryClient(tmp_path / "library") as helper:
+                project = helper.call("projects.register", id="study", name="Color study")[
+                    "project"
+                ]
+                project_preference(
+                    cast(dict[str, object], project),
+                    remember=(root / "environment-id").read_text().strip(),
+                )
+            response = await client.get(
+                "/supervisor/installations/restore", params={"root": str(root), "entry": "1"}
+            )
+            assert response.status == 200, await response.text()
+            restore = (await response.json())["plan"]
+            assert {row["id"]: row["name"] for row in restore["affectedProjects"]}["study"] == (
+                "Color study"
+            )
             response = await client.post(
                 "/supervisor/installations/restore",
                 json={"planId": restore["alternatives"][0]["planId"]},
@@ -1587,6 +1613,7 @@ observed.preparation_progress = progress
         params = {"root": str(root), **({"entry": "1"} if operation == "restore" else {})}
         if operation == "update":
             params["channel"] = "nightly"
+            params["selected"] = "runtime"
         async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
             if opened:
                 await home.open(root, "main")
@@ -1630,6 +1657,8 @@ observed.preparation_progress = progress
                 plan_id = plan["id"]
                 if operation == "update":
                     assert plan["channel"] == "nightly" and plan["downloadBytes"] is None
+                    assert plan["selected"] == ["runtime"]
+                    assert plan["selectedChangeCount"] == plan["availableChangeCount"] == 1
             assert (root / "environment.json").read_bytes() == settings
             assert (root / "builds" / str(current) / "build.json").read_bytes() == previous
             expected_state = "ready" if opened else "stopped"

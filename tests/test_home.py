@@ -3734,12 +3734,18 @@ def test_saved_projects_follow_their_installation_through_update_and_rollback(
 
 def test_installation_history_reads_recorded_entries_without_retained_builds(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import shutil
 
     from dinkster_supervisor.environment_history import prepare_entry, publish_entry
+    from dinkster_supervisor.environment_state import content_digest
     from test_environment_state import _generation
 
+    monkeypatch.setattr(
+        "dinkster_supervisor.environment_history.wheel_compatibility",
+        lambda _: {"tags": ["py3-none-any"], "markers": {}},
+    )
     root, empty = tmp_path / "nightly", tmp_path / "empty"
     empty.mkdir()
     for number, version in ((1, "0.3.1"), (2, "0.4.2")):
@@ -3747,6 +3753,36 @@ def test_installation_history_reads_recorded_entries_without_retained_builds(
         generation = manifest.parent
         record = json.loads(manifest.read_text())
         record["engine"]["version"] = version
+        software = {
+            "base-manifest.json": {"label": "cpu-base-1"},
+            "engine-manifest.json": {"frontend": {"version": "0.1.0", "sha256": "a" * 64}},
+            "installed-wheels.json": {
+                "wheels": [
+                    {
+                        "filename": f"dinkster_frontend-0.{number}.0-py3-none-any.whl",
+                        "sha256": str(number) * 64,
+                    },
+                    {
+                        "filename": f"dinkster_workflow-0.{number}.0-py3-none-any.whl",
+                        "sha256": str(number + 2) * 64,
+                    },
+                ]
+            },
+            "dinkster.lock": {
+                "packs": [
+                    {
+                        "pack": "alpha",
+                        "version": f"{number}.0.0",
+                        "artifactDigest": "blake3:" + str(number) * 64,
+                    },
+                    {"pack": "beta", "version": "3.2.1", "artifactDigest": "blake3:" + "c" * 64},
+                ]
+            },
+        }
+        for name, document in software.items():
+            path = generation / name
+            path.write_text(json.dumps(document))
+            record["files"][name] = content_digest(path)
         manifest.write_text(json.dumps(record))
         publish_entry(
             root,
@@ -3787,6 +3823,45 @@ def test_installation_history_reads_recorded_entries_without_retained_builds(
                 "0.4.2",
             ]
             assert [entry["reason"] for entry in body["history"]] == ["setup", "update"]
+            for number, event in enumerate(body["history"], 1):
+                assert event["software"] == [
+                    {
+                        "kind": "engine",
+                        "name": "dinkster-engine",
+                        "version": "0.3.1" if number == 1 else "0.4.2",
+                        "digest": event["snapshot"]["engine"]["release"],
+                    },
+                    {
+                        "kind": "base",
+                        "name": event["snapshot"]["base"]["variant"],
+                        "version": "cpu-base-1",
+                        "digest": event["snapshot"]["base"]["id"],
+                    },
+                    {
+                        "kind": "editor",
+                        "name": "dinkster-frontend",
+                        "version": f"0.{number}.0",
+                        "digest": "sha256:" + str(number) * 64,
+                    },
+                    {
+                        "kind": "compiler",
+                        "name": "dinkster-workflow",
+                        "version": f"0.{number}.0",
+                        "digest": "sha256:" + str(number + 2) * 64,
+                    },
+                    {
+                        "kind": "pack",
+                        "name": "alpha",
+                        "version": f"{number}.0.0",
+                        "digest": "blake3:" + str(number) * 64,
+                    },
+                    {
+                        "kind": "pack",
+                        "name": "beta",
+                        "version": "3.2.1",
+                        "digest": "blake3:" + "c" * 64,
+                    },
+                ]
             assert all("buildKind" not in entry for entry in body["history"])
             known_empty = await (await client.get(endpoint, params={"root": str(empty)})).json()
             assert known_empty == {"root": str(empty.resolve()), "current": None, "history": []}
