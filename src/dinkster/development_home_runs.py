@@ -1,0 +1,426 @@
+"""Opt-in, isolated Home relay. Never installed by normal startup."""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import re
+import secrets
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import TYPE_CHECKING, cast
+from urllib.parse import urlsplit
+
+import aiohttp
+from dinkster_graph import graph_to_wire
+from dinkster_server.auth import Principal
+from dinkster_server.queue import Job
+from dinkster_store.http_endpoints import EndpointError
+from dinkster_supervisor.environment_state import read_current, read_environment_identity
+from dinkster_supervisor.environment_stores import installation_id, installation_name
+from dinkster_supervisor.home import Home
+
+if TYPE_CHECKING:
+    from .development_home_workflow import DevelopmentWorkflow
+
+WORKFLOW_READ = "/api/selected-workflow"
+PROJECT_RUNS = "/api/project-runs"
+JOB_PATH = re.compile(
+    r"/api/jobs/(?!by-ref/)([a-zA-Z0-9_:-][a-zA-Z0-9_.:-]{0,127})/([a-zA-Z0-9_:-][a-zA-Z0-9_.:-]{0,127})"
+)
+
+
+def loopback_origin(value: str) -> str:
+    url = urlsplit(value)
+    if (
+        url.scheme != "http"
+        or url.hostname not in {"127.0.0.1", "::1"}
+        or url.username is not None
+        or url.password is not None
+        or url.query
+        or url.fragment
+        or url.path not in {"", "/"}
+    ):
+        raise ValueError("isolated Home runs require a literal loopback HTTP origin")
+    return value.rstrip("/")
+
+
+@dataclass
+class Submission:
+    operation: str
+    proof: dict[str, object]
+    run_id: str | None = None
+
+
+class DevelopmentHomeRuns:
+    """Compose with a dedicated offline engine's authenticator and prepare_remote_run."""
+
+    def __init__(
+        self,
+        home: Home,
+        listener: str,
+        record: Mapping[str, str],
+        *,
+        authorize: Callable[[], Principal | None],
+        authorized_installations: Callable[[], frozenset[str]],
+        job_for_run: Callable[[str], Job | None],
+        local_model_node: str,
+    ) -> None:
+        if home.target is None or home.link.state != "ready":
+            raise ValueError("Choose a ready installation")
+        self.home = home
+        self.target = home.target
+        self.epoch = home.selection_epoch
+        self.listener = loopback_origin(listener)
+        self.record = dict(record)
+        self.identity = loopback_origin(record["identity"]) + "/development/homes/" + record["id"]
+        self.credential = record["token"]
+        self.subject = record["subject"]
+        self.authorize = authorize
+        self.authorized_installations = authorized_installations
+        self.handle_key = secrets.token_bytes(32)
+        self.job_for_run = job_for_run
+        self.model = local_model_node
+        self.bearer = secrets.token_hex(32)
+        self.operations: dict[tuple[str, str], Submission] = {}
+
+    def inventory(self, roots: frozenset[Path], grant: str) -> list[dict[str, object]]:
+        allowed = self.authorized_installations()
+        rows: list[dict[str, object]] = []
+        seen: set[str] = set()
+        for root in sorted(roots):
+            key = installation_id(root)
+            if key not in allowed:
+                continue
+            if key in seen or Path(key).resolve(strict=True) != root:
+                raise ValueError("Ambiguous installation")
+            seen.add(key)
+            environment = read_environment_identity(root)
+            snapshot = read_current(root)
+            if not environment or not snapshot:
+                continue
+            binding = json.dumps([grant, key, str(root), environment, snapshot]).encode()
+            rows.append(
+                {
+                    "handle": hmac.digest(self.handle_key, binding, "sha256").hex(),
+                    "name": installation_name(root) or "Installation",
+                    "selected": root == self.target.root,
+                    "environmentId": environment,
+                    "snapshot": str(snapshot),
+                }
+            )
+        return rows
+
+    async def resolve(self, message: Mapping[str, object]) -> list[dict[str, object]]:
+        grants = self.principal().grants
+        grant = message.get("grant")
+        if not isinstance(grant, str) or not grant:
+            raise EndpointError(403, "home-access-ended", "Home access ended")
+        try:
+            rows = await asyncio.to_thread(self.inventory, await self.home.installations(), grant)
+        except (OSError, ValueError):
+            raise EndpointError(
+                409, "destination-changed", "Choose the installation again"
+            ) from None
+        if self.principal().grants != grants:
+            raise EndpointError(403, "home-project-ended", "Project access changed")
+        if message.get("read") == "/supervisor/status":
+            return rows
+        for row in rows:
+            if row["selected"] and row["handle"] == message.get("handle"):
+                destination = message.get("destination")
+                if destination is None or (
+                    isinstance(destination, dict)
+                    and destination.get("environmentId") == row["environmentId"]
+                    and destination.get("snapshot") == row["snapshot"]
+                ):
+                    return rows
+        raise EndpointError(409, "destination-changed", "Choose the installation again")
+
+    def principal(self) -> Principal:
+        person = self.authorize()
+        if (
+            not self.home.enrollment.permits(self.record)
+            or not person
+            or person.local
+            or person.kind != "human"
+            or person.principal_id != self.subject
+            or person.authority_id != self.subject
+            or person.authorization_error
+            or (person.expires_at is not None and person.expires_at <= time.time())
+        ):
+            raise EndpointError(403, "home-access-ended", "Home access ended")
+        grants = {
+            scope: capabilities & {"assets:read", "jobs:submit", "jobs:read"}
+            for scope, capabilities in person.grants.items()
+            if scope.startswith("project:") and "assets:read" in capabilities
+        }
+        if not grants:
+            raise EndpointError(403, "home-project-ended", "Project access ended")
+        if (
+            self.home.target != self.target
+            or self.epoch != self.home.selection_epoch
+            or self.home.link.state != "ready"
+        ):
+            raise EndpointError(409, "destination-changed", "Choose the installation again")
+        return replace(person, grants=grants)
+
+    async def authenticate(self, token: str) -> Principal | None:
+        if secrets.compare_digest(token, self.bearer):
+            try:
+                return self.principal()
+            except EndpointError:
+                return None
+        return None
+
+    async def mailbox(self, path: str, body: dict[str, object] | None = None) -> dict[str, object]:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+            async with session.post(
+                self.identity + path,
+                headers={"Authorization": "Bearer " + self.credential},
+                json=body,
+                allow_redirects=False,
+            ) as response:
+                if response.status != 200:
+                    raise EndpointError(403, "home-request-ended", "Identity refused the request")
+                return cast("dict[str, object]", await response.json())
+
+    async def forward(
+        self, path: str, *, body: dict[str, object] | None = None, cursor: str = ""
+    ) -> dict[str, object]:
+        self.principal()
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+            async with session.request(
+                "GET" if body is None else "POST",
+                self.listener + path,
+                headers={"Authorization": "Bearer " + self.bearer},
+                params={"cursor": cursor} if cursor else {},
+                json=body,
+                allow_redirects=False,
+            ) as response:
+                if response.status != (200 if body is None else 202):
+                    status = (
+                        409
+                        if body is not None and response.status in {404, 405}
+                        else response.status
+                    )
+                    raise EndpointError(status, "home-refused", "Home refused the request")
+                result = cast("dict[str, object]", await response.json())
+        self.principal()
+        return result
+
+    async def projects(self, cursor: str) -> dict[str, object]:
+        rows: list[dict[str, object]] = []
+        scopes = self.principal().grants.keys()
+        size = 0
+        while True:
+            page = await self.forward("/api/projects", cursor=cursor)
+            if scopes != self.principal().grants.keys():
+                raise EndpointError(403, "home-project-ended", "Project access changed")
+            for item in cast("list[dict[str, object]]", page["items"]):
+                if (
+                    item["deleted"]
+                    or not item.get("uid")
+                    or "project:" + str(item["uid"]) not in scopes
+                ):
+                    continue
+                row = {k: item[k] for k in ("id", "uid", "name")}
+                size += len(json.dumps(row)) + 2
+                if size > 9800:
+                    if not rows:
+                        raise EndpointError(413, "project-too-large", "Project name too large")
+                    return {"items": rows, "cursor": rows[-1]["id"]}
+                rows.append(row)
+            if not page.get("cursor"):
+                return {"items": rows, "cursor": None}
+            cursor = str(page["cursor"])
+
+    async def read(self, message: Mapping[str, object]) -> dict[str, object]:
+        path = str(message["read"])
+        if path == "/supervisor/status":
+            status = await self.forward(path)
+            if (
+                status.get("role") != "home"
+                or status.get("state") != "ready"
+                or status.get("homeId") != self.home.home_id
+                or cast(dict[str, object], status.get("open") or {}).get("root")
+                != str(self.target.root)
+            ):
+                raise EndpointError(409, "destination-changed", "Choose the installation again")
+            rows = await self.resolve(message)
+            scopes = json.dumps(sorted(self.principal().grants)).encode()
+            return {k: status[k] for k in ("role", "state", "homeId", "protocol")} | {
+                "readRevision": hmac.digest(self.handle_key, scopes, "sha256").hex(),
+                "installations": [
+                    {k: row[k] for k in ("handle", "name", "selected")} for row in rows
+                ],
+            }
+        await self.resolve(message)
+        if path == "/api/environment":
+            project, uid = message.get("project"), message.get("expectedProjectUid")
+            if (
+                not isinstance(project, str)
+                or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", project)
+                or not isinstance(uid, str)
+                or not uid
+            ):
+                raise EndpointError(409, "project-changed", "Choose the project again")
+            scope = "project:" + uid
+            if not self.principal().allows_in(scope, "jobs:submit"):
+                raise EndpointError(
+                    403, "home-execution-denied", "Project execution is not allowed"
+                )
+            result = await self.forward(path)
+            destination = cast(dict[str, object], result.get("runDestination") or {})
+            if (
+                destination.get("homeId") != self.home.home_id
+                or destination.get("selection") != str(self.epoch)
+                or destination.get("principalId") != self.subject
+                or destination.get("ownerId") != self.subject
+            ):
+                raise EndpointError(409, "destination-changed", "Choose the installation again")
+            # The same caller can have grants on both sides of a delete and recreate.
+            # Check the live row after the environment read, before releasing its destination.
+            row = (await self.forward("/api/projects/" + project)).get("project")
+            if (
+                not isinstance(row, dict)
+                or row.get("deleted")
+                or row.get("id") != project
+                or row.get("uid") != uid
+            ):
+                raise EndpointError(409, "project-changed", "Choose the project again")
+            if not self.principal().allows_in(scope, "jobs:submit"):
+                raise EndpointError(
+                    403, "home-execution-denied", "Project execution is not allowed"
+                )
+            await self.resolve({**message, "destination": destination})
+            return {"expectedProjectUid": uid, "runDestination": destination}
+        if path == "/api/projects":
+            page = await self.projects(str(message.get("cursor", "")))
+            await self.resolve(message)
+            return page
+        match = JOB_PATH.fullmatch(path)
+        if match and (entry := self.operations.get((match[1], match[2]))):
+            proof = entry.proof
+            scope = "project:" + str(proof["expectedProjectUid"])
+            if proof["grant"] == message["grant"] and self.principal().allows_in(
+                scope, "jobs:read"
+            ):
+                result = await self.forward(path)
+                if (
+                    entry.run_id is not None
+                    and result.get("runId") == entry.run_id
+                    and self.principal().allows_in(scope, "jobs:read")
+                    and result.get("scope") == scope
+                    and result.get("submittedBy") == {"principalId": self.subject, "kind": "human"}
+                    and result.get("clientId") == match[1]
+                    and result.get("jobId") == match[2]
+                    and proof["handle"] == message["handle"]
+                ):
+                    await self.resolve(message)
+                    return result
+        raise EndpointError(404, "unknown-job", "No such job")
+
+    async def check(self, entry: Submission) -> None:
+        if await self.mailbox(f"/operations/{entry.operation}/check") != entry.proof:
+            raise EndpointError(403, "home-request-ended", "Request changed")
+        await self.resolve(entry.proof)
+        scope = "project:" + str(entry.proof["expectedProjectUid"])
+        if not self.principal().allows_in(scope, "jobs:submit"):
+            raise EndpointError(403, "home-project-ended", "Project access ended")
+
+    async def prepare_remote_run(self, run_id: str, link: Mapping[str, object] | None) -> None:
+        job = self.job_for_run(run_id)
+        if job is not None and link is None:
+            entry = self.operations.get((job.key.client_id, job.key.job_id))
+            if entry:
+                proof = entry.proof
+                if (
+                    job.principal_id == self.subject
+                    and job.project == proof["project"]
+                    and job.project_uid == proof["expectedProjectUid"]
+                    and job.scope == "project:" + str(job.project_uid)
+                    and graph_to_wire(job.graph) == proof["graph"]
+                    and list(job.targets) == proof["targets"]
+                ):
+                    await self.check(entry)
+                    return
+        raise EndpointError(403, "home-request-required", "No matching private Home request")
+
+    async def submit(self, operation: str, proof: dict[str, object]) -> dict[str, object]:
+        if proof.get("graph") != {
+            "nodes": {"model": {"nodeType": self.model, "inputs": {}}}
+        } or proof.get("targets") != ["model"]:
+            raise EndpointError(403, "unapproved-model", "Expected the approved local model")
+        key = str(proof["clientId"]), str(proof["jobId"])
+        if key in self.operations or len(self.operations) >= 1024:
+            raise EndpointError(409, "request-conflict", "Look up the existing job")
+        if (
+            not proof.get("expectedProjectUid")
+            or not proof.get("expectedEnvironmentId")
+            or not proof.get("destination")
+        ):
+            raise EndpointError(409, "destination-changed", "Choose the installation again")
+        scope = "project:" + str(proof["expectedProjectUid"])
+        if not self.principal().allows_in(scope, "jobs:submit"):
+            raise EndpointError(409, "destination-changed", "Choose the project again")
+        body = {
+            k: proof[k]
+            for k in (
+                "clientId",
+                "jobId",
+                "project",
+                "expectedProjectUid",
+                "expectedEnvironmentId",
+                "destination",
+                "graph",
+                "targets",
+            )
+        }
+        entry = self.operations[key] = Submission(operation, proof)
+        try:
+            await self.check(entry)
+            result = await self.forward(PROJECT_RUNS, body={**body, "scope": scope})
+            if result.get("duplicate"):
+                raise EndpointError(409, "request-conflict", "Look up the existing job")
+            entry.run_id = str(result["runId"])
+        except EndpointError:
+            self.operations.pop(key, None)
+            raise
+        return result
+
+    async def step(self, workflow: DevelopmentWorkflow | None = None) -> str | None:
+        """Return the verified discovery grant for a separate, local owner selection."""
+        self.principal()
+        message = await self.mailbox("/next")
+        if not message:
+            return None
+        operation = str(message.pop("operation"))
+        try:
+            if message.get("subject") != self.subject:
+                raise EndpointError(403, "wrong-home-owner", "Different account")
+            if message.get("read") == WORKFLOW_READ:
+                if (
+                    workflow is None
+                    or workflow.relay is not self
+                    or await self.mailbox(f"/operations/{operation}/check") != message
+                ):
+                    raise EndpointError(403, "workflow-unavailable", "Workflow unavailable")
+                status, result = 200, await workflow.deliver(message)
+            elif "read" in message:
+                status, result = 200, await self.read(message)
+                if message["read"] == "/supervisor/status" and workflow and workflow.relay is self:
+                    offer = await workflow.offer(message.get("grant"))
+                    if offer:
+                        result["inspection"] = offer
+            else:
+                status, result = 202, await self.submit(operation, message)
+        except EndpointError as error:
+            status, result = error.status, {"error": error.code}
+        await self.mailbox(f"/operations/{operation}/reply", {"status": status, "body": result})
+        if status == 200 and message.get("read") == "/supervisor/status":
+            return str(message["grant"])
+        return None
