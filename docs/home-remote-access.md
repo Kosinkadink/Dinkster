@@ -109,7 +109,7 @@ Home accepts only plain root nodes with scalar inputs and direct links matching
 the saved record. Subgraphs, custom lowering and additional node fields are
 unsupported. Admission and dispatch both check the live selection and grants.
 
-Desktop uses a separate opaque run choice, receives only job keys and state,
+For the owner's own runs Desktop uses a separate opaque run choice, receives only job keys and state,
 and can look up a lost admission response without repeating the submission.
 The mailbox is transient and does not provide a production transport.
 
@@ -130,7 +130,11 @@ dinkster remote-access share --root ROOT --home HOME_ID --record RECORD --team T
 dinkster remote-access shares --root ROOT --home HOME_ID
 ```
 
-The teammate lists Homes, checks the selection and runs the saved workflow
+The native Desktop bridge lists shared workflows only as run destinations,
+never as projects to open. It accepts job keys without a graph or targets
+and returns small scalar outputs on authorized completed job lookups.
+
+From the CLI the teammate lists Homes, checks the selection and runs the saved workflow
 without supplying a graph. If submission is interrupted, check the printed job
 ID instead of submitting again. Use the same sign-in for lookup.
 

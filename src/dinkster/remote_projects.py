@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import math
 import re
 import secrets
 from dataclasses import dataclass, field
@@ -12,6 +14,7 @@ from uuid import UUID
 from dinkster_server.routes.identity import RemoteProjectsBody
 
 from .account import AccountError, AccountSession
+from .development_home_runs import relay_origin, run_fingerprint
 from .workflow_overview import OVERVIEW_FORMAT
 
 
@@ -24,12 +27,14 @@ class _Inspection:
     generation: str
     run: str | None
     name: str | None
+    fingerprint: str | None
+    owner: str
+    shared_workflow: str | None
 
 
 @dataclass
 class _Choice:
     enrollment: UUID
-    owner: str
     installation: str
     revision: str
     inspection: _Inspection | None
@@ -64,25 +69,31 @@ class RemoteProjects:
             self.choices.clear()
             raise AccountError("Account changed")
 
-    async def homes(self, only: UUID | None = None) -> list[dict[str, str]]:
+    async def homes(self, only: UUID | None = None, *, runs: bool = False) -> list[dict[str, str]]:
         async with self.refresh:
             self.current()
             previous = {
-                (c.enrollment, c.owner, c.installation, c.revision, c.inspection): c
+                (c.enrollment, c.installation, c.revision, c.inspection): c
                 for c in self.choices.values()
             }
             choices = {
                 key: c
                 for key, c in self.choices.items()
-                if only is not None and c.enrollment != only
+                if (only is not None and c.enrollment != only)
+                or (not runs and c.inspection and c.inspection.shared_workflow)
             }
             rows: list[dict[str, str]] = []
             try:
                 inventory = await asyncio.to_thread(self.account.homes)
                 for home in _rows(inventory.get("homes")):
                     self.current()
+                    shared = "sharedWith" in home
+                    if shared and not runs:
+                        continue
                     owner = _text(home.get("subject"))
-                    if owner != self.subject and home.get("sharedWith") != self.subject:
+                    if (shared and home["sharedWith"] != self.subject) or (
+                        owner != self.subject
+                    ) != shared:
                         raise AccountError("Different Home owner")
                     enrollment = UUID(_text(home.get("id")))
                     if only is not None and enrollment != only:
@@ -120,6 +131,7 @@ class RemoteProjects:
                                 not isinstance(version, int)
                                 or isinstance(version, bool)
                                 or version < 1
+                                or version > 2**53 - 1
                             ):
                                 raise AccountError("Invalid workflow revision")
                             inspection = _Inspection(
@@ -130,10 +142,16 @@ class RemoteProjects:
                                 _text(offer.get("generation")),
                                 _text(offer["runHandle"]) if "runHandle" in offer else None,
                                 _text(offer["projectName"]) if "projectName" in offer else None,
+                                _text(offer.get("runFingerprint"))
+                                if not shared and "runHandle" in offer
+                                else None,
+                                owner,
+                                _text(offer.get("workflowName")) if shared else None,
                             )
+                        if shared and not inspection:
+                            continue
                         binding = (
                             enrollment,
-                            owner,
                             key if selected else "offline:" + key,
                             revision,
                             inspection,
@@ -158,7 +176,7 @@ class RemoteProjects:
             return rows
 
     async def run(self, body: RemoteProjectsBody) -> dict[str, object]:
-        rows = await self.homes()
+        rows = await self.homes(runs=True)
         items = []
         for row in rows:
             choice = self.choices[row["handle"]]
@@ -166,16 +184,19 @@ class RemoteProjects:
             if not pin or not pin.run or not pin.name:
                 continue
             if body.operation == "listDestinations":
-                items.append(
-                    dict(
-                        handle=choice.run_handle,
-                        homeLabel=row["label"],
-                        installationLabel=row["installationLabel"],
-                        id=pin.project,
-                        uid=pin.uid,
-                        name=pin.name,
-                    )
+                item: dict[str, object] = dict(
+                    handle=choice.run_handle,
+                    homeLabel=row["label"],
+                    installationLabel=row["installationLabel"],
+                    id=pin.project,
+                    uid=pin.uid,
+                    name=pin.name,
                 )
+                if pin.shared_workflow:
+                    item["saved"] = dict(
+                        name=pin.shared_workflow, record=pin.record, revision=pin.revision
+                    )
+                items.append(item)
                 continue
             if body.handle != choice.run_handle or body.id != pin.project or body.uid != pin.uid:
                 continue
@@ -185,8 +206,13 @@ class RemoteProjects:
             document = None
             path = f"/api/jobs/{body.clientId}/{body.jobId}"
             if body.operation == "submit":
-                if not body.graph or not isinstance(body.graph.value, dict) or not body.targets:
+                if pin.shared_workflow:
+                    if body.graph is not None or body.targets is not None:
+                        raise AccountError("Shared runs use the saved workflow")
+                elif not body.graph or not isinstance(body.graph.value, dict) or not body.targets:
                     raise AccountError("Missing graph or targets")
+                elif run_fingerprint(body.graph.value, body.targets) != pin.fingerprint:
+                    raise AccountError("The saved workflow does not match this run")
                 environment = await asyncio.to_thread(
                     self.account.development_home_request,
                     choice.enrollment,
@@ -199,8 +225,8 @@ class RemoteProjects:
                 dest = environment.get("runDestination")
                 if (
                     not isinstance(dest, dict)
-                    or dest.get("principalId") != choice.owner
-                    or dest.get("ownerId") != choice.owner
+                    or dest.get("principalId") != pin.owner
+                    or dest.get("ownerId") != pin.owner
                     or self.choices.get(choice.handle) is not choice
                 ):
                     raise AccountError("Destination changed")
@@ -211,8 +237,8 @@ class RemoteProjects:
                     expectedProjectUid=pin.uid,
                     expectedEnvironmentId=_text(dest.get("environmentId")),
                     destination=dest,
-                    graph=body.graph.value,
-                    targets=body.targets,
+                    record=pin.record,
+                    revision=pin.revision,
                 )
             result = await asyncio.to_thread(
                 self.account.development_home_request,
@@ -222,7 +248,7 @@ class RemoteProjects:
                 handle=pin.run,
                 expected_session=self.session,
             )
-            await self.homes(choice.enrollment)
+            await self.homes(choice.enrollment, runs=True)
             if self.choices.get(choice.handle) is not choice or any(
                 result.get(k) != v for k, v in keys.items()
             ):
@@ -230,22 +256,45 @@ class RemoteProjects:
             state = result.get("state")
             if state not in ("queued", "running", "completed", "failed", "cancelled", "refused"):
                 state = "unknown"
-            return {**keys, "state": state}
+            receipt: dict[str, object] = {**keys, "state": state}
+            outputs = result.get("outputs")
+            if (
+                pin.shared_workflow
+                and body.operation == "lookup"
+                and state == "completed"
+                and isinstance(outputs, dict)
+                and all(
+                    isinstance(ports, dict)
+                    and all(
+                        value is None
+                        or isinstance(value, (str, int))
+                        or isinstance(value, float)
+                        and math.isfinite(value)
+                        for value in ports.values()
+                    )
+                    for ports in outputs.values()
+                )
+                and len(json.dumps(outputs)) <= 7168
+            ):
+                receipt["outputs"] = outputs
+            return receipt
         if body.operation != "listDestinations":
             raise AccountError("Choose a live run destination")
         return {"items": items}
 
     async def request(self, body: RemoteProjectsBody) -> dict[str, object]:
-        from .development_home_runs import loopback_origin
-
-        loopback_origin(self.account.services.identity_base)
+        relay_origin(self.account.services.identity_base)
         if body.operation in ("listDestinations", "submit", "lookup"):
             return await self.run(body)
         if body.operation == "listHomes":
             return {"homes": await self.homes()}
         self.current()
         choice = self.choices.get(body.handle or "")
-        if choice is None or choice.installation.startswith("offline:"):
+        if (
+            choice is None
+            or choice.installation.startswith("offline:")
+            or (choice.inspection and choice.inspection.shared_workflow)
+        ):
             raise AccountError("Choose a live Home")
         if body.operation in ("inspectWorkflow", "checkInspection") and choice.inspection:
             pin = choice.inspection

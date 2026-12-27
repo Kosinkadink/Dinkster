@@ -544,16 +544,8 @@ def test_saved_run_checks_owner_record_and_live_dispatch_grant(tmp_path, monkeyp
                     jobId="job",
                     destination=destination["runDestination"],
                     expectedEnvironmentId="a" * 32,
-                    graph={
-                        "nodes": {
-                            "a": {"nodeType": "test.echo", "inputs": {"text": "chosen"}},
-                            "b": {
-                                "nodeType": "test.echo",
-                                "inputs": {"text": {"$link": {"node": "a", "output": "out"}}},
-                            },
-                        }
-                    },
-                    targets=["b"],
+                    record=saved.id,
+                    revision=saved.revision,
                 )
                 checks = {}
 
@@ -563,6 +555,8 @@ def test_saved_run_checks_owner_record_and_live_dispatch_grant(tmp_path, monkeyp
                 monkeypatch.setattr(relay, "mailbox", mailbox)
                 for change in (
                     {"handle": offer["handle"]},
+                    {"record": "c" * 32},
+                    {"revision": saved.revision + 1},
                     {"targets": ["a"]},
                     {"graph": {"nodes": {"b": {"nodeType": "paid", "inputs": {}}}}},
                 ):
@@ -608,11 +602,18 @@ def test_saved_run_checks_owner_record_and_live_dispatch_grant(tmp_path, monkeyp
                 guest_run = dict(
                     guest,
                     handle=shared["runHandle"],
+                    record=saved.id,
+                    revision=offer["revision"],
                     clientId="client",
                     jobId="guest",
                     destination=destination["runDestination"],
                     expectedEnvironmentId="a" * 32,
                 )
+                assert shared["workflowName"] == "Saved" and "runFingerprint" not in shared
+                for change in ({"revision": 999}, {"graph": {}}, {"targets": ["b"]}):
+                    checks["/operations/bad/check"] = dict(guest_run, **change)
+                    with pytest.raises(EndpointError):
+                        await relay.submit("bad", checks["/operations/bad/check"])
                 checks["/operations/guest/check"] = guest_run
                 await relay.submit("guest", guest_run)
                 assert await terminal("guest") == "completed"

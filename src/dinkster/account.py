@@ -301,12 +301,11 @@ class AccountSession:
         job: UUID | None = None,
     ) -> dict[str, object]:
         """Use one native QA sign-in throughout selection, admission or result lookup."""
-        from .development_home_runs import loopback_origin
+        from .development_home_runs import relay_origin
 
         if self.services.environment != "qa":
             raise AccountError("Sharing requires QA services")
-        if self.services.identity_base != resolve_services("qa").identity_base:
-            loopback_origin(self.services.identity_base)
+        relay_origin(self.services.identity_base)
         with hold_lock(self.lock_path, timeout=20):
             state = self._read()
             session = _text(state, "session_id")
@@ -333,7 +332,8 @@ class AccountSession:
         installation = _text(offer, "handle")
         if operation == "selected":
             return {
-                k: offer.get(k) for k in ("projectName", "project", "uid", "record", "revision")
+                k: offer.get(k)
+                for k in ("projectName", "project", "uid", "workflowName", "record", "revision")
             }
         if operation == "share" and team and email and record and record == offer.get("record"):
             return request(
@@ -361,9 +361,11 @@ class AccountSession:
             if not isinstance(dest, dict) or env.get("expectedProjectUid") != uid:
                 raise AccountError("Destination changed")
             return request(
-                "/api/shared-runs",
+                "/api/project-runs",
                 dict(
                     handle=handle,
+                    record=record,
+                    revision=offer.get("revision"),
                     project=project,
                     expectedProjectUid=uid,
                     clientId="shared",
@@ -386,9 +388,9 @@ class AccountSession:
         expected_session: str | None = None,
     ) -> dict[str, object]:
         """Use only the selected Home's read and guarded submission routes."""
-        from .development_home_runs import JOB_PATH, PROJECT_RUNS, loopback_origin
+        from .development_home_runs import JOB_PATH, PROJECT_RUNS, relay_origin
 
-        loopback_origin(self.services.identity_base)
+        relay_origin(self.services.identity_base)
         discovering = path == "/api/environment" and document is None
         if discovering:
             if not project or not expected_project_uid:
@@ -429,7 +431,7 @@ class AccountSession:
             token = self._oauth(state)
         # Sign-out must not wait for a Home to answer.
         result = self._request(
-            f"/development/homes/{enrollment}{path}", token=token, document=document, timeout=30
+            f"/homes/{enrollment}{path}", token=token, document=document, timeout=30
         )
         if not self.matches_session(session):
             raise AccountError("The signed-in account changed")
@@ -455,10 +457,10 @@ class AccountSession:
         from cryptography.exceptions import InvalidTag
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-        from .development_home_runs import WORKFLOW_READ, loopback_origin
+        from .development_home_runs import WORKFLOW_READ, relay_origin
         from .workflow_overview import MAX_OVERVIEW, decode_overview
 
-        loopback_origin(self.services.identity_base)
+        relay_origin(self.services.identity_base)
         if self.authenticated_identity() != (session, subject):
             raise AccountError("Account changed")
         with hold_lock(self.lock_path, timeout=20):
@@ -466,7 +468,7 @@ class AccountSession:
             if _text(state, "session_id") != session:
                 raise AccountError("Account changed")
             token = self._oauth(state)
-        path = f"/development/homes/{enrollment}{WORKFLOW_READ}"
+        path = f"/homes/{enrollment}{WORKFLOW_READ}"
         request = {
             "handle": handle,
             "project": project,

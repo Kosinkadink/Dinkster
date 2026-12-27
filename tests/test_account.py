@@ -88,7 +88,7 @@ def identity():
             observed["requests"].append((self.path, self.headers.get("Authorization")))
             assert not self.headers.get("Cookie")
             assert self.headers.get("Authorization") in {"Bearer oauth-first", "Bearer oauth-next"}
-            if self.path == "/homes" or self.path.startswith("/development/homes/"):
+            if self.path == "/homes" or self.path.startswith("/homes/"):
                 self.reply(observed["remote"](self.path))
                 return
             if observed["redirect"]:
@@ -139,7 +139,7 @@ def identity():
             raw = self.rfile.read(int(self.headers["Content-Length"]))
             assert not self.headers.get("Cookie")
             observed["requests"].append((self.path, self.headers.get("Authorization")))
-            if self.path.startswith("/development/homes/"):
+            if self.path.startswith("/homes/"):
                 self.reply(observed["remote"](self.path, json.loads(raw)), 202)
                 return
             if self.path == "/register":
@@ -490,6 +490,11 @@ def test_remote_project_choices_follow_live_browser_home_and_uid(identity, tmp_p
         jobId="22222222-3333-4222-8222-111111111111",
     )
     graph = {"nodes": {"a": {"nodeType": "test.echo", "inputs": {"text": "chosen"}}}}
+    shared_id = "00000000-0000-4000-8000-000000000003"
+    shared = [
+        dict(id=shared_id, subject="other", sharedWith="account-id", name="Shared", online=True)
+    ]
+    outputs = {"a": {"out": "chosen"}}
 
     def remote(path, document=None):
         if path == "/homes":
@@ -498,11 +503,13 @@ def test_remote_project_choices_follow_live_browser_home_and_uid(identity, tmp_p
                     {"id": key, "subject": "account-id", "name": "Studio", "online": True}
                     for key in enrollments
                 ]
+                + shared
             }
+        owner = "other" if shared_id in path else "account-id"
         if path.endswith("/supervisor/status"):
             return {
                 "readRevision": revision,
-                "inspection": offer,
+                "inspection": dict(offer, workflowName="Echo") if owner == "other" else offer,
                 "installations": [
                     {"handle": "a" * 64, "name": "Desk", "selected": True, "root": "/private"}
                 ],
@@ -516,18 +523,18 @@ def test_remote_project_choices_follow_live_browser_home_and_uid(identity, tmp_p
             }
             return {
                 "expectedProjectUid": uid,
-                "runDestination": dict(
-                    principalId="account-id", ownerId="account-id", environmentId="env"
-                ),
+                "runDestination": dict(principalId=owner, ownerId=owner, environmentId="env"),
             }
         if path.endswith("/api/project-runs"):
             assert document is not None
-            assert document["handle"] == offer["runHandle"] and document["graph"] == graph
+            assert document["handle"] == offer["runHandle"]
+            assert document["record"] == offer["record"] and document["revision"] == 1
+            assert not {"graph", "targets"}.intersection(document)
             return dict(keys, state="queued", private="hidden")
         if "/api/jobs/" in path:
             assert query == {"handle": [offer["runHandle"]]}
-            return dict(keys, state="completed", outputs="hidden")
-        assert urlsplit(path).path == f"/development/homes/{PROJECT}/api/projects"
+            return dict(keys, state="completed", outputs=outputs)
+        assert urlsplit(path).path == f"/homes/{PROJECT}/api/projects"
         assert query["handle"] == ["a" * 64]
         started.set()
         assert release.wait(10)
@@ -567,10 +574,20 @@ def test_remote_project_choices_follow_live_browser_home_and_uid(identity, tmp_p
                 "current": True
             }
             assert await (await request("listDestinations")).json() == {"items": []}
-            offer.update(runHandle="d" * 64, projectName="Film")
+            from dinkster_assets import digest_bytes
+
+            offer.update(
+                runHandle="d" * 64,
+                projectName="Film",
+                runFingerprint=digest_bytes(json.dumps([graph, ["a"]], sort_keys=True).encode()),
+            )
             destination = (await (await request("listDestinations")).json())["items"][0]
             assert destination["handle"] not in (first, offer["runHandle"])
             run = dict(keys, handle=destination["handle"], id="film", uid=uid)
+            assert (await request("submit", **run, graph=graph, targets=["b"])).status == 409
+            assert (
+                await request("submit", **run, graph={"nodes": {}}, targets=["a"])
+            ).status == 409
             assert (
                 await request("submit", **dict(run, uid="stale"), graph=graph, targets=["a"])
             ).status == 409
@@ -578,6 +595,17 @@ def test_remote_project_choices_follow_live_browser_home_and_uid(identity, tmp_p
                 await request("submit", **run, graph=graph, targets=["a"])
             ).json() == dict(keys, state="queued")
             assert await (await request("lookup", **run)).json() == dict(keys, state="completed")
+            guest = (await (await request("listDestinations")).json())["items"][-1]
+            assert guest["saved"] == dict(name="Echo", record=offer["record"], revision=1)
+            job = dict(run, handle=guest["handle"])
+            assert (await request("listProjects", handle=guest["handle"])).status == 409
+            assert (await request("submit", **job, graph=graph, targets=["a"])).status == 409
+            assert await (await request("submit", **job)).json() == dict(keys, state="queued")
+            assert await (await request("lookup", **job)).json() == dict(
+                keys, state="completed", outputs=outputs
+            )
+            shared.clear()
+            assert (await request("lookup", **job)).status == 409
             del offer["runHandle"]
             assert (await request("lookup", **run)).status == 409
             first = (await (await request("listHomes")).json())["homes"][0]["handle"]

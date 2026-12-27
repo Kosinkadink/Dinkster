@@ -28,7 +28,7 @@ from dinkster_supervisor.environment_stores import installation_id
 from dinkster_supervisor.home import HOME_KEY
 from dinkster_supervisor.routes.home import SELECTED_WORKFLOW, WorkflowRead
 
-from .development_home_runs import DevelopmentHomeRuns, loopback_origin
+from .development_home_runs import DevelopmentHomeRuns, loopback_origin, run_fingerprint
 from .workflow_overview import OVERVIEW_FORMAT, project_overview
 
 
@@ -54,7 +54,7 @@ class DevelopmentWorkflow:
         self._database = database_identity(self.root)[:2]
         self._binding: tuple[OwnerSelection | None, str] = (None, "")
         self._pending: tuple[str, bytes, float, Principal, object] | None = None
-        self._execution: tuple[str, Path, tuple[str, ...]] | None = None
+        self._execution: tuple[str, Path, tuple[str, ...], str, str] | None = None
         relay.workflow = self
 
     def select(self, selection: OwnerSelection | None) -> str:
@@ -98,7 +98,13 @@ class DevelopmentWorkflow:
         if not self._allowed(selection, acl):
             raise PermissionError("Home execution not authorized")
         self.select(selection)
-        self._execution = (secrets.token_hex(32), acl, targets)
+        self._execution = (
+            secrets.token_hex(32),
+            acl,
+            targets,
+            run_fingerprint(expected, targets),
+            row["name"],
+        )
 
     def _allowed(self, selection: OwnerSelection, acl: Path) -> bool:
         owner = load_authenticator(acl).principal(selection.account)
@@ -155,6 +161,7 @@ class DevelopmentWorkflow:
         binding = json.dumps(
             [share["id"], proof["subject"], proof["grant"], self._execution[0]]
         ).encode()
+        offer.pop("runFingerprint", None)
         offer.update(
             handle=active["handle"],
             runHandle=hmac.digest(self.relay.handle_key, binding, "sha256").hex(),
@@ -174,6 +181,10 @@ class DevelopmentWorkflow:
             or proof.get("project") != permit.project
             or proof.get("expectedProjectUid") != permit.uid
             or (not shared and proof.get("subject") != permit.account)
+            or proof.get("record") != permit.record
+            or type(proof.get("revision")) is not int
+            or proof.get("revision") != permit.revision
+            or any(k in proof for k in ("graph", "targets"))
         ):
             raise denied
         try:
@@ -188,15 +199,10 @@ class DevelopmentWorkflow:
                 self._binding is not binding
                 or not self._execution
                 or not self._allowed(permit, self._execution[1])
+                or run_fingerprint(expected, self._execution[2]) != self._execution[3]
             ):
                 raise denied
-            targets = list(self._execution[2])
-            if not shared or "graph" in proof or "targets" in proof:
-                if proof.get("targets") != targets or json.dumps(
-                    proof.get("graph"), sort_keys=True, allow_nan=False
-                ) != json.dumps(expected, sort_keys=True, allow_nan=False):
-                    raise denied
-            return expected, targets
+            return expected, list(self._execution[2])
         except (
             aiohttp.ClientError,
             OSError,
@@ -243,7 +249,12 @@ class DevelopmentWorkflow:
                     dict, self.library.call("projects.get", id=permit.project)["project"]
                 )
                 if project["uid"] == permit.uid:
-                    result.update(runHandle=self._execution[0], projectName=project["name"])
+                    result.update(
+                        workflowName=self._execution[4],
+                        runHandle=self._execution[0],
+                        projectName=project["name"],
+                        runFingerprint=self._execution[3],
+                    )
         except (LibraryError, OSError, ValueError, EndpointError):
             self._execution = None
         return result

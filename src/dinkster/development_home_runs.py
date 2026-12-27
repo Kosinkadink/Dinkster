@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, cast
 from urllib.parse import urlsplit
 
 import aiohttp
+from dinkster_assets import digest_bytes
 from dinkster_graph import graph_to_wire
 from dinkster_server.auth import Principal
 from dinkster_server.queue import Job
@@ -48,6 +49,18 @@ def loopback_origin(value: str) -> str:
     return value.rstrip("/")
 
 
+def relay_origin(value: str) -> str:
+    from .services import resolve_services
+
+    if value == resolve_services("qa").identity_base:
+        return value
+    return loopback_origin(value)
+
+
+def run_fingerprint(graph: object, targets: object) -> str:
+    return digest_bytes(json.dumps([graph, targets], sort_keys=True, allow_nan=False).encode())
+
+
 @dataclass
 class Submission:
     operation: str
@@ -76,7 +89,7 @@ class DevelopmentHomeRuns:
         self.epoch = home.selection_epoch
         self.listener = loopback_origin(listener)
         self.record = dict(record)
-        self.identity = loopback_origin(record["identity"]) + "/development/homes/" + record["id"]
+        self.identity = relay_origin(record["identity"]) + "/homes/" + record["id"]
         self.credential = record["token"]
         self.subject = record["subject"]
         self.authorize = authorize
@@ -339,18 +352,18 @@ class DevelopmentHomeRuns:
                     await self.check_selection(proof)
                     receipt = {k: result[k] for k in ("clientId", "jobId", "state")}
                     if "share" in proof and result["state"] == "completed":
-                        # Only registry-approved inline values of this run's saved targets.
                         outputs = cast(dict, result.get("outputs", {}))
                         values = {
                             node: {
                                 port: desc["value"]
                                 for port, desc in outputs[node].items()
                                 if "value" in desc
+                                and type(desc["value"]) in (str, int, float, bool, type(None))
                             }
                             for node in targets
                             if node in outputs
                         }
-                        if len(json.dumps(values)) <= 7168:
+                        if len(json.dumps(values, allow_nan=False)) <= 7168:
                             receipt["outputs"] = values
                     return receipt
         raise EndpointError(404, "unknown-job", "No such job")
@@ -359,19 +372,19 @@ class DevelopmentHomeRuns:
         workflow = self.workflow
         if not workflow:
             raise EndpointError(403, "workflow-unavailable", "Choose a saved workflow")
-        selected = await workflow.authorize_run(proof)
+        saved = await workflow.authorize_run(proof)
         if self.workflow is not workflow:
             raise EndpointError(403, "workflow-unavailable", "Choose a saved workflow")
-        return selected
+        return saved
 
     async def check(self, entry: Submission) -> tuple[dict, list[str]]:
         if await self.mailbox(f"/operations/{entry.operation}/check") != entry.proof:
             raise EndpointError(403, "home-request-ended", "Request changed")
-        selected = await self.check_selection(entry.proof)
+        saved = await self.check_selection(entry.proof)
         scope = "project:" + str(entry.proof["expectedProjectUid"])
         if not self.principal().allows_in(scope, "jobs:submit"):
             raise EndpointError(403, "home-project-ended", "Project access ended")
-        return selected
+        return saved
 
     async def prepare_remote_run(self, run_id: str, link: Mapping[str, object] | None) -> None:
         job = self.job_for_run(run_id)
@@ -379,16 +392,17 @@ class DevelopmentHomeRuns:
             entry = self.operations.get((job.key.client_id, job.key.job_id))
             if entry:
                 proof = entry.proof
-                graph, targets = await self.check(entry)
                 if (
                     job.principal_id == self.subject
                     and job.project == proof["project"]
                     and job.project_uid == proof["expectedProjectUid"]
                     and job.scope == "project:" + str(job.project_uid)
-                    and graph_to_wire(job.graph) == graph
-                    and list(job.targets) == targets
                 ):
-                    return
+                    graph, targets = await self.check(entry)
+                    if run_fingerprint(graph_to_wire(job.graph), job.targets) == run_fingerprint(
+                        graph, targets
+                    ):
+                        return
         raise EndpointError(403, "home-request-required", "No matching private Home request")
 
     async def submit(self, operation: str, proof: dict[str, object]) -> dict[str, object]:
@@ -446,12 +460,13 @@ class DevelopmentHomeRuns:
                 shared = await workflow.shared_offer(message)
             elif message.get("subject") != self.subject:
                 raise EndpointError(403, "wrong-home-owner", "Different account")
+            if (
+                "read" in message
+                and await self.mailbox(f"/operations/{operation}/check") != message
+            ):
+                raise EndpointError(403, "home-request-ended", "Request changed")
             if message.get("read") == WORKFLOW_READ:
-                if (
-                    workflow is None
-                    or workflow.relay is not self
-                    or await self.mailbox(f"/operations/{operation}/check") != message
-                ):
+                if workflow is None or workflow.relay is not self:
                     raise EndpointError(403, "workflow-unavailable", "Workflow unavailable")
                 status, result = 200, await workflow.deliver(message)
             elif "read" in message:
