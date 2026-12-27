@@ -5,14 +5,18 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import shutil
+import zipfile
 from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from dinkster_supervisor.environment_channel_signatures import sign_channel, verify_channel
 from dinkster_supervisor.environment_state import EnvironmentError
 from dinkster_supervisor.security.signatures import verify_envelope
 
+from scripts import desktop_handoff as handoff
 from scripts.desktop_offers import desktop_offers
 from tests.fixtures.environments.build import KEY, KEYS
 
@@ -105,9 +109,7 @@ def test_channel_signer_refuses_numbers_that_readers_cannot_canonicalize_identic
         sign_channel(payload, "nightly", Ed25519PrivateKey.generate())
 
 
-@pytest.mark.usefixtures("signed_channels")
-@pytest.mark.parametrize(("channel", "version"), [("stable", "1.2.3"), ("rc", "1.2.3-rc.2")])
-def test_desktop_offers_bind_the_approved_native_set(tmp_path: Path, channel: str, version: str):
+def _native_set(tmp_path: Path, version: str):
     subject = "CN=Example, O=Example Inc"
     frontend: dict[str, object] = {
         "version": "0.2.1",
@@ -164,6 +166,13 @@ def test_desktop_offers_bind_the_approved_native_set(tmp_path: Path, channel: st
             )
         )
 
+    return subject, frontend, tools, approved
+
+
+@pytest.mark.usefixtures("signed_channels")
+@pytest.mark.parametrize(("channel", "version"), [("stable", "1.2.3"), ("rc", "1.2.3-rc.2")])
+def test_desktop_offers_bind_the_approved_native_set(tmp_path: Path, channel: str, version: str):
+    subject, frontend, tools, approved = _native_set(tmp_path, version)
     previous = {channel: 16, "rc" if channel == "stable" else "stable": 25}
     maximum = "1.2.3" if channel == "rc" else None
 
@@ -244,3 +253,192 @@ def test_desktop_offers_bind_the_approved_native_set(tmp_path: Path, channel: st
     mac.write_text(json.dumps(row))
     with pytest.raises(ValueError, match="macos installer"):
         produce(channel)
+
+
+@pytest.mark.usefixtures("signed_channels")
+@pytest.mark.parametrize(("channel", "version"), [("stable", "1.2.3"), ("rc", "1.2.3-rc.2")])
+def test_desktop_transfer_and_last_issuance(tmp_path, monkeypatch, capsys, channel, version):
+    source, tag = "b" * 40, f"desktop-v{version}"
+    subject, frontend, tools, approved = _native_set(tmp_path, version)
+    feed = "latest" if channel == "stable" else "rc"
+    (tmp_path / f"release/{feed}.yml").write_bytes(b"windows")
+    (tmp_path / f"linux-release/{feed}-linux.yml").write_bytes(b"linux")
+    (tmp_path / f"release/Dinkster-{version}-Setup.exe.blockmap").write_bytes(b"map")
+    (tmp_path / "release/SHA256SUMS").write_text(
+        "".join(f"{value}  {name}\n" for name, value in approved.items())
+    )
+    frozen = tmp_path / "frozen.zip"
+    files = {}
+    with zipfile.ZipFile(frozen, "w") as bundle:
+        for path in tmp_path.glob("*release/*"):
+            name = path.relative_to(tmp_path).as_posix()
+            bundle.write(path, name)
+            files[name] = dict(size=path.stat().st_size, sha256=handoff.sha256(path))
+    upload = dict(
+        artifactId=31, artifactSha256=handoff.sha256(frozen), sourceCommit=source, tag=tag
+    )
+    pin = dict(
+        workflow=handoff.PREPARE,
+        workflowCommit=source,
+        runId=11,
+        runAttempt=2,
+        artifactId=31,
+        artifactSha256=handoff.sha256(frozen),
+    )
+    record = dict(
+        **pin,
+        repository=handoff.REPOSITORY,
+        artifactName="desktop-release-assets",
+        files=files,
+        sourceCommit=source,
+        tag=tag,
+    )
+    baseline = handoff.BASELINES[channel]
+    policy: dict = dict(
+        channel=channel,
+        release=1,
+        tag=tag,
+        sourceCommit=source,
+        previous=dict(tag=baseline, release=0),
+        minimumDesktop="1.2.2",
+        notes="test",
+        windowsSubject=subject,
+        appleTeam="ABC1234567",
+        approvedArchives=approved,
+        prepare=dict(**pin, jobId=21, recordSha256=hashlib.sha256(_canonical(record)).hexdigest()),
+    )
+    ledger = tmp_path / channel
+    ledger.mkdir()
+    first = ledger / "1.json"
+    first.write_bytes(_canonical(policy))
+    assert handoff.approval(tmp_path, channel, handoff.sha256(first)) == policy
+    repo = dict(id=12, full_name=handoff.REPOSITORY)
+    success = dict(status="completed", conclusion="success", run_attempt=2, head_sha=source)
+    job = dict(
+        **success,
+        id=21,
+        name="sign",
+        run_id=11,
+        url=f"https://api.github.com/repos/{handoff.REPOSITORY}/actions/jobs/21",
+        check_run_url=f"https://api.github.com/repos/{handoff.REPOSITORY}/check-runs/21",
+    )
+    notices = [
+        dict(annotation_level="notice", message="Desktop upload " + _canonical(upload).decode())
+    ]
+    latest: dict = dict(
+        tag_name=baseline, prerelease=channel == "rc", draft=False, id=44, assets=[]
+    )
+    responses = {
+        "actions/runs/11": dict(
+            **success,
+            id=11,
+            repository=repo,
+            head_repository=repo,
+            event="workflow_dispatch",
+            head_branch=tag,
+            path=handoff.PREPARE,
+        ),
+        "actions/jobs/21": job,
+        "actions/artifacts/31": dict(
+            id=31,
+            name="desktop-release-assets",
+            expired=False,
+            expires_at="2099-01-01T00:00:00Z",
+            digest="sha256:" + handoff.sha256(frozen),
+            workflow_run=dict(id=11, repository_id=12, head_repository_id=12, head_sha=source),
+        ),
+        f"commits/refs%2Ftags%2F{tag}": dict(sha=source),
+        "check-runs/21/annotations?per_page=100&page=1": notices,
+        "releases?per_page=100&page=1": [latest],
+        "releases/latest": latest,
+    }
+    monkeypatch.setattr(handoff, "api", responses.__getitem__)
+    downloads = {"actions/artifacts/31/zip": frozen}
+    for path, value in (
+        ("scripts/frontend-release.json", frontend),
+        ("packages/desktop/src/environment-tools-release.json", tools),
+    ):
+        local = tmp_path / Path(path).name
+        local.write_bytes(_canonical(value))
+        downloads[f"contents/{path}?ref={source}"] = local
+    monkeypatch.setattr(
+        handoff, "download", lambda path, target, *args: shutil.copyfile(downloads[path], target)
+    )
+    job["run_attempt"] = 1
+    with pytest.raises(ValueError, match="producer"):
+        handoff.verify_upload(policy)
+    job["run_attempt"] = 2
+    notices.append(notices[0])
+    with pytest.raises(ValueError, match="ambiguous"):
+        handoff.verify_upload(policy)
+    notices.pop()
+    root = tmp_path / "handoff"
+    root.mkdir()
+    handoff.prepare(policy, root)
+    monkeypatch.setenv(
+        "DINKSTER_CHANNEL_SIGNING_KEY",
+        KEY.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ).decode(),
+    )
+    handoff.sign(policy, root)
+    returned = tmp_path / "returned.zip"
+    with zipfile.ZipFile(returned, "w") as bundle:
+        for path in (root / "offers").iterdir():
+            assert verify_envelope(path.read_bytes(), KEYS)["release"] == 1
+            bundle.write(path, path.name)
+    summary = tmp_path / "summary"
+    for key, value in dict(
+        GITHUB_SHA="c" * 40,
+        GITHUB_RUN_ID="101",
+        GITHUB_RUN_ATTEMPT="1",
+        GITHUB_STEP_SUMMARY=str(summary),
+        UPLOAD_ID="55",
+        UPLOAD_SHA256=handoff.sha256(returned),
+    ).items():
+        monkeypatch.setenv(key, value)
+    handoff.announce(policy, root)
+    notice, digest = capsys.readouterr().out.splitlines()
+    binding = dict(
+        artifactId=55,
+        artifactSha256=handoff.sha256(returned),
+        sourceCommit=source,
+        tag=tag,
+        channel=channel,
+        release=1,
+        prepareSha256=policy["prepare"]["recordSha256"],
+    )
+    assert notice == "::notice::Desktop upload " + _canonical(binding).decode()
+    result = dict(
+        **binding,
+        workflow=handoff.WORKFLOW,
+        workflowCommit="c" * 40,
+        runId=101,
+        runAttempt=1,
+        repository=handoff.SIGNER,
+        artifactName="desktop-offers",
+        files={
+            p.name: dict(size=p.stat().st_size, sha256=handoff.sha256(p))
+            for p in (root / "offers").iterdir()
+        },
+    )
+    assert digest == "::notice::Desktop record " + hashlib.sha256(_canonical(result)).hexdigest()
+    previous = json.loads(summary.read_text().split("```json\n")[1].split("```")[0])
+    second = ledger / "2.json"
+    candidate = "desktop-v1.2.4" + ("-rc.1" if channel == "rc" else "")
+    second.write_bytes(_canonical({**policy, "previous": previous, "release": 2, "tag": candidate}))
+    with pytest.raises(ValueError, match="dispatch"):
+        handoff.approval(tmp_path, channel, handoff.sha256(first))
+    next_policy = handoff.approval(tmp_path, channel, handoff.sha256(second))
+    downloads["actions/artifacts/55/zip"] = returned
+    assert handoff.previous_release(next_policy, root) == 1
+    latest["tag_name"] = tag
+    for i, path in enumerate((root / "offers").iterdir(), 1):
+        latest["assets"].append(dict(id=i, name=path.name, size=path.stat().st_size))
+        downloads[f"releases/assets/{i}"] = path
+    assert handoff.previous_release(next_policy, tmp_path) == 1
+    next_policy["previous"]["sha256"][f"desktop-{channel}-linux-x64.json"] = "0" * 64
+    with pytest.raises(ValueError, match="mixed"):
+        handoff.previous_release(next_policy, tmp_path)
