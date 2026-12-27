@@ -148,6 +148,10 @@
   storage with actual host-RAM byte accounting; ordinary typed consumers
   receive normalized float32 values at invocation, while inputs that declare
   compact-storage support receive the retained dtype unchanged
+- IMAGE values keep full PNG as their default rendition. The optional
+  `thumbnail` PNG selects one `batch` index (default 0) and samples pixel
+  centers at a maximum edge of `size` 128, 256 (default), or 512 without
+  upscaling or registering an asset. Use the original for pixel operations.
 - GIF admission budgets one logical canvas for frame-at-a-time use while
   retaining encoded-size, dimension, structural-work and 4096-frame limits.
   Loading an entire animation as IMAGE still requires the separate batch
