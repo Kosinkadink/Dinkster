@@ -328,14 +328,14 @@ def test_desktop_transfer_and_last_issuance(tmp_path, monkeypatch, capsys, chann
     latest: dict = dict(
         tag_name=baseline, prerelease=channel == "rc", draft=False, id=44, assets=[]
     )
-    responses = {
+    responses: dict = {
         "actions/runs/11": dict(
             **success,
             id=11,
             repository=repo,
             head_repository=repo,
             event="workflow_dispatch",
-            head_branch=tag,
+            head_branch="main",
             path=handoff.PREPARE,
         ),
         "actions/jobs/21": job,
@@ -364,6 +364,15 @@ def test_desktop_transfer_and_last_issuance(tmp_path, monkeypatch, capsys, chann
     monkeypatch.setattr(
         handoff, "download", lambda path, target, *args: shutil.copyfile(downloads[path], target)
     )
+    responses["actions/runs/11"]["head_branch"] = tag
+    with pytest.raises(ValueError, match="producer"):
+        handoff.verify_upload(policy)
+    responses["actions/runs/11"]["head_branch"] = "main"
+    tagged = responses[f"commits/refs%2Ftags%2F{tag}"]
+    tagged["sha"] = "d" * 40
+    with pytest.raises(ValueError, match="producer"):
+        handoff.verify_upload(policy)
+    tagged["sha"] = source
     job["run_attempt"] = 1
     with pytest.raises(ValueError, match="producer"):
         handoff.verify_upload(policy)
