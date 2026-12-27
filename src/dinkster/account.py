@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import cast
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import UUID
 
@@ -282,6 +282,69 @@ class AccountSession:
                 return None
             document = self._object("/userinfo", token=self._oauth(state))
             return _text(state, "session_id"), _text(document, "sub")
+
+    def homes(self) -> dict[str, object]:
+        """Discover only this account's Homes; login credentials stay at identity."""
+        with hold_lock(self.lock_path, timeout=20):
+            state = self._read()
+            return self._object("/homes", token=self._oauth(state))
+
+    def development_home_request(
+        self, enrollment: UUID, path: str, document: Mapping[str, object] | None = None
+    ) -> dict[str, object]:
+        """Use only the selected Home's read and guarded submission routes."""
+        from .development_home_runs import JOB_PATH, PROJECT_RUNS, loopback_origin
+
+        loopback_origin(self.services.identity_base)
+        if document is None:
+            if path.startswith("/api/jobs/"):
+                path = unquote(path)
+            if path.startswith("/api/projects?"):
+                cursor = parse_qs(urlsplit(path).query).get("cursor", [""])[0]
+                path = "/api/projects" + ("?" + urlencode({"cursor": cursor}) if cursor else "")
+            if (
+                path
+                not in {
+                    "/supervisor/status",
+                    "/api/environment",
+                    "/api/projects",
+                }
+                and not path.startswith("/api/projects?")
+                and not JOB_PATH.fullmatch(path)
+            ):
+                raise AccountError("Unsupported Home read")
+        elif path != PROJECT_RUNS:
+            raise AccountError("Unsupported Home submission")
+        with hold_lock(self.lock_path, timeout=20):
+            token = self._oauth(self._read())
+        # Sign-out must not wait for a Home to answer.
+        result = self._request(
+            f"/development/homes/{enrollment}{path}", token=token, document=document, timeout=30
+        )
+        if not isinstance(result, dict):
+            raise AccountError("Invalid Home reply")
+        return cast("dict[str, object]", result)
+
+    def enroll_home(self, record: Mapping[str, str]) -> dict[str, object]:
+        """Bind a staged Home credential to the explicitly selected native account."""
+        if record["identity"] != self.services.identity_base:
+            raise AccountError("Home enrollment belongs to another identity service")
+        with hold_lock(self.lock_path, timeout=20):
+            state = self._read()
+            token = self._oauth(state)
+            identity = self._object("/userinfo", token=token)
+            if identity.get("sub") != record["subject"]:
+                raise AccountError("The signed-in account changed; revoke Home enrollment first")
+            return self._object(
+                "/homes",
+                token=token,
+                document={
+                    "id": record["id"],
+                    "consent_revision": record["revision"],
+                    "name": record["name"],
+                    "token": record["token"],
+                },
+            )
 
     def machine_assertion(
         self, certificate_sha256: str, enrollment_id: str | None = None
