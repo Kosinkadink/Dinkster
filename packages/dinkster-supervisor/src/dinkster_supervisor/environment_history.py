@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import cast
 
 from dinkster_store.primitives import read_bytes
+from packaging.utils import parse_wheel_filename
 
 from .environment_constraints import wheel_compatibility
 from .environment_state import (
@@ -132,6 +133,71 @@ def _changes(previous: object, current: object, field: str = "") -> list[dict[st
 def history(root: Path) -> list[dict[str, object]]:
     """Return activations and explicit imports without consulting generation trees."""
     return _records(root, "history")
+
+
+def software_components(snapshot: dict[str, object]) -> list[dict[str, object]]:
+    """Describe recorded software, never the tools observing it or today's channel."""
+    metadata = cast("dict[str, str]", snapshot["metadata"])
+    engine = cast("dict[str, object]", snapshot["engine"])
+    base = cast("dict[str, object]", snapshot["base"])
+    base_manifest = json.loads(metadata.get("base-manifest.json", "{}"))
+    manifest = json.loads(metadata.get("engine-manifest.json", "{}"))
+    provenance = json.loads(metadata.get("artifact-sources.json", "{}"))
+    channel = provenance.get("channel", {})
+    components: list[dict[str, object]] = [
+        {
+            "kind": "engine",
+            "name": "dinkster-engine",
+            "version": engine.get("version"),
+            "digest": engine.get("release"),
+        },
+        {
+            "kind": "base",
+            "name": base.get("variant"),
+            "version": base_manifest.get("label"),
+            "digest": base.get("id"),
+        },
+    ]
+    # The installed receipt wins over manifests that can also list unselected variants.
+    wheels = list(manifest.get("wheels", []))
+    variant = provenance.get("dependencyVariant", base.get("variant"))
+    wheels.extend(manifest.get("dependencies", {}).get(variant, {}).get("wheels", []))
+    wheels.extend(manifest.get("artifacts", []))
+    installed = json.loads(metadata.get("installed-wheels.json", "{}")).get("wheels", [])
+    for kind, name, field in (
+        ("editor", "dinkster-frontend", "frontend"),
+        ("compiler", "dinkster-workflow", "compiler"),
+    ):
+        selected = channel.get(field, manifest.get(field))
+        found: dict[str, object] | None = None
+        rows = list(wheels)
+        if selected is not None:
+            rows.append(
+                {
+                    **selected,
+                    "filename": f"{name.replace('-', '_')}-{selected['version']}-py3-none-any.whl",
+                }
+            )
+        for wheel in [*rows, *installed]:
+            filename = wheel.get("filename", wheel.get("name", ""))
+            if not filename.endswith(".whl"):
+                continue
+            distribution, version, _, _ = parse_wheel_filename(filename)
+            if distribution == name:
+                found = {"version": str(version), "digest": "sha256:" + wheel["sha256"]}
+        if found is not None:
+            components.append({"kind": kind, "name": name, **found})
+    lock = json.loads(metadata.get("dinkster.lock", '{"packs":[]}'))
+    components.extend(
+        {
+            "kind": "pack",
+            "name": row["pack"],
+            "version": row["version"],
+            "digest": row["artifactDigest"],
+        }
+        for row in sorted(lock["packs"], key=lambda row: row["pack"])
+    )
+    return components
 
 
 def activation_entries(root: Path) -> list[dict[str, object]]:

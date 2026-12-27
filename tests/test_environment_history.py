@@ -2358,6 +2358,7 @@ def test_restore_plan_reports_only_required_pack_wheels_without_writing(
             "identity": identity if name == "example" else name,
             "artifact": source.name,
             "sha256": sha,
+            "size": len(payload),
             "locations": [source.as_uri()],
         }
         for name in ([shared_name, "example"] if in_process else ["example"])
@@ -2590,7 +2591,8 @@ def test_restore_plan_reports_only_required_pack_wheels_without_writing(
         query = "/required_extra-1.0-py3-none-any.whl?token=a/b"
         query_payload = cached.read_bytes()
         cached.unlink()
-        with artifact_server(query_payload, head_path=query) as mirror:
+        payload_gets: list[str | None] = []
+        with artifact_server(query_payload, head_path=query, ranges=payload_gets) as mirror:
             candidate = json.loads(json.dumps(entry["snapshot"]))
             recorded = json.loads(candidate["metadata"]["packs/example/pack-lock.json"])
             recorded["packages"][1]["wheels"] = [
@@ -2602,7 +2604,11 @@ def test_restore_plan_reports_only_required_pack_wheels_without_writing(
                 }
             ]
             candidate["metadata"]["packs/example/pack-lock.json"] = json.dumps(recorded)
-            assert not missing_inputs(candidate, store)
+            assert any(
+                "metadata is not retained" in str(row.get("error", ""))
+                for row in missing_inputs(candidate, store)
+            )
+            assert payload_gets == []
             assert not cached.exists()
             with monkeypatch.context() as offline:
                 offline.setattr(
@@ -2610,6 +2616,8 @@ def test_restore_plan_reports_only_required_pack_wheels_without_writing(
                     lambda *args: pytest.fail("offline planning contacted a remote source"),
                 )
                 assert missing_inputs(candidate, store, offline=True)
+            cached.write_bytes(query_payload)
+            assert not missing_inputs(candidate, store)
 
     journal = next((root / "journal").glob("*.json"))
     replace(Journal.read(journal), history_entry=None).write(journal)
@@ -2970,6 +2978,78 @@ def test_local_restore_reuses_retained_inputs_without_checkout_resolution(
             path.write_bytes(payload)
     finally:
         _run(root, "stop", "--yes")
+
+
+def test_restore_review_reports_local_download_and_unavailable_without_payloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from dinkster_supervisor.environment_restore_plan import plan_restore
+    from test_environment_downloads import artifact_server
+
+    from tests.fixtures.environments.build import build
+
+    for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
+        monkeypatch.setenv(variable, str(tmp_path / "user-data"))
+    fixture = build(tmp_path / "fixture", "fixture-cpu", free_port())
+    root, store = Path(fixture["root"]), Path(fixture["store"])
+    setup = fixture["commands"]["setup"]
+    code, installed = _run(root, *setup[setup.index("setup") : -1])
+    assert code == 0, installed
+    assert _run(root, "stop", "--yes")[0] == 0
+    generation = root / "builds/1"
+    manifest = json.loads((generation / "engine-manifest.json").read_text())
+    wheel_row = next(row for row in manifest["artifacts"] if row["name"].endswith(".whl"))
+    filename, sha = wheel_row["name"], wheel_row["sha256"]
+    cached = object_path(store / "wheels", "sha256:" + sha) / filename
+    payload = cached.read_bytes()
+    cached.unlink()
+    gets: list[str | None] = []
+    for available in (True, False):
+        with artifact_server(
+            payload, head_path="/" + filename if available else "/absent", ranges=gets
+        ) as url:
+            path = generation / "artifact-sources.json"
+            provenance = json.loads(path.read_text())
+            provenance["engine"] = [url]
+            path.write_text(json.dumps(provenance))
+            record = Generation.read(generation / "build.json")
+            files = dict(record.files)
+            files[path.name] = content_digest(path)
+            replace(record, files=tuple(files.items())).write(generation / "build.json")
+            entry = prepare_entry(root, generation, operation=str(available), reason="update")
+            publish_entry(root, entry)
+            before = {
+                path: content_digest(path)
+                for directory in (root, store)
+                for path in directory.rglob("*")
+                if path.is_file()
+            }
+            plan = plan_restore(root, cast("int", entry["id"]))
+            assert plan["restartRequired"] is True
+            assert plan["currentSoftware"] == plan["requestedSoftware"]
+            availability = cast("dict", plan["availability"])
+            assert availability["availableLocally"] is False
+            assert plan["exact"] is available
+            rows = availability["downloadRequired" if available else "unavailableExact"]
+            assert len(rows) == 1 and rows[0]["artifact"] == filename
+            assert rows[0]["size"] == len(payload) and rows[0]["sha256"] == sha
+            assert not availability["unavailableExact" if available else "downloadRequired"]
+            assert {
+                path: content_digest(path)
+                for directory in (root, store)
+                for path in directory.rglob("*")
+                if path.is_file()
+            } == before
+            assert gets == []
+            if available:
+                cached.write_bytes(payload)
+                local = plan_restore(root, cast("int", entry["id"]))
+                assert local["availability"] == {
+                    "availableLocally": True,
+                    "downloadRequired": [],
+                    "unavailableExact": [],
+                }
+                cached.unlink()
 
 
 def test_history_preserves_software_and_diffs_after_generation_is_pruned(tmp_path: Path):
@@ -3494,6 +3574,14 @@ environment.main()
         command = ("restore", "1") if operation == "restore" else ("rollback",)
         code, result = _run(root, *command, "--plan")
         assert code == 0 and result["status"] == "planned", result
+        review = result["restorePlan"]
+        assert review["currentSoftware"][0]["version"] == "2.0"
+        assert review["requestedSoftware"][0]["version"] == "1.0"
+        assert review["availability"] == {
+            "availableLocally": True,
+            "downloadRequired": [],
+            "unavailableExact": [],
+        }
         assert len(history(root)) == 2 and not (root / "builds/3").exists()
         code, result = _run(root, *command, "--yes")
         assert code == 0 and result["current"] == 3 and result["exact"] is True, result

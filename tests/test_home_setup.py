@@ -840,7 +840,33 @@ environment.main()
             response = await client.get(
                 "/supervisor/installations/restore", params={"root": str(root), "entry": "1"}
             )
+            assert response.status == 200, await response.text()
             restore = (await response.json())["plan"]
+            assert restore["restartRequired"] is True
+            assert restore["currentSoftware"][0]["kind"] == "engine"
+            assert restore["requestedSoftware"][0]["kind"] == "engine"
+            assert restore["availability"]["availableLocally"] is True
+            assert restore["affectedProjects"] is None
+            assert "library is missing" in restore["affectedProjectsError"]
+            from dinkster_library import LibraryClient
+            from dinkster_supervisor.environment_library import project_preference
+
+            with LibraryClient(tmp_path / "library") as helper:
+                project = helper.call("projects.register", id="study", name="Color study")[
+                    "project"
+                ]
+                project_preference(
+                    cast(dict[str, object], project),
+                    remember=(root / "environment-id").read_text().strip(),
+                )
+            response = await client.get(
+                "/supervisor/installations/restore", params={"root": str(root), "entry": "1"}
+            )
+            assert response.status == 200, await response.text()
+            restore = (await response.json())["plan"]
+            assert {row["id"]: row["name"] for row in restore["affectedProjects"]}["study"] == (
+                "Color study"
+            )
             response = await client.post(
                 "/supervisor/installations/restore",
                 json={"planId": restore["alternatives"][0]["planId"]},

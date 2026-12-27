@@ -1178,7 +1178,13 @@ def source_missing_inputs(
                 cast("int", row["size"]),
             ):
                 missing.append(
-                    {"kind": "base", "identity": base_record["id"], "artifact": filename}
+                    {
+                        "kind": "base",
+                        "identity": base_record["id"],
+                        "artifact": filename,
+                        "size": row["size"],
+                        "sha256": row["sha256"],
+                    }
                 )
     for row in artifact_rows(manifest["wheels"], "filename"):
         filename, sha = cast("str", row["filename"]), cast("str", row["sha256"])
@@ -1196,6 +1202,7 @@ def source_missing_inputs(
                     "identity": engine_id,
                     "artifact": filename,
                     "sha256": sha,
+                    "size": row["size"],
                     "locations": list(roots),
                 }
             )
@@ -1203,10 +1210,10 @@ def source_missing_inputs(
         return missing
     try:
         checkout = object_path(store / "engines", engine_id) / "checkout"
-        if offline and not checkout.is_dir():
+        if not checkout.is_dir():
             raise EnvironmentError("recorded checkout is not retained")
-        with recorded_source_checkout(manifest, store):
-            pass
+        if source_files(checkout) != manifest["checkout"]["files"]:
+            raise EnvironmentError("retained source checkout differs from its recorded identity")
     except (OSError, ValueError) as error:
         missing.append(
             {

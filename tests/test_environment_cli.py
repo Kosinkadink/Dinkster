@@ -2085,6 +2085,14 @@ def test_source_engine_ref_update_and_exact_commit_rollback(
             object_path(Path(fixture["store"]) / "engines", original_release) / "checkout"
         )
         code, result = _run(root, "rollback", "--yes")
+        assert code == 0 and result["status"] == "approval-required", result
+        assert result["restorePlan"]["exact"] is False
+        assert any(row["kind"] == "Git source" for row in result["restorePlan"]["missing"])
+        assert _run(root, "status")[1]["sources"]["engine"]["commit"] == str(changed)
+        checkout = object_path(Path(fixture["store"]) / "engines", original_release) / "checkout"
+        assert not checkout.exists()
+        shutil.copytree(source, checkout)
+        code, result = _run(root, "rollback", "--yes")
         assert code == 0, result
         assert _run(root, "status")[1]["sources"]["engine"]["commit"] == str(commit)
         current = result["current"]

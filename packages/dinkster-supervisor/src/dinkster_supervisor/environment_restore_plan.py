@@ -8,9 +8,6 @@ import hashlib
 import json
 import os
 import re
-import signal
-import subprocess
-import tempfile
 import tomllib
 import zipfile
 from pathlib import Path
@@ -18,7 +15,7 @@ from typing import cast
 from urllib.parse import unquote, urlparse
 
 from dinkster_store import object_path
-from dinkster_store.primitives import open_read, read_text
+from dinkster_store.primitives import read_text
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.tags import parse_tag
@@ -42,7 +39,7 @@ from .environment_constraints import (
     installed_wheel_origins,
     selected_wheel_rows,
 )
-from .environment_downloads import artifact_available, fetch_artifact, read_metadata
+from .environment_downloads import artifact_available, read_metadata
 from .environment_frontend import (
     compiler_filename,
     frontend_filename,
@@ -50,23 +47,20 @@ from .environment_frontend import (
     select_compiler,
     select_frontend,
 )
-from .environment_generations import ACQUIRE_PACK_SOURCES, retained_pack_archive, verify_base_inputs
-from .environment_history import history, validate_import
+from .environment_generations import retained_pack_archive, verify_base_inputs
+from .environment_history import capture_software, history, software_components, validate_import
 from .environment_state import (
     Channel,
     EnvironmentError,
     content_digest,
     digest,
-    interpreter,
     read_current,
     read_document,
     relative_file,
 )
 
 
-def _pack_source_missing(
-    snapshot: dict[str, object], store: Path, root: Path | None
-) -> list[dict[str, object]]:
+def _pack_source_missing(snapshot: dict[str, object], store: Path) -> list[dict[str, object]]:
     text = _metadata(snapshot).get("dinkster.lock")
     if text is None:
         return []
@@ -77,63 +71,6 @@ def _pack_source_missing(
         for row in rows
         if retained_pack_archive(store, cast("str", row["artifactDigest"])) is None
     ]
-    if not needed:
-        return []
-    lock["packs"] = needed
-    provenance = json.loads(_metadata(snapshot).get("artifact-sources.json", "{}"))
-    mirrors = {
-        name: row["gitMirror"]
-        for name, row in provenance.get("packs", {}).items()
-        if row.get("gitMirror")
-    }
-    unavailable = {cast("str", row["artifactDigest"]) for row in needed}
-    current = read_current(root) if root is not None else None
-    if current is not None and root is not None:
-        try:
-            with tempfile.TemporaryDirectory(prefix="dinkster-source-probe-") as directory:
-                with subprocess.Popen(
-                    [
-                        str(interpreter(root / "builds" / str(current))),
-                        "-I",
-                        "-B",
-                        "-c",
-                        ACQUIRE_PACK_SOURCES,
-                        str(root),
-                        *(["--git-mirrors", json.dumps(mirrors)] if mirrors else []),
-                    ],
-                    cwd=directory,
-                    env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "DINKSTER_SHARED_STORE": ""},
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                    start_new_session=os.name != "nt",
-                ) as process:
-                    try:
-                        output, _ = process.communicate(json.dumps(lock), timeout=120)
-                    except subprocess.TimeoutExpired:
-                        try:
-                            if os.name == "nt":
-                                subprocess.run(
-                                    ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                                    stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL,
-                                    timeout=10,
-                                )
-                            else:
-                                os.killpg(process.pid, signal.SIGKILL)
-                        finally:
-                            process.kill()
-                        raise
-            if process.returncode == 0:
-                reported: object = json.loads(output)
-                if isinstance(reported, dict) and all(
-                    isinstance(item, str) and item in unavailable and isinstance(reason, str)
-                    for item, reason in cast("dict[object, object]", reported).items()
-                ):
-                    unavailable = set(cast("dict[str, str]", reported))
-        except (OSError, ValueError, subprocess.TimeoutExpired):
-            pass
     return [
         {
             "kind": "pack-source",
@@ -141,9 +78,12 @@ def _pack_source_missing(
             "artifact": f"{cast('str', row['artifactDigest'])[7:]}.zip",
             "pack": row["pack"],
             "source": row["source"],
+            "error": (
+                "exact pack archive is not retained; "
+                "review cannot verify recovery without acquiring it"
+            ),
         }
         for row in needed
-        if row["artifactDigest"] in unavailable
     ]
 
 
@@ -193,13 +133,13 @@ def missing_inputs(
         return [
             *source_missing_inputs(snapshot, store, offline=offline),
             *_pack_missing_inputs(snapshot, store, offline=offline),
-            *(_pack_source_missing(snapshot, store, None) if offline else []),
+            *(_pack_source_missing(snapshot, store) if offline else []),
         ]
     if snapshot.get("source") == "local":
         return [
             *_local_missing_inputs(snapshot, store, offline=offline),
             *_pack_missing_inputs(snapshot, store, offline=offline),
-            *(_pack_source_missing(snapshot, store, None) if offline else []),
+            *(_pack_source_missing(snapshot, store) if offline else []),
         ]
     if snapshot.get("source") not in {"published", "source"}:
         raise EnvironmentError("restore planning requires published software inputs")
@@ -243,6 +183,10 @@ def missing_inputs(
             cast("str", row["sha256"]),
             cast("int", row["size"]),
         )
+        if offline:
+            roots = (str(cached.parent),) + tuple(
+                root for root in roots if not urlparse(root).scheme or Path(root).is_absolute()
+            )
         if not artifact_available(roots, name, cached, sha, size):
             missing.append(
                 {
@@ -250,6 +194,7 @@ def missing_inputs(
                     "identity": identity,
                     "artifact": name,
                     "sha256": sha,
+                    "size": size,
                     "locations": list(roots),
                 }
             )
@@ -324,7 +269,7 @@ def missing_inputs(
             ):
                 continue
             try:
-                source = dependency_source(row, package_index)
+                source = str(cached.parent) if offline else dependency_source(row, package_index)
             except (OSError, ValueError) as exc:
                 missing.append(
                     {
@@ -332,6 +277,7 @@ def missing_inputs(
                         "identity": recorded_engine["release"],
                         "artifact": row["filename"],
                         "sha256": row["sha256"],
+                        "size": row["size"],
                         "locations": [package_index or row["url"]],
                         "error": str(exc),
                     }
@@ -363,50 +309,45 @@ def missing_inputs(
 
 
 def _pack_wheel_requirements(
-    row: dict[str, object], roots: tuple[str, ...], store: Path, *, offline: bool
+    row: dict[str, object], roots: tuple[str, ...], store: Path
 ) -> tuple[str, ...]:
     filename, sha, size = (
         cast("str", row["filename"]),
         cast("str", row["sha256"]),
         cast("int", row["size"]),
     )
-    with tempfile.TemporaryDirectory(prefix="dinkster-restore-metadata-") as directory:
-        source = None
-        for candidate in (
-            object_path(store / "wheels", "sha256:" + sha) / filename,
-            store / "wheels" / filename,
-        ):
-            if not candidate.is_symlink() and candidate.is_file():
-                with open_read(candidate, "rb") as stream:
-                    if (
-                        candidate.stat().st_size == size
-                        and hashlib.file_digest(stream, "sha256").hexdigest() == sha
-                    ):
-                        source = candidate
-                        break
-        if source is None:
-            if offline:
-                raise EnvironmentError(f"offline pack wheel missing or corrupt: {filename}")
-            source = fetch_artifact(
-                roots,
-                filename,
-                Path(directory) / filename,
-                sha,
-                size,
-                source_url=cast("str", row["url"])
-                if urlparse(cast("str", row["url"])).scheme != "file"
-                else None,
-            )
-        with zipfile.ZipFile(source) as archive:
-            names = [
-                name
-                for name in archive.namelist()
-                if name.endswith(".dist-info/METADATA") and len(name.split("/")) == 2
-            ]
-            if len(names) != 1 or archive.getinfo(names[0]).file_size > 8 * 1024 * 1024:
-                raise EnvironmentError(f"wheel requires bounded distribution metadata: {filename}")
-            metadata = email.message_from_bytes(archive.read(names[0]))
-        return tuple(metadata.get_all("Requires-Dist", []))
+    candidates = [
+        object_path(store / "wheels", "sha256:" + sha) / filename,
+        store / "wheels" / filename,
+    ]
+    candidates.extend(
+        Path(root) / filename
+        for root in roots
+        if not urlparse(root).scheme or Path(root).is_absolute()
+    )
+    source = next(
+        (
+            candidate
+            for candidate in candidates
+            if not candidate.is_symlink()
+            and artifact_available((str(candidate.parent),), filename, candidate, sha, size)
+        ),
+        None,
+    )
+    if source is None:
+        raise EnvironmentError(
+            f"pack wheel metadata is not retained for safe read-only review: {filename}"
+        )
+    with zipfile.ZipFile(source) as archive:
+        names = [
+            name
+            for name in archive.namelist()
+            if name.endswith(".dist-info/METADATA") and len(name.split("/")) == 2
+        ]
+        if len(names) != 1 or archive.getinfo(names[0]).file_size > 8 * 1024 * 1024:
+            raise EnvironmentError(f"wheel requires bounded distribution metadata: {filename}")
+        metadata = email.message_from_bytes(archive.read(names[0]))
+    return tuple(metadata.get_all("Requires-Dist", []))
 
 
 def _pack_missing_inputs(
@@ -586,7 +527,14 @@ def _pack_missing_inputs(
                 raise EnvironmentError("restore refuses linked pack wheel directories")
             if not any(
                 artifact_available(
-                    (str(cached.parent),) if offline else roots,
+                    (str(cached.parent),)
+                    + tuple(
+                        root
+                        for root in roots
+                        if not urlparse(root).scheme or Path(root).is_absolute()
+                    )
+                    if offline
+                    else roots,
                     filename,
                     cached,
                     sha,
@@ -601,6 +549,7 @@ def _pack_missing_inputs(
                         "identity": pack,
                         "artifact": filename,
                         "sha256": sha,
+                        "size": row["size"],
                         "locations": [url],
                     }
                 )
@@ -645,9 +594,7 @@ def _pack_missing_inputs(
                 if changed and len(missing) == pack_missing and name in selected:
                     row, roots = selected[name]
                     if name not in requirements:
-                        requirements[name] = _pack_wheel_requirements(
-                            row, roots, store, offline=offline
-                        )
+                        requirements[name] = _pack_wheel_requirements(row, roots, store)
                     pending.extend(
                         (dependency, context)
                         for dependency in requirements[name]
@@ -790,6 +737,7 @@ def _local_missing_inputs(
                         "identity": identity,
                         "artifact": filename,
                         "sha256": sha,
+                        "size": row["size"],
                         "locations": list(roots),
                     }
                 )
@@ -803,9 +751,21 @@ def _substitutions(before: dict[str, object], after: dict[str, object]) -> list[
         for key in fields
         if before.get(key) != after.get(key)
     ]
+    components = [
+        {
+            row["kind"]: row
+            for row in software_components(snapshot)
+            if row["kind"] in {"editor", "compiler"}
+        }
+        for snapshot in (before, after)
+    ]
+    for kind in ("editor", "compiler"):
+        previous, requested = (component.get(kind) for component in components)
+        if previous != requested:
+            changes.append({"field": kind, "before": previous, "after": requested})
     old, new = _metadata(before), _metadata(after)
     for key in sorted(old.keys() | new.keys()):
-        if key == "dinkster.lock" or key.startswith("packs/"):
+        if key == "dinkster.lock" or key.startswith(("packs/", "inference/")):
             if old.get(key) != new.get(key):
                 changes.append(
                     {"field": f"metadata.{key}", "before": old.get(key), "after": new.get(key)}
@@ -1143,14 +1103,6 @@ def plan_restore(
         raise EnvironmentError(f"installation history has no entry {entry_id}")
     validate_import(root, selected)
     snapshot = cast("dict[str, object]", selected["snapshot"])
-    development = _metadata(snapshot).get("development-sources.json")
-    if development is not None and any(
-        row.get("live") for row in json.loads(development)["sources"]
-    ):
-        raise EnvironmentError(
-            "live sources change with their folders and cannot be restored exactly; "
-            "run develop without live marks to capture a restorable snapshot"
-        )
     store = Path(read_text(root / "store", encoding="utf-8").strip())
     if not store.is_absolute() or store.is_symlink() or (root / "store").is_symlink():
         raise EnvironmentError("restore requires an absolute unlinked store")
@@ -1165,11 +1117,58 @@ def plan_restore(
     sources: dict[str | None, list[dict[str, object]]] = {}
 
     def unavailable_inputs(candidate: dict[str, object]) -> list[dict[str, object]]:
+        development = _metadata(candidate).get("development-sources.json")
+        if development is not None and any(
+            row.get("live") for row in json.loads(development)["sources"]
+        ):
+            return [
+                {
+                    "kind": "live source",
+                    "identity": cast("dict[str, object]", candidate["engine"])["release"],
+                    "artifact": "development-sources.json",
+                    "error": (
+                        "live sources change with their folders and cannot be restored exactly"
+                    ),
+                }
+            ]
         source_lock = _metadata(candidate).get("dinkster.lock")
         if source_lock not in sources:
-            sources[source_lock] = _pack_source_missing(candidate, store, root)
+            sources[source_lock] = _pack_source_missing(candidate, store)
         return [*missing_inputs(candidate, store), *sources[source_lock]]
 
+    def availability(
+        candidate: dict[str, object], unavailable: list[dict[str, object]]
+    ) -> dict[str, object]:
+        if any(row["kind"] == "live source" for row in unavailable):
+            local_missing = unavailable
+        else:
+            local_missing = missing_inputs(candidate, store, offline=True)
+            local_missing.extend(_pack_source_missing(candidate, store))
+        blocked = {(row["kind"], str(row["identity"]), row["artifact"]) for row in unavailable}
+        downloads = {
+            (row["kind"], str(row["identity"]), row["artifact"]): row
+            for row in local_missing
+            if (row["kind"], str(row["identity"]), row["artifact"]) not in blocked
+        }
+        return {
+            "availableLocally": not local_missing and not unavailable,
+            "downloadRequired": list(downloads.values()),
+            "unavailableExact": unavailable,
+        }
+
+    current = observed["current"]
+    current_snapshot = next(
+        (
+            cast("dict[str, object]", entry["snapshot"])
+            for entry in reversed(entries)
+            if entry["generation"] == current and entry.get("kind", "activation") == "activation"
+        ),
+        None,
+    )
+    if current is not None and (root / "builds" / str(current)).is_dir():
+        current_snapshot = capture_software(
+            root / "builds" / str(current), inspect_wheel_tags=False
+        )
     missing = unavailable_inputs(snapshot)
     candidates: list[dict[str, object]] = [snapshot]
     if missing:
@@ -1204,6 +1203,8 @@ def plan_restore(
         alternative["approval"] = _identity(
             {"observed": observed, "entry": entry_id, "missing": missing, **alternative}
         )
+        alternative["software"] = software_components(candidate)
+        alternative["availability"] = availability(candidate, [])
         viable.setdefault(_identity(substitutions), alternative)
     minimum = min(
         (len(cast("list[object]", candidate["substitutions"])) for candidate in viable.values()),
@@ -1222,4 +1223,8 @@ def plan_restore(
         "missing": missing,
         "alternatives": alternatives,
         "exact": not missing,
+        "currentSoftware": software_components(current_snapshot) if current_snapshot else None,
+        "requestedSoftware": software_components(snapshot),
+        "restartRequired": True,
+        "availability": availability(snapshot, missing),
     }
