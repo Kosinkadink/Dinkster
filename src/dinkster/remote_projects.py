@@ -1,4 +1,4 @@
-"""Read-only remote choices for one signed-in browser. No editor or execution authority."""
+"""Remote choices and separately authorized saved runs for one signed-in browser."""
 
 from __future__ import annotations
 
@@ -22,6 +22,8 @@ class _Inspection:
     record: str
     revision: int
     generation: str
+    run: str | None
+    name: str | None
 
 
 @dataclass
@@ -31,6 +33,7 @@ class _Choice:
     revision: str
     inspection: _Inspection | None
     handle: str = field(default_factory=lambda: secrets.token_hex(32))
+    run_handle: str = field(default_factory=lambda: secrets.token_hex(32))
     cursors: dict[str, str] = field(default_factory=dict)
     listed: dict[tuple[str, str], str] = field(default_factory=dict)
 
@@ -123,6 +126,8 @@ class RemoteProjects:
                                 _text(offer.get("record")),
                                 version,
                                 _text(offer.get("generation")),
+                                _text(offer["runHandle"]) if "runHandle" in offer else None,
+                                _text(offer["projectName"]) if "projectName" in offer else None,
                             )
                         binding = (
                             enrollment,
@@ -149,10 +154,90 @@ class RemoteProjects:
             self.choices = choices
             return rows
 
+    async def run(self, body: RemoteProjectsBody) -> dict[str, object]:
+        rows = await self.homes()
+        items = []
+        for row in rows:
+            choice = self.choices[row["handle"]]
+            pin = choice.inspection
+            if not pin or not pin.run or not pin.name:
+                continue
+            if body.operation == "listDestinations":
+                items.append(
+                    dict(
+                        handle=choice.run_handle,
+                        homeLabel=row["label"],
+                        installationLabel=row["installationLabel"],
+                        id=pin.project,
+                        uid=pin.uid,
+                        name=pin.name,
+                    )
+                )
+                continue
+            if body.handle != choice.run_handle or body.id != pin.project or body.uid != pin.uid:
+                continue
+            keys = {"clientId": _text(body.clientId), "jobId": _text(body.jobId)}
+            if any(UUID(k).version != 4 or str(UUID(k)) != k.lower() for k in keys.values()):
+                raise AccountError("Invalid job key")
+            document = None
+            path = f"/api/jobs/{body.clientId}/{body.jobId}"
+            if body.operation == "submit":
+                if not body.graph or not isinstance(body.graph.value, dict) or not body.targets:
+                    raise AccountError("Missing graph or targets")
+                environment = await asyncio.to_thread(
+                    self.account.development_home_request,
+                    choice.enrollment,
+                    "/api/environment",
+                    handle=choice.installation,
+                    project=pin.project,
+                    expected_project_uid=pin.uid,
+                    expected_session=self.session,
+                )
+                dest = environment.get("runDestination")
+                if (
+                    not isinstance(dest, dict)
+                    or dest.get("principalId") != self.subject
+                    or dest.get("ownerId") != self.subject
+                    or self.choices.get(choice.handle) is not choice
+                ):
+                    raise AccountError("Destination changed")
+                path = "/api/project-runs"
+                document = dict(
+                    **keys,
+                    project=pin.project,
+                    expectedProjectUid=pin.uid,
+                    expectedEnvironmentId=_text(dest.get("environmentId")),
+                    destination=dest,
+                    graph=body.graph.value,
+                    targets=body.targets,
+                )
+            result = await asyncio.to_thread(
+                self.account.development_home_request,
+                choice.enrollment,
+                path,
+                document,
+                handle=pin.run,
+                expected_session=self.session,
+            )
+            await self.homes(choice.enrollment)
+            if self.choices.get(choice.handle) is not choice or any(
+                result.get(k) != v for k, v in keys.items()
+            ):
+                raise AccountError("Job changed")
+            state = result.get("state")
+            if state not in ("queued", "running", "completed", "failed", "cancelled", "refused"):
+                state = "unknown"
+            return {**keys, "state": state}
+        if body.operation != "listDestinations":
+            raise AccountError("Choose a live run destination")
+        return {"items": items}
+
     async def request(self, body: RemoteProjectsBody) -> dict[str, object]:
         from .development_home_runs import loopback_origin
 
         loopback_origin(self.account.services.identity_base)
+        if body.operation in ("listDestinations", "submit", "lookup"):
+            return await self.run(body)
         if body.operation == "listHomes":
             return {"homes": await self.homes()}
         self.current()

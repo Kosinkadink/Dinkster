@@ -67,7 +67,7 @@ class DevelopmentHomeRuns:
         authorize: Callable[[], Principal | None],
         authorized_installations: Callable[[], frozenset[str]],
         job_for_run: Callable[[str], Job | None],
-        local_model_node: str,
+        offline_nodes: frozenset[str],
     ) -> None:
         if home.target is None or home.link.state != "ready":
             raise ValueError("Choose a ready installation")
@@ -83,7 +83,8 @@ class DevelopmentHomeRuns:
         self.authorized_installations = authorized_installations
         self.handle_key = secrets.token_bytes(32)
         self.job_for_run = job_for_run
-        self.model = local_model_node
+        self.offline_nodes = offline_nodes
+        self.workflow: DevelopmentWorkflow | None = None
         self.bearer = secrets.token_hex(32)
         self.operations: dict[tuple[str, str], Submission] = {}
 
@@ -258,7 +259,9 @@ class DevelopmentHomeRuns:
                     {k: row[k] for k in ("handle", "name", "selected")} for row in rows
                 ],
             }
-        await self.resolve(message)
+        match = JOB_PATH.fullmatch(path)
+        if not match:
+            await self.resolve(message)
         if path == "/api/environment":
             project, uid = message.get("project"), message.get("expectedProjectUid")
             if (
@@ -302,13 +305,15 @@ class DevelopmentHomeRuns:
             page = await self.projects(str(message.get("cursor", "")))
             await self.resolve(message)
             return page
-        match = JOB_PATH.fullmatch(path)
         if match and (entry := self.operations.get((match[1], match[2]))):
             proof = entry.proof
             scope = "project:" + str(proof["expectedProjectUid"])
-            if proof["grant"] == message["grant"] and self.principal().allows_in(
-                scope, "jobs:read"
+            if (
+                proof["handle"] == message["handle"]
+                and proof["grant"] == message["grant"]
+                and self.principal().allows_in(scope, "jobs:read")
             ):
+                await self.check_selection(proof)
                 result = await self.forward(path)
                 if (
                     entry.run_id is not None
@@ -318,16 +323,23 @@ class DevelopmentHomeRuns:
                     and result.get("submittedBy") == {"principalId": self.subject, "kind": "human"}
                     and result.get("clientId") == match[1]
                     and result.get("jobId") == match[2]
-                    and proof["handle"] == message["handle"]
                 ):
-                    await self.resolve(message)
-                    return result
+                    await self.check_selection(proof)
+                    return {k: result[k] for k in ("clientId", "jobId", "state")}
         raise EndpointError(404, "unknown-job", "No such job")
+
+    async def check_selection(self, proof: dict[str, object]) -> None:
+        workflow = self.workflow
+        if not workflow:
+            raise EndpointError(403, "workflow-unavailable", "Choose a saved workflow")
+        await workflow.authorize_run(proof)
+        if self.workflow is not workflow:
+            raise EndpointError(403, "workflow-unavailable", "Choose a saved workflow")
 
     async def check(self, entry: Submission) -> None:
         if await self.mailbox(f"/operations/{entry.operation}/check") != entry.proof:
             raise EndpointError(403, "home-request-ended", "Request changed")
-        await self.resolve(entry.proof)
+        await self.check_selection(entry.proof)
         scope = "project:" + str(entry.proof["expectedProjectUid"])
         if not self.principal().allows_in(scope, "jobs:submit"):
             raise EndpointError(403, "home-project-ended", "Project access ended")
@@ -351,10 +363,6 @@ class DevelopmentHomeRuns:
         raise EndpointError(403, "home-request-required", "No matching private Home request")
 
     async def submit(self, operation: str, proof: dict[str, object]) -> dict[str, object]:
-        if proof.get("graph") != {
-            "nodes": {"model": {"nodeType": self.model, "inputs": {}}}
-        } or proof.get("targets") != ["model"]:
-            raise EndpointError(403, "unapproved-model", "Expected the approved local model")
         key = str(proof["clientId"]), str(proof["jobId"])
         if key in self.operations or len(self.operations) >= 1024:
             raise EndpointError(409, "request-conflict", "Look up the existing job")
@@ -390,7 +398,7 @@ class DevelopmentHomeRuns:
         except EndpointError:
             self.operations.pop(key, None)
             raise
-        return result
+        return {k: result[k] for k in ("clientId", "jobId", "state")}
 
     async def step(self, workflow: DevelopmentWorkflow | None = None) -> str | None:
         """Return the verified discovery grant for a separate, local owner selection."""

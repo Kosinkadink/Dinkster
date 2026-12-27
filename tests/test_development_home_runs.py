@@ -16,7 +16,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from dinkster_assets import AssetVault, LibraryStore, digest_bytes
 from dinkster_library import LibraryClient
 from dinkster_library._workflows import WORKFLOW_MEDIA_TYPE
-from dinkster_server import Principal, create_app
+from dinkster_server import STATE_KEY, HistoryStore, Principal, create_app
+from dinkster_server.auth import load_authenticator
 from dinkster_server.projects import add_project_routes
 from dinkster_store.http_endpoints import EndpointError
 from dinkster_supervisor import home_workflows
@@ -114,7 +115,7 @@ def test_inventory_uses_live_home_selection_and_project_grants(
                     authorize=lambda: person,
                     authorized_installations=lambda: allowed,
                     job_for_run=lambda _: None,
-                    local_model_node="test.local",
+                    offline_nodes=frozenset(),
                 )
                 app = create_app(make_engine, SCHEMAS, authenticator=relay)
                 add_project_routes(app, library, engine_version="development")
@@ -267,7 +268,7 @@ def test_owner_selected_original(
                     {installation_id(first), installation_id(second)}
                 ),
                 job_for_run=lambda _: None,
-                local_model_node="test.local",
+                offline_nodes=frozenset(),
             )
             inventory = await relay.resolve({"grant": "fixture", "read": "/supervisor/status"})
             current, other = sorted(inventory, key=lambda row: not row["selected"])
@@ -445,6 +446,154 @@ def test_owner_selected_original(
             with pytest.raises(EndpointError) as withdrawn:
                 await relay.resolve({"grant": "fixture", "handle": handle})
             assert withdrawn.value.status == 403
+        await home.close()
+
+    run_scenario(scenario())
+
+
+def test_saved_run_checks_owner_record_and_live_dispatch_grant(tmp_path, monkeypatch):
+    store, active, _ = _studios(tmp_path, monkeypatch)
+    monkeypatch.setenv(
+        "DINKSTER_ENGINE_IDENTITY",
+        json.dumps(dict(identityVersion=1, environment="a" * 32, snapshot="3")),
+    )
+    acl = tmp_path / "owner.toml"
+    root = tmp_path / "library"
+    data = json.dumps(
+        {
+            "format": "dinkster-workflow",
+            "formatVersion": 1,
+            "root": "r",
+            "graphs": {
+                "r": {
+                    "nodes": {
+                        "a": {"id": "a", "type": "test.echo", "values": {"text": "chosen"}},
+                        "b": {"id": "b", "type": "test.echo"},
+                    },
+                    "links": {
+                        "l": {
+                            "from": {"node": "a", "port": "out"},
+                            "to": {"node": "b", "port": "text"},
+                        }
+                    },
+                }
+            },
+        }
+    ).encode()
+
+    async def scenario():
+        home = Home(installations=lambda: frozenset(installation_roots(store)), stop=lambda _: None)
+        home.target = OpenTarget(active, "main")
+        home.link.state = "ready"
+        with LibraryClient(root) as library:
+            library.call("references.engine.attach", engine="a" * 32)
+            uid = cast(dict, library.call("projects.register", id="film")["project"])["uid"]
+            grants = (
+                'version=1\n[[tokens]]\ntoken="test"\nprincipalId="alice"\n[tokens.grants]\n'
+                f'"project:{uid}"=["assets:read","jobs:read","jobs:submit"]'
+            )
+            acl.write_text(grants)
+            records = LibraryStore(library)
+            digest = digest_bytes(data)
+            with AssetVault(root / "vault").writer(digest) as writer:
+                writer.write(data)
+                writer.commit()
+            records.grant_asset("local", digest, data)
+            saved = records.create("local", "Saved", digest, WORKFLOW_MEDIA_TYPE, project="film")
+            relay = DevelopmentHomeRuns(
+                home,
+                "http://127.0.0.1:1",
+                await _enroll(home),
+                authorize=lambda: load_authenticator(acl).principal("alice"),
+                authorized_installations=lambda: frozenset({installation_id(active)}),
+                job_for_run=lambda rid: app[STATE_KEY].queue.job_for_run(rid),
+                offline_nodes=frozenset({"test.echo"}),
+            )
+            reader = DevelopmentWorkflow(relay, library)
+            app = create_app(
+                make_engine,
+                SCHEMAS,
+                authenticator=relay,
+                runtime_offline=True,
+                secret_execution_available=False,
+                history=HistoryStore(library, accepted_path=root / "accepted.sqlite"),
+                prepare_remote_run=relay.prepare_remote_run,
+            )
+            add_project_routes(app, library, engine_version="development")
+            async with (
+                TestServer(app) as engine,
+                TestServer(
+                    create_home_app(home, frontend=None, development_workflow=reader.answer)
+                ) as listener,
+            ):
+                home.link.base_url = str(engine.make_url("/")).rstrip("/")
+                relay.listener = str(listener.make_url("/")).rstrip("/")
+                await reader.select_run("grant", saved.id, ("b",), acl)
+                offer = await reader.offer("grant")
+                assert offer and offer["runHandle"] != offer["handle"]
+                common = dict(
+                    grant="grant", subject="alice", project="film", expectedProjectUid=uid
+                )
+                destination = await relay.read(
+                    dict(common, read="/api/environment", handle=offer["handle"])
+                )
+                proof = dict(
+                    common,
+                    handle=offer["runHandle"],
+                    clientId="client",
+                    jobId="job",
+                    destination=destination["runDestination"],
+                    expectedEnvironmentId="a" * 32,
+                    graph={
+                        "nodes": {
+                            "a": {"nodeType": "test.echo", "inputs": {"text": "chosen"}},
+                            "b": {
+                                "nodeType": "test.echo",
+                                "inputs": {"text": {"$link": {"node": "a", "output": "out"}}},
+                            },
+                        }
+                    },
+                    targets=["b"],
+                )
+                checks = {}
+
+                async def mailbox(path):
+                    return checks[path]
+
+                monkeypatch.setattr(relay, "mailbox", mailbox)
+                for change in (
+                    {"handle": offer["handle"]},
+                    {"targets": ["a"]},
+                    {"graph": {"nodes": {"b": {"nodeType": "paid", "inputs": {}}}}},
+                ):
+                    checks["/operations/bad/check"] = dict(proof, **change)
+                    with pytest.raises(EndpointError):
+                        await relay.submit("bad", checks["/operations/bad/check"])
+                queue = app[STATE_KEY].queue
+
+                async def terminal(key):
+                    job = queue.get("client", key)
+                    assert job
+                    async with asyncio.timeout(5):
+                        while job.state in ("queued", "running"):
+                            await asyncio.sleep(0.01)
+                    return job.state
+
+                checks["/operations/one/check"] = proof
+                await relay.submit("one", proof)
+                assert await terminal("job") == "completed"
+                lookup = dict(common, read="/api/jobs/client/job", handle=offer["runHandle"])
+                assert await relay.read(lookup) == dict(
+                    clientId="client", jobId="job", state="completed"
+                )
+                queue.pause()
+                checks["/operations/two/check"] = dict(proof, jobId="second")
+                await relay.submit("two", checks["/operations/two/check"])
+                acl.write_text(grants.replace(',"jobs:submit"', ""))
+                queue.resume()
+                assert await terminal("second") == "failed"
+                with pytest.raises(EndpointError):
+                    await relay.read(lookup)
         await home.close()
 
     run_scenario(scenario())

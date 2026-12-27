@@ -139,6 +139,9 @@ def identity():
             raw = self.rfile.read(int(self.headers["Content-Length"]))
             assert not self.headers.get("Cookie")
             observed["requests"].append((self.path, self.headers.get("Authorization")))
+            if self.path.startswith("/development/homes/"):
+                self.reply(observed["remote"](self.path, json.loads(raw)), 202)
+                return
             if self.path == "/register":
                 document = json.loads(raw)
                 assert document["scope"] == "openid profile email projects:gateway offline_access"
@@ -482,8 +485,13 @@ def test_remote_project_choices_follow_live_browser_home_and_uid(identity, tmp_p
         "format": "root-overview-v1",
     }
     enrollments = [PROJECT, "00000000-0000-0000-0000-000000000002"]
+    keys = dict(
+        clientId="312a1234-3333-4222-8222-111111111111",
+        jobId="22222222-3333-4222-8222-111111111111",
+    )
+    graph = {"nodes": {"a": {"nodeType": "test.echo", "inputs": {"text": "chosen"}}}}
 
-    def remote(path):
+    def remote(path, document=None):
         if path == "/homes":
             return {
                 "homes": [
@@ -500,6 +508,25 @@ def test_remote_project_choices_follow_live_browser_home_and_uid(identity, tmp_p
                 ],
             }
         query = parse_qs(urlsplit(path).query)
+        if urlsplit(path).path.endswith("/api/environment"):
+            assert query == {
+                "handle": [offer["handle"]],
+                "project": ["film"],
+                "expectedProjectUid": [uid],
+            }
+            return {
+                "expectedProjectUid": uid,
+                "runDestination": dict(
+                    principalId="account-id", ownerId="account-id", environmentId="env"
+                ),
+            }
+        if path.endswith("/api/project-runs"):
+            assert document is not None
+            assert document["handle"] == offer["runHandle"] and document["graph"] == graph
+            return dict(keys, state="queued", private="hidden")
+        if "/api/jobs/" in path:
+            assert query == {"handle": [offer["runHandle"]]}
+            return dict(keys, state="completed", outputs="hidden")
         assert urlsplit(path).path == f"/development/homes/{PROJECT}/api/projects"
         assert query["handle"] == ["a" * 64]
         started.set()
@@ -539,6 +566,21 @@ def test_remote_project_choices_follow_live_browser_home_and_uid(identity, tmp_p
             assert await (await request("checkInspection", handle=first)).json() == {
                 "current": True
             }
+            assert await (await request("listDestinations")).json() == {"items": []}
+            offer.update(runHandle="d" * 64, projectName="Film")
+            destination = (await (await request("listDestinations")).json())["items"][0]
+            assert destination["handle"] not in (first, offer["runHandle"])
+            run = dict(keys, handle=destination["handle"], id="film", uid=uid)
+            assert (
+                await request("submit", **dict(run, uid="stale"), graph=graph, targets=["a"])
+            ).status == 409
+            assert await (
+                await request("submit", **run, graph=graph, targets=["a"])
+            ).json() == dict(keys, state="queued")
+            assert await (await request("lookup", **run)).json() == dict(keys, state="completed")
+            del offer["runHandle"]
+            assert (await request("lookup", **run)).status == 409
+            first = (await (await request("listHomes")).json())["homes"][0]["handle"]
             del offer["format"]
             assert (await request("inspectWorkflow", handle=first)).status == 409
             offer["format"] = "root-overview-v1"
