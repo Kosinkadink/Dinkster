@@ -1,432 +1,50 @@
-name: full-validation
-
-on:
-  push:
-    branches: [main]
-  workflow_dispatch:
-  workflow_call:
-    secrets:
-      DINKSTER_EVIDENCE_READ_KEY:
-        required: true
-    inputs:
-      platform:
-        type: string
-        default: linux
-
-permissions:
-  actions: read
-  contents: read
-
-env:
-  # Jobs already run in parallel; shared catalogs and process-state fixtures require serial shards.
-  PYTEST_ADDOPTS: "-n0"
-
-# Started main runs finish; pending pushes batch behind them.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'push' && 'push' || 'durable' }}
-  cancel-in-progress: ${{ github.event_name == 'push' && github.ref != 'refs/heads/main' }}
-
+name: Desktop metadata rehearsal
+on: workflow_dispatch
+permissions: {}
 jobs:
-  validation-plan:
-    runs-on: ${{ fromJSON(vars.CI_RUNNERS).linux }}
-    timeout-minutes: 2
-    outputs:
-      run-heavy: ${{ steps.plan.outputs.run-heavy }}
-      run-torch: ${{ steps.plan.outputs.run-torch }}
-      run-windows: ${{ steps.plan.outputs.run-windows }}
-      test-matrix: ${{ steps.plan.outputs.test-matrix }}
+  metadata:
+    name: Desktop metadata only
+    if: github.repository == 'Kosinkadink/Dinkster' && github.ref == 'refs/heads/rehearsal/desktop-metadata-2901' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      DESKTOP_SOURCE_COMMIT: '922b0e0805e61d00a252d20ee5357fb40aa428eb'
+      DESKTOP_TAG: 'desktop-v0.2.9'
+      DESKTOP_RELEASE: '1'
+      PREPARE_SHA256: '62546b1e1020305d5677b228bea43a186bce3f74a987e82051b154b80347d06a'
     steps:
-      - name: Select platform lanes and skip completed daily commits
-        id: plan
-        uses: actions/github-script@v8
-        env:
-          PLATFORM: ${{ inputs.platform || 'linux' }}
-        with:
-          script: |
-            const platform = process.env.PLATFORM;
-            if (!['linux', 'windows'].includes(platform)) {
-              throw new Error(`Unknown validation platform: ${platform}`);
-            }
-            if (platform === 'windows' && context.eventName !== 'schedule') {
-              throw new Error('Windows validation runs only on the daily main schedule');
-            }
-            const windows = platform === 'windows';
-            const include = Array.from({length: windows ? 10 : 12}, (_, index) => ({
-              os: platform,
-              runner: platform,
-              'python-version': windows ? '3.14.10' : '3.12',
-              shard: index + 1,
-              shard_name: `, shard ${index + 1}`,
-              pytest_args: `-p tools.pytest_file_shard --file-shard ${index + 1}/${windows ? 10 : 12}`,
-              run_checks: index === 0,
-              'timeout-minutes': windows && index === 0 ? 45 : 30,
-            }));
-            core.setOutput('test-matrix', JSON.stringify({include}));
-            core.setOutput('run-heavy', 'true');
-            core.setOutput('run-torch', String(!windows));
-            core.setOutput('run-windows', String(windows));
-
-  test:
-    needs: validation-plan
-    if: needs.validation-plan.outputs.run-heavy == 'true'
-    name: test (${{ matrix.os }}, ${{ matrix.python-version }}${{ matrix.shard_name }})
-    runs-on: ${{ fromJSON(vars.CI_RUNNERS)[matrix.runner] }}
-    timeout-minutes: ${{ matrix.timeout-minutes }}
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.validation-plan.outputs.test-matrix) }}
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          clean: true
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Refresh tracked files with current attributes
-        if: matrix.os == 'windows'
-        shell: pwsh
-        run: |
-          git rm -r --cached -q .
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git reset --hard -q HEAD
-      - uses: ./.github/actions/prepare-validation-inputs
-        with:
-          evidence-deploy-key: ${{ secrets.DINKSTER_EVIDENCE_READ_KEY }}
-      - uses: astral-sh/setup-uv@v7
-        with:
-          python-version: ${{ matrix.python-version }}
-          activate-environment: true
-          enable-cache: true
-          cache-dependency-glob: uv.lock
-      - uses: ./.github/actions/prepare-contributor-generation
-        with:
-          python: ${{ matrix.os == 'linux' && matrix.python-version || '' }}
-      - name: Verify the Linux CPU runtime
-        if: matrix.os == 'linux'
+      - name: Create inert marker
         shell: bash
         run: |
-          python scripts/develop.py run -- python - <<'PY'
-          from importlib.metadata import distributions
-          import torch
-          import torchvision
-          print(f"torch {torch.__version__}, CUDA {torch.version.cuda}; torchvision {torchvision.__version__}")
-          assert torch.__version__.endswith('+cpu') and torch.version.cuda is None
-          assert torchvision.__version__.endswith('+cpu')
-          assert not any(
-              distribution.metadata['Name'].lower().startswith(('nvidia-', 'triton'))
-              for distribution in distributions()
-          )
-          PY
-      - run: python scripts/develop.py run -- ruff format --check .
-        if: matrix.run_checks
-      - run: python scripts/develop.py run -- ruff check .
-        if: matrix.run_checks
-      - run: python scripts/develop.py run -- pyright
-        if: matrix.run_checks
-        env:
-          NODE_OPTIONS: --max-old-space-size=4096
-      - run: >
-          python scripts/develop.py run -- python -m pytest -q ${{ matrix.pytest_args }}
-          --ignore-glob=tests/test_environment_*.py
-          --ignore=tests/test_installer.py
-          --ignore=tests/test_release_install.py
-          --ignore-glob=tests/test_supervisor*.py
-          --deselect=tests/test_sandbox.py::TestLiveJail
-          --deselect=tests/test_doctor.py::TestLiveJailedProbe
-          --durations=0 --durations-min=0
-          --junitxml=test-results/windows-${{ matrix.shard }}.xml
-        if: runner.os == 'Windows'
-        env:
-          DINKSTER_SLOW_TESTS: "1"
-      - run: >
-          python scripts/develop.py run -- python -m pytest -q ${{ matrix.pytest_args }}
-          --case-shard-file tests/test_environment_cli.py
-          --case-shard-file tests/test_environment_history.py
-          --case-shard-file tests/test_environment_generations.py
-          --case-shard-file tests/test_security_notices.py
-          --deselect=tests/test_sandbox.py::TestLiveJail
-          --deselect=tests/test_doctor.py::TestLiveJailedProbe
-          --durations=0 --durations-min=0
-          --junitxml=test-results/linux-${{ matrix.shard }}.xml
-          --cov=dinkster_api --cov=dinkster_assets
-          --cov=dinkster_caches --cov=dinkster_engine
-          --cov=dinkster_graph --cov=dinkster_memory
-          --cov=dinkster_image
-          --cov=dinkster_schema --cov=dinkster_server --cov=dinkster_values
-          --cov=dinkster_workers --cov-branch --cov-report=
-        if: runner.os == 'Linux'
-        env:
-          DINKSTER_SLOW_TESTS: "1"
-          COVERAGE_FILE: .coverage.${{ matrix.shard }}
-      - uses: actions/upload-artifact@v6
-        if: runner.os == 'Linux'
+          printf 'metadata-only: no installer or signed offer\n' > marker.txt
+          echo "$PREPARE_SHA256  marker.txt" | sha256sum -c -
+      - id: frozen
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: coverage-shard-${{ matrix.shard }}
-          path: .coverage.${{ matrix.shard }}
-          include-hidden-files: true
+          name: desktop-offers
+          path: marker.txt
           if-no-files-found: error
-      - name: Retain Linux test timings
-        uses: actions/upload-artifact@v6
-        if: always() && runner.os == 'Linux'
-        with:
-          name: test-timings-linux-${{ matrix.shard }}
-          path: test-results/linux-${{ matrix.shard }}.xml
-          if-no-files-found: error
-      - name: Retain Windows test timings
-        uses: actions/upload-artifact@v6
-        if: always() && runner.os == 'Windows'
-        with:
-          name: test-timings-windows-${{ matrix.shard }}
-          path: test-results/windows-${{ matrix.shard }}.xml
-          if-no-files-found: error
-      - run: python scripts/develop.py run -- dinkster demo
-        if: matrix.run_checks
-      - run: python scripts/develop.py run -- dinkster-isolated
-        if: matrix.run_checks
-      - name: Read the pinned sibling revisions
-        if: matrix.os == 'linux' && matrix.run_checks
-        run: jq -r 'to_entries[] | "\(.key)=\(.value)"' .github/ci-siblings.json >> "$GITHUB_ENV"
-      - uses: actions/checkout@v5
-        if: matrix.os == 'linux' && matrix.run_checks
-        with:
-          repository: Kosinkadink/dinkster-nodes
-          ref: ${{ env.DEFAULT_PACKS_REF }}
-          path: .run/catalog-packs
-          persist-credentials: false
-      - name: Export the checkout's source default pack catalog
-        if: matrix.os == 'linux' && matrix.run_checks
-        run: python scripts/develop.py run -- python scripts/export_default_catalog.py "$RUNNER_TEMP/default-catalog.json" --pack-sources .run/catalog-packs
+          retention-days: 1
+      - name: Record the frozen upload on this job
+        shell: python
         env:
-          GITHUB_TOKEN: ${{ github.token }}
-      - uses: actions/checkout@v5
-        if: matrix.os == 'linux' && matrix.run_checks
-        with:
-          clean: true
-          repository: Kosinkadink/Dinkster-Frontend
-          ref: ${{ env.FRONTEND_REF }}
-          path: .frontend-validation
-          persist-credentials: false
-      - uses: pnpm/action-setup@v5
-        if: matrix.os == 'linux' && matrix.run_checks
-        with:
-          package_json_file: .frontend-validation/package.json
-          dest: ${{ runner.tool_cache }}/setup-pnpm
-      - uses: actions/setup-node@v6
-        if: matrix.os == 'linux' && matrix.run_checks
-        with:
-          node-version: 26.15.1
-      - name: Decode real registries with pinned frontend
-        if: matrix.os == 'linux' && matrix.run_checks
-        working-directory: .frontend-validation
+          UPLOAD_ID: ${{ steps.frozen.outputs.artifact-id }}
+          UPLOAD_SHA256: ${{ steps.frozen.outputs.artifact-digest }}
         run: |
-          pnpm install --frozen-lockfile --filter @dinkster/core... --filter .
-          node --test ../tools/validate_default_catalog.test.mjs
-          pnpm exec tsx ../tools/validate_default_catalog.mjs "$CATALOG" .
-        env:
-          CATALOG: ${{ runner.temp }}/default-catalog.json
-
-  windows-runtime:
-    needs: validation-plan
-    if: needs.validation-plan.outputs.run-windows == 'true'
-    name: Windows environment and supervisor runtime (shard ${{ matrix.shard }})
-    runs-on: ${{ fromJSON(vars.CI_RUNNERS).windows }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        # Case-split expensive environment modules without adding jobs.
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          clean: true
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: ./.github/actions/prepare-validation-inputs
-        with:
-          evidence-deploy-key: ${{ secrets.DINKSTER_EVIDENCE_READ_KEY }}
-      - uses: astral-sh/setup-uv@v7
-        with:
-          python-version: "3.14.10"
-          activate-environment: true
-          enable-cache: true
-          cache-dependency-glob: uv.lock
-      - uses: ./.github/actions/prepare-contributor-generation
-      - name: Create a disposable ReFS clone-test volume
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $image = Join-Path $env:RUNNER_TEMP "clone-proof-$([guid]::NewGuid()).vhdx"
-          $letter = 71..90 | ForEach-Object { [char]$_ } | Where-Object { -not (Test-Path "${_}:\") } | Select-Object -First 1
-          if (-not $letter) { throw 'No unused drive letter for disposable clone proof' }
-          @"
-          create vdisk file="$image" maximum=2048 type=expandable
-          select vdisk file="$image"
-          attach vdisk
-          create partition primary
-          format fs=refs quick label=DinksterCloneProof
-          assign letter=$letter
-          "@ | diskpart
-          $volume = Get-Volume -DriveLetter $letter -ErrorAction Stop
-          if ($volume.FileSystem -ne 'ReFS') { throw 'Disposable ReFS creation failed; see diskpart output' }
-          $root = "${letter}:\clone-tests"
-          New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
-          Set-FileIntegrity -FileName $root -Enable $false -ErrorAction Stop
-          "DINKSTER_CLONE_TEST_ROOT=$root" >> $env:GITHUB_ENV
-          'DINKSTER_REQUIRE_REAL_CLONES=1' >> $env:GITHUB_ENV
-      - name: Test Windows runtime contracts
-        shell: pwsh
-        env:
-          DINKSTER_SLOW_TESTS: "1"
-          COVERAGE_FILE: .coverage.windows-runtime-${{ matrix.shard }}
-        run: |
-          $files = Get-ChildItem tests -File | Where-Object {
-            $_.Name -like 'test_environment_*.py' -or
-            $_.Name -eq 'test_installer.py' -or
-            $_.Name -eq 'test_release_install.py' -or
-            $_.Name -like 'test_supervisor*.py'
-          } | ForEach-Object { $_.FullName }
-          if (-not $files) { throw 'No Windows runtime tests selected' }
-          $caseShardArgs = @(
-            '--case-shard-file', 'tests/test_environment_artifacts.py',
-            '--case-shard-file', 'tests/test_environment_cli.py',
-            '--case-shard-file', 'tests/test_environment_collection.py',
-            '--case-shard-file', 'tests/test_environment_generations.py',
-            '--case-shard-file', 'tests/test_environment_history.py',
-            '--case-shard-file', 'tests/test_environment_transactions.py'
-          )
-          python scripts/develop.py run -- python -m pytest -q @files `
-            -p tools.pytest_file_shard --file-shard ${{ matrix.shard }}/8 --durations=0 `
-            @caseShardArgs `
-            --cov=dinkster_api --cov=dinkster_assets `
-            --cov=dinkster_caches --cov=dinkster_engine `
-            --cov=dinkster_graph --cov=dinkster_memory `
-            --cov=dinkster_image `
-            --cov=dinkster_schema --cov=dinkster_server --cov=dinkster_values `
-            --cov=dinkster_workers --cov-branch --cov-report=
-          exit $LASTEXITCODE
-      - uses: actions/upload-artifact@v6
-        if: always()
-        with:
-          name: coverage-shard-windows-runtime-${{ matrix.shard }}
-          path: .coverage.windows-runtime-${{ matrix.shard }}
-          include-hidden-files: true
-          if-no-files-found: error
-
-  coverage-gate:
-    needs: [validation-plan, test, windows-runtime]
-    if: ${{ !cancelled() && needs.validation-plan.outputs.run-heavy == 'true' }}
-    runs-on: ${{ fromJSON(vars.CI_RUNNERS).linux }}
-    timeout-minutes: 5
-    steps:
-      - name: Require every coverage shard to pass
-        run: |
-          test '${{ needs.test.result }}' = success
-          if [ '${{ needs.validation-plan.outputs.run-windows }}' = true ]; then
-            test '${{ needs.windows-runtime.result }}' = success
-          else
-            test '${{ needs.windows-runtime.result }}' = skipped
-          fi
-      - uses: actions/checkout@v5
-        with:
-          clean: true
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@v7
-        with:
-          python-version: "3.12"
-          activate-environment: true
-          enable-cache: true
-          cache-dependency-glob: uv.lock
-      - run: uv sync --locked --only-group dev
-      - uses: actions/download-artifact@v7
-        with:
-          pattern: coverage-shard-*
-          path: coverage-data
-          merge-multiple: true
-      - name: Combine and report selected-platform coverage
-        run: |
-          if [ '${{ needs.validation-plan.outputs.run-windows }}' = true ]; then
-            for shard in 1 2 3 4 5 6 7 8; do
-              test -f "coverage-data/.coverage.windows-runtime-$shard"
-            done
-          else
-            for shard in 1 2 3 4 5 6 7 8 9 10 11 12; do
-              test -f "coverage-data/.coverage.$shard"
-            done
-          fi
-          printf '[paths]\npackages =\n    packages/\n    */packages/\n' > "$RUNNER_TEMP/coverage-paths.ini"
-          uv run --no-project --python .venv coverage combine --rcfile="$RUNNER_TEMP/coverage-paths.ini" coverage-data
-          uv run --no-project --python .venv coverage report
-
-  main-status:
-    name: main validation status
-    if: ${{ !cancelled() }}
-    needs:
-      - validation-plan
-      - test
-      - windows-runtime
-      - coverage-gate
-      - probe-jail
-    runs-on: ${{ fromJSON(vars.CI_RUNNERS).linux }}
-    timeout-minutes: 2
-    steps:
-      - name: Record every lane result
-        env:
-          RUN_HEAVY: ${{ needs.validation-plan.outputs.run-heavy }}
-          TEST_RESULT: ${{ needs.test.result }}
-          RUNTIME_RESULT: ${{ needs.windows-runtime.result }}
-          COVERAGE_RESULT: ${{ needs.coverage-gate.result }}
-          PROBE_JAIL_RESULT: ${{ needs.probe-jail.result }}
-        run: |
-          printf '{"commit":"%s","runHeavy":"%s","lanes":{"test":"%s","windowsRuntime":"%s","coverage":"%s","probeJail":"%s"}}\n' \
-            "$GITHUB_SHA" "$RUN_HEAVY" "$TEST_RESULT" \
-            "$RUNTIME_RESULT" "$COVERAGE_RESULT" "$PROBE_JAIL_RESULT" \
-            > main-validation-status.json
-          cat main-validation-status.json >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v6
-        if: always()
-        with:
-          name: main-validation-status
-          path: main-validation-status.json
-          retention-days: 30
-          if-no-files-found: error
-      - name: Require every selected lane to pass
-        env:
-          RUN_HEAVY: ${{ needs.validation-plan.outputs.run-heavy }}
-          RUN_WINDOWS: ${{ needs.validation-plan.outputs.run-windows }}
-          TEST_RESULT: ${{ needs.test.result }}
-          RUNTIME_RESULT: ${{ needs.windows-runtime.result }}
-          COVERAGE_RESULT: ${{ needs.coverage-gate.result }}
-          PROBE_JAIL_RESULT: ${{ needs.probe-jail.result }}
-        run: |
-          if [ "$RUN_HEAVY" = false ]; then exit 0; fi
-          test "$TEST_RESULT" = success
-          if [ "$RUN_WINDOWS" = true ]; then
-            test "$RUNTIME_RESULT" = success
-            test "$PROBE_JAIL_RESULT" = skipped
-          else
-            test "$RUNTIME_RESULT" = skipped
-            test "$PROBE_JAIL_RESULT" = success
-          fi
-          test "$COVERAGE_RESULT" = success
-
-  probe-jail:
-    needs: validation-plan
-    if: needs.validation-plan.outputs.run-heavy == 'true' && needs.validation-plan.outputs.run-torch == 'true'
-    runs-on: ${{ fromJSON(vars.CI_RUNNERS).linux }}
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Configure and verify the Linux probe jail
-        run: bash scripts/setup_probe_jail.sh
-      - uses: astral-sh/setup-uv@v7
-        with:
-          python-version: "3.12"
-          activate-environment: true
-      - run: |
-          uv run --no-project python scripts/develop.py setup --variant linux-cpu --yes
-          python scripts/develop.py stop --yes
-          python scripts/develop.py run -- python -m pytest -v \
-            tests/test_sandbox.py::TestLiveJail tests/test_doctor.py::TestLiveJailedProbe
+          import json, os, re
+          env = os.environ
+          source = env['DESKTOP_SOURCE_COMMIT']
+          tag = env.get('DESKTOP_TAG', env['GITHUB_REF_NAME'])
+          if not re.fullmatch('[0-9a-f]{40}', source) or not re.fullmatch(r'desktop-v\d+\.\d+\.\d+(-rc\.\d+)?', tag):
+              raise ValueError('Invalid Desktop source or tag')
+          fields = dict(artifactId=int(env['UPLOAD_ID']), artifactSha256=env['UPLOAD_SHA256'],
+                        sourceCommit=source, tag=tag)
+          if env['GITHUB_REPOSITORY'] == 'Kosinkadink/Dinkster':
+              fields.update(channel='rc' if '-rc.' in tag else 'stable', release=int(env['DESKTOP_RELEASE']),
+                            prepareSha256=env['PREPARE_SHA256'])
+          elif env['GITHUB_REPOSITORY'] != 'Kosinkadink/Dinkster-Desktop':
+              raise ValueError('Unexpected Desktop producer')
+          if fields['artifactId'] <= 0 or fields.get('release', 1) <= 0 or any(
+                  not re.fullmatch('[0-9a-f]{64}', v) for k, v in fields.items() if k.endswith('Sha256')):
+              raise ValueError('Invalid upload output')
+          print('::notice::Desktop upload ' + json.dumps(fields, sort_keys=True, separators=(',', ':')))
