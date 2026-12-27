@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import cast
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import UUID
 
@@ -282,6 +282,242 @@ class AccountSession:
                 return None
             document = self._object("/userinfo", token=self._oauth(state))
             return _text(state, "session_id"), _text(document, "sub")
+
+    def homes(self) -> dict[str, object]:
+        """Discover owned and explicitly shared Homes; credentials stay at Identity."""
+        with hold_lock(self.lock_path, timeout=20):
+            state = self._read()
+            return self._object("/homes", token=self._oauth(state))
+
+    def shared_workflow(
+        self,
+        enrollment: UUID,
+        operation: str,
+        *,
+        team: UUID | None = None,
+        email: str | None = None,
+        record: str | None = None,
+        share: UUID | None = None,
+        job: UUID | None = None,
+    ) -> dict[str, object]:
+        """Use one native QA sign-in throughout selection, admission or result lookup."""
+        from .development_home_runs import relay_origin
+
+        if self.services.environment != "qa":
+            raise AccountError("Sharing requires QA services")
+        relay_origin(self.services.identity_base)
+        with hold_lock(self.lock_path, timeout=20):
+            state = self._read()
+            session = _text(state, "session_id")
+            token = self._oauth(state)
+
+        def request(path: str, data: dict | None = None, *, method: str | None = None) -> dict:
+            if not self.matches_session(session):
+                raise AccountError("Account changed")
+            result = self._request(
+                f"/homes/{enrollment}{path}", token=token, document=data, method=method, timeout=30
+            )
+            if not isinstance(result, dict) or not self.matches_session(session):
+                raise AccountError("Home or account changed")
+            return result
+
+        if operation == "shares":
+            return request("/shares")
+        if operation == "unshare" and share:
+            return request(f"/shares/{share}", method="DELETE")
+        offer = request("/supervisor/status").get("inspection")
+        if not isinstance(offer, dict) or not offer.get("runHandle"):
+            raise AccountError("No runnable saved workflow selected on this Home")
+        project, uid = _text(offer, "project"), _text(offer, "uid")
+        installation = _text(offer, "handle")
+        if operation == "selected":
+            return {
+                k: offer.get(k)
+                for k in ("projectName", "project", "uid", "workflowName", "record", "revision")
+            }
+        if operation == "share" and team and email and record and record == offer.get("record"):
+            return request(
+                "/shares",
+                dict(
+                    team=str(team),
+                    email=email,
+                    installation=installation,
+                    project=project,
+                    expectedProjectUid=uid,
+                    record=record,
+                    revision=offer.get("revision"),
+                    generation=_text(offer, "generation"),
+                ),
+            )
+        handle = _text(offer, "runHandle")
+        if operation == "shared-result" and job:
+            return request(f"/api/jobs/shared/{job}?" + urlencode({"handle": handle}))
+        if operation == "run-shared" and job and record and record == offer.get("record"):
+            env = request(
+                "/api/environment?"
+                + urlencode(dict(handle=installation, project=project, expectedProjectUid=uid))
+            )
+            dest = env.get("runDestination")
+            if not isinstance(dest, dict) or env.get("expectedProjectUid") != uid:
+                raise AccountError("Destination changed")
+            return request(
+                "/api/project-runs",
+                dict(
+                    handle=handle,
+                    record=record,
+                    revision=offer.get("revision"),
+                    project=project,
+                    expectedProjectUid=uid,
+                    clientId="shared",
+                    jobId=str(job),
+                    destination=dest,
+                    expectedEnvironmentId=_text(dest, "environmentId"),
+                ),
+            )
+        raise AccountError("Missing sharing options or selected workflow changed")
+
+    def development_home_request(
+        self,
+        enrollment: UUID,
+        path: str,
+        document: Mapping[str, object] | None = None,
+        *,
+        handle: str | None = None,
+        project: str | None = None,
+        expected_project_uid: str | None = None,
+        expected_session: str | None = None,
+    ) -> dict[str, object]:
+        """Use only the selected Home's read and guarded submission routes."""
+        from .development_home_runs import JOB_PATH, PROJECT_RUNS, relay_origin
+
+        relay_origin(self.services.identity_base)
+        discovering = path == "/api/environment" and document is None
+        if discovering:
+            if not project or not expected_project_uid:
+                raise AccountError("Choose the project again")
+            path += "?" + urlencode(
+                {"project": project, "expectedProjectUid": expected_project_uid}
+            )
+        elif document is None:
+            if path.startswith("/api/jobs/"):
+                path = unquote(path)
+            if path.startswith("/api/projects?"):
+                cursor = parse_qs(urlsplit(path).query).get("cursor", [""])[0]
+                path = "/api/projects" + ("?" + urlencode({"cursor": cursor}) if cursor else "")
+            if (
+                path
+                not in {
+                    "/supervisor/status",
+                    "/api/projects",
+                }
+                and not path.startswith("/api/projects?")
+                and not JOB_PATH.fullmatch(path)
+            ):
+                raise AccountError("Unsupported Home read")
+        elif path != PROJECT_RUNS:
+            raise AccountError("Unsupported Home submission")
+        if path != "/supervisor/status":
+            if not handle:
+                raise AccountError("Choose the installation again")
+            if document is None:
+                path += ("&" if "?" in path else "?") + urlencode({"handle": handle})
+            else:
+                document = {**document, "handle": handle}
+        with hold_lock(self.lock_path, timeout=20):
+            state = self._read()
+            session = _text(state, "session_id")
+            if expected_session is not None and session != expected_session:
+                raise AccountError("The signed-in account changed")
+            token = self._oauth(state)
+        # Sign-out must not wait for a Home to answer.
+        result = self._request(
+            f"/homes/{enrollment}{path}", token=token, document=document, timeout=30
+        )
+        if not self.matches_session(session):
+            raise AccountError("The signed-in account changed")
+        if not isinstance(result, dict):
+            raise AccountError("Invalid Home reply")
+        if discovering and result.get("expectedProjectUid") != expected_project_uid:
+            raise AccountError("Choose the project again")
+        return cast("dict[str, object]", result)
+
+    def development_workflow(
+        self,
+        enrollment: UUID,
+        *,
+        session: str,
+        subject: str,
+        handle: str,
+        project: str,
+        uid: str,
+        record: str,
+        revision: int,
+    ) -> dict[str, object]:
+        """Read only the owner-selected root overview, never an editor document."""
+        from cryptography.exceptions import InvalidTag
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        from .development_home_runs import WORKFLOW_READ, relay_origin
+        from .workflow_overview import MAX_OVERVIEW, decode_overview
+
+        relay_origin(self.services.identity_base)
+        if self.authenticated_identity() != (session, subject):
+            raise AccountError("Account changed")
+        with hold_lock(self.lock_path, timeout=20):
+            state = self._read()
+            if _text(state, "session_id") != session:
+                raise AccountError("Account changed")
+            token = self._oauth(state)
+        path = f"/homes/{enrollment}{WORKFLOW_READ}"
+        request = {
+            "handle": handle,
+            "project": project,
+            "expectedProjectUid": uid,
+            "record": record,
+            "revision": revision,
+        }
+        first = self._request(path, token=token, document=request, timeout=30)
+        if not self.matches_session(session) or not isinstance(first, dict):
+            raise AccountError("Workflow unavailable")
+        stamp = _text(first, "stamp")
+        try:
+            sealed = base64.b64decode(_text(first, "document"), validate=True)
+            if len(stamp) != 32 or not 28 < len(sealed) <= MAX_OVERVIEW + 28:
+                raise ValueError
+            last = self._request(
+                path, token=token, document={**request, "confirm": stamp}, timeout=30
+            )
+            if (
+                not isinstance(last, dict)
+                or last.get("stamp") != stamp
+                or not self.matches_session(session)
+            ):
+                raise ValueError
+            key = bytes.fromhex(_text(last, "key"))
+            return decode_overview(AESGCM(key).decrypt(sealed[:12], sealed[12:], stamp.encode()))
+        except (InvalidTag, ValueError):
+            raise AccountError("Workflow unavailable") from None
+
+    def enroll_home(self, record: Mapping[str, str]) -> dict[str, object]:
+        """Bind a staged Home credential to the explicitly selected native account."""
+        if record["identity"] != self.services.identity_base:
+            raise AccountError("Home enrollment belongs to another identity service")
+        with hold_lock(self.lock_path, timeout=20):
+            state = self._read()
+            token = self._oauth(state)
+            identity = self._object("/userinfo", token=token)
+            if identity.get("sub") != record["subject"]:
+                raise AccountError("The signed-in account changed; revoke Home enrollment first")
+            return self._object(
+                "/homes",
+                token=token,
+                document={
+                    "id": record["id"],
+                    "consent_revision": record["revision"],
+                    "name": record["name"],
+                    "token": record["token"],
+                },
+            )
 
     def machine_assertion(
         self, certificate_sha256: str, enrollment_id: str | None = None

@@ -551,6 +551,19 @@ AccountHandler = Callable[[web.Request], Awaitable[web.Response]]
 
 
 @dataclass(frozen=True)
+class RemoteProjectsBody:
+    operation: str
+    handle: str | None = None
+    cursor: str | None = None
+    id: str | None = None
+    uid: str | None = None
+    clientId: str | None = None
+    jobId: str | None = None
+    graph: JsonBody | None = None
+    targets: list[str] | None = None
+
+
+@dataclass(frozen=True)
 class AccountControls:
     """Native account operations supplied by the composed host."""
 
@@ -561,6 +574,7 @@ class AccountControls:
     cancel: AccountHandler
     code: AccountHandler
     sign_out: AccountHandler
+    remote_projects: Callable[[web.Request, RemoteProjectsBody], Awaitable[web.Response]]
 
 
 ACCOUNT_KEY: web.AppKey[AccountControls] = web.AppKey("account_controls")
@@ -579,6 +593,18 @@ async def account(request: web.Request) -> web.Response:
 )
 async def account_projects(request: web.Request) -> web.Response:
     return await request.app[ACCOUNT_KEY].projects(request)
+
+
+@account_routes.post(
+    "/api/account/remote-projects",
+    person_only=True,
+    audience={"frontend"},
+    capability="settings:read",
+    operator=True,
+    body=RemoteProjectsBody,
+)
+async def remote_projects(request: web.Request, *, body: RemoteProjectsBody) -> web.Response:
+    return await request.app[ACCOUNT_KEY].remote_projects(request, body)
 
 
 @account_routes.put(

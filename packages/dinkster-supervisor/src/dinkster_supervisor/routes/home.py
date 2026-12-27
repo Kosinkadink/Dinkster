@@ -14,9 +14,53 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from aiohttp import web
-from dinkster_store.http_endpoints import Routes
+from dinkster_store.http_endpoints import EndpointError, Routes
+
+from ..home_enrollment import EnrollmentBody, HomeEnrollment
 
 routes = Routes("home")
+development_routes = Routes("developmentHome", error_headers={"Cache-Control": "no-store"})
+SELECTED_WORKFLOW = "/supervisor/development/selected-workflow"
+
+
+@dataclass(frozen=True)
+class WorkflowRead:
+    handle: str
+    record: str
+
+
+WorkflowReader = Callable[[web.Request, WorkflowRead], Awaitable[bytes]]
+WORKFLOW_READER_KEY: web.AppKey[WorkflowReader] = web.AppKey("development_workflow_reader")
+
+
+@development_routes.post(
+    SELECTED_WORKFLOW, audience={"operator"}, capability="loopback", body=WorkflowRead, strict=True
+)
+async def selected_workflow(request: web.Request, *, body: WorkflowRead) -> web.Response:
+    data = await request.app[WORKFLOW_READER_KEY](request, body)
+    return web.Response(
+        body=data,
+        content_type="application/x-dinkster-workflow+json",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+ENROLLMENT_KEY: web.AppKey[HomeEnrollment] = web.AppKey("home_enrollment")
+
+
+@routes.post(
+    "/supervisor/remote-enrollment",
+    audience={"operator"},
+    capability="loopback",
+    body=EnrollmentBody,
+    strict=True,
+)
+async def prepare_enrollment(request: web.Request, *, body: EnrollmentBody) -> web.Response:
+    try:
+        record = await request.app[ENROLLMENT_KEY].prepare(body)
+    except (OSError, ValueError) as error:
+        raise EndpointError(409, "enrollment-unavailable", str(error)) from error
+    return web.json_response(record, headers={"Cache-Control": "no-store"})
 
 
 def _non_empty(name: str, value: str) -> None:
@@ -74,6 +118,11 @@ class FinishUpdate(UpdateAttempt):
     token: str
 
 
+@dataclass(frozen=True)
+class RemoteAccessBody:
+    enabled: bool
+
+
 Answer = Callable[[web.Request], Awaitable[web.Response]]
 
 
@@ -93,9 +142,37 @@ class HomeControls:
         [web.Request, str, ProjectInstallationBody | None], Awaitable[web.Response]
     ]
     provisional_nodes: Callable[[web.Request, str | None], Awaitable[web.Response]]
+    remote_access: Callable[[RemoteAccessBody | None], Awaitable[web.Response]]
 
 
 HOME_CONTROLS_KEY: web.AppKey[HomeControls] = web.AppKey("home_controls")
+
+
+@routes.get("/supervisor/remote-access", audience={"operator"}, capability="loopback")
+async def remote_access(request: web.Request) -> web.Response:
+    return await _remote_access(request, None)
+
+
+@routes.post(
+    "/supervisor/remote-access",
+    audience={"operator"},
+    capability="loopback",
+    body=RemoteAccessBody,
+    strict=True,
+)
+async def set_remote_access(request: web.Request, *, body: RemoteAccessBody) -> web.Response:
+    return await _remote_access(request, body)
+
+
+async def _remote_access(request: web.Request, body: RemoteAccessBody | None) -> web.Response:
+    try:
+        response = await request.app[HOME_CONTROLS_KEY].remote_access(body)
+    except (OSError, ValueError) as error:
+        raise EndpointError(
+            503, "consent-unavailable", "Home remote-access consent could not be read or saved."
+        ) from error
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @routes.post("/supervisor/engine", audience={"frontend"}, capability=None, body=OpenEngineBody)
