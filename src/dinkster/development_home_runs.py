@@ -89,7 +89,7 @@ class DevelopmentHomeRuns:
         grants = {
             scope: capabilities & {"assets:read", "jobs:submit", "jobs:read"}
             for scope, capabilities in person.grants.items()
-            if scope.startswith("project:") and {"assets:read", "jobs:submit"} <= capabilities
+            if scope.startswith("project:") and "assets:read" in capabilities
         }
         if not grants:
             raise EndpointError(403, "home-project-ended", "Project access ended")
@@ -154,9 +154,13 @@ class DevelopmentHomeRuns:
             if scopes != self.principal().grants.keys():
                 raise EndpointError(403, "home-project-ended", "Project access changed")
             for item in cast("list[dict[str, object]]", page["items"]):
-                if item["deleted"] or "project:" + str(item["uid"]) not in scopes:
+                if (
+                    item["deleted"]
+                    or not item.get("uid")
+                    or "project:" + str(item["uid"]) not in scopes
+                ):
                     continue
-                row = {k: item[k] for k in ("id", "uid", "name", "created", "revision", "deleted")}
+                row = {k: item[k] for k in ("id", "uid", "name")}
                 size += len(json.dumps(row)) + 2
                 if size > 9800:
                     if not rows:
@@ -167,7 +171,7 @@ class DevelopmentHomeRuns:
                 return {"items": rows, "cursor": None}
             cursor = str(page["cursor"])
 
-    async def read(self, message: dict[str, object]) -> dict[str, object]:
+    async def read(self, message: Mapping[str, object]) -> dict[str, object]:
         path = str(message["read"])
         if path == "/supervisor/status":
             status = await self.forward(path)
@@ -179,11 +183,21 @@ class DevelopmentHomeRuns:
                 != str(self.target.root)
             ):
                 raise EndpointError(409, "destination-changed", "Choose the installation again")
-            return {
-                **{k: status[k] for k in ("role", "state", "homeId", "protocol")},
-                "open": {"root": f"{self.home.home_id}:{self.epoch}", "engine": self.target.engine},
-            }
+            return {k: status[k] for k in ("role", "state", "homeId", "protocol")}
         if path == "/api/environment":
+            project, uid = message.get("project"), message.get("expectedProjectUid")
+            if (
+                not isinstance(project, str)
+                or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", project)
+                or not isinstance(uid, str)
+                or not uid
+            ):
+                raise EndpointError(409, "project-changed", "Choose the project again")
+            scope = "project:" + uid
+            if not self.principal().allows_in(scope, "jobs:submit"):
+                raise EndpointError(
+                    403, "home-execution-denied", "Project execution is not allowed"
+                )
             result = await self.forward(path)
             destination = cast(dict[str, object], result.get("runDestination") or {})
             if (
@@ -193,7 +207,21 @@ class DevelopmentHomeRuns:
                 or destination.get("ownerId") != self.subject
             ):
                 raise EndpointError(409, "destination-changed", "Choose the installation again")
-            return result
+            # The same caller can have grants on both sides of a delete and recreate.
+            # Check the live row after the environment read, before releasing its destination.
+            row = (await self.forward("/api/projects/" + project)).get("project")
+            if (
+                not isinstance(row, dict)
+                or row.get("deleted")
+                or row.get("id") != project
+                or row.get("uid") != uid
+            ):
+                raise EndpointError(409, "project-changed", "Choose the project again")
+            if not self.principal().allows_in(scope, "jobs:submit"):
+                raise EndpointError(
+                    403, "home-execution-denied", "Project execution is not allowed"
+                )
+            return {"expectedProjectUid": uid, "runDestination": destination}
         if path == "/api/projects":
             return await self.projects(str(message.get("cursor", "")))
         match = JOB_PATH.fullmatch(path)
