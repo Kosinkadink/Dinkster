@@ -1,5 +1,6 @@
 """Explicit development-only Home admission, never enabled by directory presence."""
 
+import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from ipaddress import ip_address
@@ -13,6 +14,9 @@ from .auth import Principal
 from .projects import ProjectEnvironmentError, project_for_run
 
 PROJECT_RUNS = "/api/project-runs"
+JOB_PATH = re.compile(
+    r"/api/jobs/(?!by-ref/)([a-zA-Z0-9_:-][a-zA-Z0-9_.:-]{0,127})/([a-zA-Z0-9_:-][a-zA-Z0-9_.:-]{0,127})"
+)
 
 
 @dataclass(frozen=True)
@@ -107,8 +111,13 @@ async def private_home_requests(
     if (
         not request.remote
         or not ip_address(request.remote).is_loopback
-        or (request.method, request.path)
-        not in {("POST", PROJECT_RUNS), ("GET", "/api/environment")}
+        or not (
+            (request.method == "POST" and request.path == PROJECT_RUNS)
+            or (
+                request.method == "GET"
+                and (request.path == "/api/environment" or JOB_PATH.fullmatch(request.path))
+            )
+        )
     ):
         raise web.HTTPForbidden()
     return await handler(request)

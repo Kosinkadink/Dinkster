@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import secrets
 from collections.abc import Sequence
 from dataclasses import fields
 from pathlib import Path
@@ -66,7 +67,31 @@ def test_home_selection_rejects_duplicate_or_replaced_release(tmp_path: Path) ->
                 engine_grants=tmp_path / "engine.toml",
                 library=library,
             )
-            await connector.check_installation()
+            home.link.base_url = connector.engine
+            home.link.state = "ready"
+            shared = library.call("projects.register", id="shared")["project"]
+            assert isinstance(shared, dict)
+            for policy, path in (
+                (connector.home_policy, connector.home_grants),
+                (connector.engine_policy, connector.engine_grants),
+            ):
+                policy.set_level("signed-in-people")
+                policy.set_permissions(connector.identity, "alice", frozenset({"control-engine"}))
+                private = library.call("projects.register", id=path.stem)["project"]
+                assert isinstance(private, dict)
+                path.write_text(
+                    f'version=1\n[[tokens]]\ntoken="{secrets.token_hex(32)}"\n'
+                    'principalId="alice"\n[tokens.grants]\n'
+                    f'"project:{shared["uid"]}"=["jobs:submit","assets:read"]\n'
+                    f'"project:{private["uid"]}"=["jobs:submit","assets:read"]\n',
+                    encoding="ascii",
+                )
+            page = await connector.read("alice", "grant", "/api/projects")
+            assert isinstance(page["items"], list)
+            assert [row["uid"] for row in page["items"]] == [shared["uid"]]
+            assert page["cursor"] is None
+            with pytest.raises(EndpointError):
+                await connector.read("bob", "grant", "/supervisor/status")
             roots.add(copy)
             with pytest.raises(EndpointError):
                 await connector.check_installation()
