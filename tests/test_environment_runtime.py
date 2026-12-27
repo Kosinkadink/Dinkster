@@ -4,6 +4,7 @@ import hashlib
 import http.client
 import json
 import os
+import secrets
 import signal
 import socket
 import sqlite3
@@ -2041,8 +2042,14 @@ def test_start_status_idempotence_and_stop(
     redirecting_launcher: bool,
     health_body_timeout: bool,
 ) -> None:
+    from urllib.error import HTTPError
+
+    import psutil
+
+    generate_token = secrets.token_urlsafe
     monkeypatch.setattr(
-        "dinkster_supervisor.environment_runtime.secrets.token_urlsafe", lambda _: "-token"
+        "dinkster_supervisor.environment_runtime.secrets.token_urlsafe",
+        lambda size: "-" + generate_token(size),
     )
     if health_body_timeout:
         original_read = http.client.HTTPResponse.read
@@ -2098,6 +2105,29 @@ def test_start_status_idempotence_and_stop(
             supervisor_pid = json.loads(response.read())["supervisor"]["pid"]
         persisted = json.loads((tmp_path / "runtime/1/main.json").read_bytes())
         assert persisted["pid"] == supervisor_pid and supervisor_pid > 0
+        token = persisted["shutdownToken"]
+        supervisor = psutil.Process(supervisor_pid)
+        for process in (supervisor, *supervisor.children(recursive=True)):
+            assert token not in "\0".join(process.cmdline())
+            assert token not in json.dumps(process.environ())
+        assert token not in (tmp_path / "runtime/1/main.log").read_text()
+        for headers in (
+            {},
+            {"X-Dinkster-Instance": persisted["instance"]},
+            {
+                "X-Dinkster-Instance": persisted["instance"],
+                "X-Dinkster-Shutdown-Token": secrets.token_hex(32),
+            },
+            {"X-Dinkster-Instance": "wrong-instance", "X-Dinkster-Shutdown-Token": token},
+        ):
+            request = Request(
+                f"http://127.0.0.1:{port}/supervisor/shutdown",
+                headers=headers,
+                method="POST",
+            )
+            with pytest.raises(HTTPError) as refused:
+                urlopen(request, timeout=10)
+            assert refused.value.code == 403
         with monkeypatch.context() as patch:
 
             def unavailable_tls(*args, **kwargs):
@@ -2114,6 +2144,7 @@ def test_start_status_idempotence_and_stop(
     stopped = engine_status(tmp_path)[0]
     assert stopped["state"] == "stopped"
     assert stopped["gpus"] == ["0", "GPU-aB12"]
+    assert token not in (tmp_path / "runtime/1/main.log").read_text()
     if sys.platform == "linux" and not redirecting_launcher and not health_body_timeout:
         (tmp_path / "builds/1/base-manifest.json").write_text(
             json.dumps({"amd": {"minimumDriver": "6.8"}})
