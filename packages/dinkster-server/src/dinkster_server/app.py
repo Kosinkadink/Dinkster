@@ -3344,15 +3344,7 @@ async def handle_submit(
     project_uid = await validate_project(request, project)
     home_gate = request.app.get(HOME_RUN_GATE)
     if home_gate is not None:
-        if set(body) != {"clientId", "jobId", "graph", "targets", "scope", "project"}:
-            raise invalid_request("development Home runs accept only graph, targets and project")
-        if project_uid is None:
-            raise EndpointError(403, "home-project-required", "A durable project is required")
-        if scope != "project:" + project_uid:
-            raise EndpointError(
-                403, "home-project-mismatch", "Scope must name this engine's project"
-            )
-        await home_gate.admit(principal, client_id, job_id, project, scope, graph, targets)
+        await home_gate.validate_target(request, body, principal, project, project_uid, scope)
     asset_folders = _project_asset_folders(library, project)
     parsed = parse_asset_consent(body)
     if isinstance(parsed, str):
@@ -3426,6 +3418,9 @@ async def handle_submit(
         fingerprint_payload["workflowName"] = workflow_name
     if "project" in body:
         fingerprint_payload["project"] = project
+    if home_gate is not None:
+        fingerprint_payload["destination"] = body["destination"]
+        fingerprint_payload["projectUid"] = project_uid
     if export_snapshot is not None:
         fingerprint_payload["exportSnapshot"] = {
             "prompt": export_snapshot.prompt,
@@ -3465,6 +3460,8 @@ async def handle_submit(
         existing = state.queue.get(client_id, job_id)
         if home_gate is not None and not check_only:
             assert state.history is not None and project_uid is not None
+            # Waiting for an earlier submission must not authorize a stale replay.
+            await home_gate.admit(principal, client_id, job_id, project, scope, graph, targets)
             run_id = state.history.request_run(
                 client_id, job_id, principal.authority_id, fingerprint, project_uid, scope
             )
@@ -3812,6 +3809,7 @@ async def handle_submit(
         if await validate_project(request, project) != project_uid:
             raise invalid_request("project is unavailable")
         if home_gate is not None:
+            await home_gate.validate_target(request, body, principal, project, project_uid, scope)
             await home_gate.admit(principal, client_id, job_id, project, scope, graph, targets)
         try:
             job = state.queue.submit(
@@ -5171,6 +5169,8 @@ def create_app(
     if state.settings.features["templates"]["enabled"]:
         install_routes(app, catalog_routes.template_routes)
     install_routes(app, execution_routes.routes)
+    if development_home_runs is not None:
+        install_routes(app, execution_routes.home_routes)
     machine_trust = MachineTrustStore(machine_trust_path)
     add_secret_routes(
         app,
