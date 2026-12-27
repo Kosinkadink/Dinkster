@@ -1128,7 +1128,7 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
             raise EnvironmentError("Selective updates require --plan, then --approve its digest")
         if update_review["stale"] and not args.plan:
             raise EnvironmentError("Release metadata is stale; check online before applying")
-        if selected_changes is not None:
+        if selected_changes is not None and not update_review["channelChanged"]:
             catalog, reviewed_registry = select_update_inputs(
                 previous_root, catalog, reviewed_registry, result, store
             )

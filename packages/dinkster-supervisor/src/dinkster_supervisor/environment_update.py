@@ -10,6 +10,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import cast
 
+import dinkster_registry_plan
 from packaging.utils import parse_wheel_filename
 from packaging.version import InvalidVersion, Version
 
@@ -63,11 +64,9 @@ def review_registry(
                 str(interpreter(source)),
                 "-I",
                 "-B",
-                "-m",
-                "dinkster.manager",
+                str(dinkster_registry_plan.COMMAND),
                 "--root",
                 str(root),
-                "plan-registry-sources",
                 *(
                     [
                         argument
