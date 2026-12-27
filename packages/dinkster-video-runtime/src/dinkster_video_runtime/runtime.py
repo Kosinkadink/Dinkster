@@ -1350,7 +1350,10 @@ class VideoFrameCursor:
         )
 
     def pixels(
-        self, selected: tuple[int | None, Fraction, Any] | None
+        self,
+        selected: tuple[int | None, Fraction, Any] | None,
+        *,
+        max_edge: int | None = None,
     ) -> tuple[int | None, Fraction, Any] | None:
         import numpy as np
 
@@ -1373,23 +1376,42 @@ class VideoFrameCursor:
             if segment.spatial or probe["rotation"]:
                 frame = _FrameTransform(segment, depth).apply(frame)
             if not isinstance(frame, np.ndarray):
+                # Bounded pictures do not need a full-resolution float RGB copy.
+                # Apply source edits first; full-resolution consumers omit the bound.
+                if max_edge is not None and max(frame.width, frame.height) > max_edge:
+                    scale = Fraction(max_edge, max(frame.width, frame.height))
+                    frame = frame.reformat(
+                        width=max(1, round(frame.width * scale)),
+                        height=max(1, round(frame.height * scale)),
+                        interpolation="LANCZOS",
+                    )
                 frame = _pixels(frame, depth, bool(probe["alpha"]))
         return index, timestamp, image_input(cast(object, frame))
 
     def select(
-        self, target: int | None, time: Fraction | None, offset: int = 0
+        self,
+        target: int | None,
+        time: Fraction | None,
+        offset: int = 0,
+        *,
+        max_edge: int | None = None,
     ) -> tuple[int | None, Fraction, Any] | None:
-        return self.pixels(self.locate(target, time, offset))
+        return self.pixels(self.locate(target, time, offset), max_edge=max_edge)
 
 
 def select_video_pixels(
-    value: Mapping[str, object], target: int | None, time: Fraction | None, offset: int = 0
+    value: Mapping[str, object],
+    target: int | None,
+    time: Fraction | None,
+    offset: int = 0,
+    *,
+    max_edge: int | None = None,
 ) -> tuple[int | None, Fraction, Any] | None:
     """Select a picture without retaining a decoder beyond this read."""
     with closing(VideoFrameCursor(value)) as cursor:
         selected = cursor.locate(target, time, offset)
     # One-shot reads release codec threads before starting color conversion.
-    return cursor.pixels(selected)
+    return cursor.pixels(selected, max_edge=max_edge)
 
 
 def iter_video_audio(obj: object, index: int = 0) -> Generator[tuple[Fraction, Any]]:

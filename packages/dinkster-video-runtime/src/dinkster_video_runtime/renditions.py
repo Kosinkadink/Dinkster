@@ -231,10 +231,11 @@ def _picture(
                     frame_batch = reader.read(idx, 1, normalize=True)
                 selected = (idx, Fraction(idx) / rate, frame_batch[0])
         else:
+            max_edge = None if source else FRAME_EDGE
             selected = (
-                cursor.select(target, time, offset)
+                cursor.select(target, time, offset, max_edge=max_edge)
                 if cursor is not None
-                else select_video_pixels(value, target, time, offset)
+                else select_video_pixels(value, target, time, offset, max_edge=max_edge)
             )
     except InvalidRenditionRequest:
         raise
