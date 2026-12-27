@@ -3011,6 +3011,69 @@ def test_project_deletion_retires_other_engines_even_after_id_reuse(
     run_scenario(scenario())
 
 
+def test_run_cannot_write_an_unrelated_project_with_the_same_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_store.run_selection import hold_selection
+
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path))
+    monkeypatch.setenv(
+        "DINKSTER_ENGINE_IDENTITY",
+        json.dumps({"environment": "a" * 32, "snapshot": "3", "identityVersion": 1}),
+    )
+
+    async def scenario() -> None:
+        app = create_app(make_engine, SCHEMAS)
+        add_library_project_routes(app, tmp_path, engine_version="0.0.24")
+        async with TestClient(TestServer(app)) as client:
+            film = (await (await client.post("/api/projects", json={"id": "film"})).json())[
+                "project"
+            ]
+            payload = {
+                "clientId": "client",
+                "jobId": "collision",
+                "project": "film",
+                "expectedEnvironmentId": "a" * 32,
+                "expectedProjectUid": "526e2cb9-04b2-4b38-9d79-c5eb4e4cfc75",
+                "graph": {"nodes": {"echo": {"nodeType": "test.echo", "inputs": {"text": "x"}}}},
+                "targets": ["echo"],
+            }
+            assert (await client.post("/api/jobs", json=payload)).status == 409
+            headers = {"X-Dinkster-Home": "home", "X-Dinkster-Selection": "7"}
+            route = "/api/project-runs"
+            with hold_selection("home", 7):
+                facts = await (await client.get("/api/environment", headers=headers)).json()
+                destination = facts["runDestination"]
+                valid = payload | {"expectedProjectUid": film["uid"], "destination": destination}
+                for invalid in (
+                    payload | {"destination": destination},
+                    valid | {"expectedEnvironmentId": "b" * 32},
+                    valid | {"expectedProjectUid": None},
+                    valid | {"destination": None},
+                    *(
+                        valid | {"destination": destination | {field: "stale"}}
+                        for field in destination
+                    ),
+                ):
+                    assert (await client.post(route, json=invalid, headers=headers)).status == 409
+                assert (await client.post(route, json=valid)).status == 409
+                assert (await client.get("/api/jobs/client/collision")).status == 404
+                assert (await client.post("/api/queue/pause")).status == 200
+                assert (await client.post(route, json=valid, headers=headers)).status == 202
+            assert (await client.post("/api/queue/resume")).status == 200
+            async with asyncio.timeout(5):
+                while True:
+                    job = await (await client.get("/api/jobs/client/collision")).json()
+                    if job["state"] in ("completed", "failed", "cancelled"):
+                        break
+                    await asyncio.sleep(0.01)
+            assert job["state"] == "failed"
+            assert job["nodeStates"] == {}
+            assert (await (await client.get("/api/projects/film")).json())["project"] == film
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize("change", ["cancel", "delete", "environment"])
 def test_queued_project_run_rechecks_association_before_execution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str

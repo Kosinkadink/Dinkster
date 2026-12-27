@@ -23,7 +23,6 @@ from ..paging import decode_cursor, encode_cursor
 from ..queue import Job
 
 routes = Routes("execution")
-home_routes = Routes("execution")
 history_routes = Routes("execution")
 journal_routes = Routes("execution")
 plan_routes = Routes("execution")
@@ -43,17 +42,6 @@ async def plan(request: web.Request, *, body: JsonBody) -> web.Response:
     return await request.app[PLAN_WORKFLOW_KEY](request, body.value)
 
 
-@home_routes.post(
-    "/api/project-runs",
-    audience={"frontend"},
-    capability="jobs:submit",
-    body=JsonBody,
-    body_limit=WORKFLOW_BODY_LIMIT,
-)
-async def submit_project(request: web.Request, *, body: JsonBody) -> web.Response:
-    return await handle_submit(request, body.value)
-
-
 @routes.post(
     "/api/jobs",
     audience={"frontend", "operator"},
@@ -64,6 +52,18 @@ async def submit_project(request: web.Request, *, body: JsonBody) -> web.Respons
 async def submit(request: web.Request, *, body: JsonBody) -> web.Response:
     # The graph, policies, and asset consent use their domain decoders at admission.
     return await handle_submit(request, body.value)
+
+
+@routes.post(
+    "/api/project-runs",
+    audience={"frontend"},
+    capability="jobs:submit",
+    body=JsonBody,
+    body_limit=WORKFLOW_BODY_LIMIT,
+)
+async def submit_project(request: web.Request, *, body: JsonBody) -> web.Response:
+    # A separate path keeps an older engine from accepting an unguarded job.
+    return await handle_submit(request, body.value, guarded=True)
 
 
 @routes.post(

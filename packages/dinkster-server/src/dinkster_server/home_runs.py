@@ -10,7 +10,7 @@ from dinkster_graph.numeric import NUMERIC_OPERATIONS
 from dinkster_store.http_endpoints import EndpointError, invalid_request
 
 from .auth import Principal
-from .projects import ACTIVE_ENVIRONMENT_KEY, ProjectEnvironmentError, project_for_run
+from .projects import ProjectEnvironmentError, project_for_run
 
 PROJECT_RUNS = "/api/project-runs"
 
@@ -28,7 +28,6 @@ class DevelopmentHomeRunGate:
         self,
         request: web.Request,
         body: Mapping[str, object],
-        principal: Principal,
         project: str,
         uid: str | None,
         scope: str,
@@ -51,18 +50,8 @@ class DevelopmentHomeRunGate:
             raise EndpointError(
                 403, "home-project-mismatch", "Scope must name this engine's project"
             )
-        target = self.destination
-        if (
-            body.get("expectedProjectUid") != uid
-            or body.get("destination") != target
-            or body.get("expectedEnvironmentId") != target["environmentId"]
-            or request.headers.get("X-Dinkster-Home") != target["homeId"]
-            or request.headers.get("X-Dinkster-Selection") != target["selection"]
-            or principal.principal_id != target["principalId"]
-            or principal.authority_id != target["ownerId"]
-            or request.app.get(ACTIVE_ENVIRONMENT_KEY)
-            != {"id": target["environmentId"], "snapshot": target["snapshot"]}
-        ):
+        # guard_run checks live engine facts; the connector also pins its enrollment.
+        if body.get("destination") != self.destination:
             raise EndpointError(409, "destination-changed", "Choose the run destination again.")
         try:
             await project_for_run(request.app, project, project_uid=uid)
@@ -118,8 +107,8 @@ async def private_home_requests(
     if (
         not request.remote
         or not ip_address(request.remote).is_loopback
-        or request.method != "POST"
-        or request.path != PROJECT_RUNS
+        or (request.method, request.path)
+        not in {("POST", PROJECT_RUNS), ("GET", "/api/environment")}
     ):
         raise web.HTTPForbidden()
     return await handler(request)

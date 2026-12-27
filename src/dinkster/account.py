@@ -289,6 +289,24 @@ class AccountSession:
             state = self._read()
             return self._object("/homes", token=self._oauth(state))
 
+    def development_home_request(
+        self, enrollment: UUID, document: Mapping[str, object], *, request_id: UUID | None = None
+    ) -> dict[str, object]:
+        """Look up a project or submit its exact guarded run to the isolated mailbox."""
+        from .development_home_runs import loopback_origin
+
+        loopback_origin(self.services.identity_base)
+        with hold_lock(self.lock_path, timeout=20):
+            token = self._oauth(self._read())
+        # Sign-out must not wait for a Home to answer.
+        action = "discovery" if request_id is None else f"runs/{request_id}"
+        result = self._request(
+            f"/development/homes/{enrollment}/{action}", token=token, document=document, timeout=30
+        )
+        if not isinstance(result, dict):
+            raise AccountError("Invalid Home reply")
+        return cast("dict[str, object]", result)
+
     def enroll_home(self, record: Mapping[str, str]) -> dict[str, object]:
         """Bind a staged Home credential to the explicitly selected native account."""
         if record["identity"] != self.services.identity_base:

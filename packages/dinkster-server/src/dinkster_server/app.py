@@ -3232,7 +3232,7 @@ async def _with_source_document(
 
 
 async def handle_submit(
-    request: web.Request, payload: object, *, check_only: bool = False
+    request: web.Request, payload: object, *, check_only: bool = False, guarded: bool = False
 ) -> web.Response:
     state = request.app[STATE_KEY]
     if not isinstance(payload, dict):
@@ -3339,12 +3339,21 @@ async def handle_submit(
         raise invalid_request(previews)
     library = request.app.get(LIBRARY_KEY)
     project = body.get("project", "default")
-    from .projects import validate_project
+    from .projects import guard_run, validate_project
 
-    project_uid = await validate_project(request, project)
+    project_uid = await validate_project(
+        request, project, expected=body.get("expectedEnvironmentId")
+    )
+    check_destination = None
+    if guarded or "destination" in body:
+        check_destination = guard_run(request, body, project_uid, scope)
+    elif "expectedProjectUid" in body and (
+        not project_uid or body["expectedProjectUid"] != project_uid
+    ):
+        raise EndpointError(409, "project-changed", "Choose the project again.")
     home_gate = request.app.get(HOME_RUN_GATE)
     if home_gate is not None:
-        await home_gate.validate_target(request, body, principal, project, project_uid, scope)
+        await home_gate.validate_target(request, body, project, project_uid, scope)
     asset_folders = _project_asset_folders(library, project)
     parsed = parse_asset_consent(body)
     if isinstance(parsed, str):
@@ -3418,7 +3427,7 @@ async def handle_submit(
         fingerprint_payload["workflowName"] = workflow_name
     if "project" in body:
         fingerprint_payload["project"] = project
-    if home_gate is not None:
+    if check_destination is not None:
         fingerprint_payload["destination"] = body["destination"]
         fingerprint_payload["projectUid"] = project_uid
     if export_snapshot is not None:
@@ -3462,6 +3471,8 @@ async def handle_submit(
             assert state.history is not None and project_uid is not None
             # Waiting for an earlier submission must not authorize a stale replay.
             await home_gate.admit(principal, client_id, job_id, project, scope, graph, targets)
+            assert check_destination is not None
+            check_destination()
             run_id = state.history.request_run(
                 client_id, job_id, principal.authority_id, fingerprint, project_uid, scope
             )
@@ -3475,7 +3486,11 @@ async def handle_submit(
                     else {"runId": run_id, "jobRef": run_id, "state": "not-retained"}
                 )
                 return web.json_response({**wire, "duplicate": True}, status=202)
-        if not check_only and existing is not None and existing.state not in TERMINAL_STATES:
+        if (
+            not check_only
+            and existing is not None
+            and (check_destination is not None or existing.state not in TERMINAL_STATES)
+        ):
             if (
                 existing.authority_id != principal.authority_id
                 or existing.fingerprint != fingerprint
@@ -3809,8 +3824,10 @@ async def handle_submit(
         if await validate_project(request, project) != project_uid:
             raise invalid_request("project is unavailable")
         if home_gate is not None:
-            await home_gate.validate_target(request, body, principal, project, project_uid, scope)
+            await home_gate.validate_target(request, body, project, project_uid, scope)
             await home_gate.admit(principal, client_id, job_id, project, scope, graph, targets)
+        if check_destination is not None:
+            check_destination()
         try:
             job = state.queue.submit(
                 client_id,
@@ -3821,6 +3838,7 @@ async def handle_submit(
                 scope=scope,
                 project=project,
                 project_uid=project_uid,
+                check_destination=check_destination,
                 principal_id=principal.principal_id,
                 principal_kind=principal.kind,
                 durable_request=home_gate is not None,
@@ -5169,8 +5187,6 @@ def create_app(
     if state.settings.features["templates"]["enabled"]:
         install_routes(app, catalog_routes.template_routes)
     install_routes(app, execution_routes.routes)
-    if development_home_runs is not None:
-        install_routes(app, execution_routes.home_routes)
     machine_trust = MachineTrustStore(machine_trust_path)
     add_secret_routes(
         app,

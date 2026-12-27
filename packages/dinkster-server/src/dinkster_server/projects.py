@@ -7,7 +7,7 @@ import contextlib
 import json
 import os
 import re
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from datetime import UTC, datetime
 from typing import cast
 
@@ -17,6 +17,7 @@ from dinkster_library import AsyncLibraryClient, LibraryClient, LibraryError
 from dinkster_shared_routes.projects import PROJECT_CALL_KEY
 from dinkster_shared_routes.projects import routes as project_routes
 from dinkster_store.http_endpoints import EndpointError, install_routes
+from dinkster_store.run_selection import selection_current
 
 PROJECTS_KEY: web.AppKey[AsyncLibraryClient] = web.AppKey("library_helper", AsyncLibraryClient)
 STARTUP_GRANTS_KEY: web.AppKey[set[str]] = web.AppKey("startup_grants")
@@ -108,7 +109,71 @@ async def record_project_run(
                 raise
 
 
-async def validate_project(request: web.Request, project: object) -> str | None:
+def run_destination(request: web.Request) -> dict[str, str] | None:
+    from .auth import principal_for
+
+    home = request.headers.get("X-Dinkster-Home")
+    epoch = request.headers.get("X-Dinkster-Selection")
+    active = request.app.get(ACTIVE_ENVIRONMENT_KEY)
+    if not home or not epoch or not active or not selection_current(home, epoch):
+        return None
+    principal = principal_for(request)
+    return {
+        "homeId": home,
+        "selection": epoch,
+        "principalId": principal.principal_id,
+        "ownerId": principal.authority_id,
+        "environmentId": active["id"],
+        "snapshot": active["snapshot"],
+    }
+
+
+def guard_run(
+    request: web.Request, body: Mapping[str, object], uid: str | None, scope: str
+) -> Callable[[], None]:
+    from .auth import RAW_PRINCIPAL_KEY, current_principal, principal_for
+
+    destination = run_destination(request)
+    if (
+        not uid
+        or "project" not in body
+        or body.get("expectedProjectUid") != uid
+        or destination is None
+        or body.get("destination") != destination
+        or body.get("expectedEnvironmentId") != destination["environmentId"]
+    ):
+        raise EndpointError(
+            409, "destination-changed", "Choose the project and installation again."
+        )
+    app = request.app
+    raw = request.get(RAW_PRINCIPAL_KEY, principal_for(request))
+
+    def recheck() -> None:
+        principal = current_principal(app, raw)
+        active = app.get(ACTIVE_ENVIRONMENT_KEY)
+        if (
+            not selection_current(destination["homeId"], destination["selection"])
+            or active is None
+            or active["id"] != destination["environmentId"]
+            or active["snapshot"] != destination["snapshot"]
+            or principal.principal_id != destination["principalId"]
+            or principal.authority_id != destination["ownerId"]
+            or not principal.allows_in(scope, "jobs:submit")
+        ):
+            raise EndpointError(409, "destination-changed", "Choose the run destination again.")
+
+    recheck()
+    return recheck
+
+
+async def validate_project(
+    request: web.Request, project: object, *, expected: object = None
+) -> str | None:
+    # The process and its queue keep the same managed identity for their lifetime.
+    if expected is not None:
+        active = request.app.get(ACTIVE_ENVIRONMENT_KEY)
+        if active is None or active["id"] != expected:
+            raise EndpointError(409, "environment-changed", "Choose the installation again.")
     client = request.app.get(PROJECTS_KEY)
     if client is None:
         return

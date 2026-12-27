@@ -20,6 +20,7 @@ from dinkster_server.home_runs import DevelopmentHomeRunGate
 from dinkster_server.library import ServerLibrary
 from dinkster_server.projects import add_project_routes
 from dinkster_store.http_endpoints import EndpointError
+from dinkster_store.run_selection import hold_selection
 from dinkster_supervisor.home import Home, OpenTarget
 from dinkster_supervisor.home_enrollment import EnrollmentBody
 from dinkster_values import CORE_FLOAT
@@ -69,6 +70,12 @@ def test_home_selection_rejects_duplicate_or_replaced_release(tmp_path: Path) ->
             roots.add(copy)
             with pytest.raises(EndpointError):
                 await connector.check_installation()
+            (copy / "environment-id").write_text("b" * 32, encoding="ascii")
+            (copy / "current").write_bytes(b"4\n")
+            assert await connector.check_installation() == [
+                {"environmentId": "a" * 32, "snapshot": "3", "selected": True},
+                {"environmentId": "b" * 32, "snapshot": "4", "selected": False},
+            ]
             roots.remove(copy)
             await connector.check_installation()
             (root / "environment-id").write_text("b" * 32, encoding="ascii")
@@ -111,6 +118,7 @@ def test_local_model_requires_exact_host_approval_and_live_authority() -> None:
 def test_private_home_run_replay_restart_and_dispatch_revocation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path))
     monkeypatch.setenv(
         "DINKSTER_ENGINE_IDENTITY",
         json.dumps(
@@ -301,4 +309,5 @@ def test_private_home_run_replay_restart_and_dispatch_revocation(
                 }
                 assert app[STATE_KEY].queue.get("home", "request-one") is None
 
-    run_scenario(scenario())
+    with hold_selection(DESTINATION["homeId"], int(DESTINATION["selection"])):
+        run_scenario(scenario())
