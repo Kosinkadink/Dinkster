@@ -3943,7 +3943,7 @@ def test_selective_update_activates_only_approved_runtime_and_pack_choices(
     from dinkster_supervisor.environment_state import Generation
     from dinkster_workers.boundary import PROTOCOL_VERSION
     from dinkster_workers.pack_lock import PackLock
-    from test_installer import _serve_artifacts, _static_indexes, _static_release
+    from test_installer import _serve_artifacts, _static_indexes, _static_release, venv_python
 
     from dinkster.pack_archive import build_pack_archive
     from dinkster.registries import NamedRegistry, RegistryConfig, read_registry_pack_locks
@@ -4114,7 +4114,7 @@ def test_selective_update_activates_only_approved_runtime_and_pack_choices(
         for snapshot in (pack_only, active):
             observed = subprocess.run(
                 [
-                    str(snapshot / "inference/shared-inference/bin/python"),
+                    str(venv_python(snapshot / "inference/shared-inference")),
                     "-I",
                     "-c",
                     "import alpha, beta; print(alpha.VALUE, beta.VALUE)",
