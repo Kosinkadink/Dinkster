@@ -492,7 +492,14 @@ def test_remote_project_choices_follow_live_browser_home_and_uid(identity, tmp_p
     graph = {"nodes": {"a": {"nodeType": "test.echo", "inputs": {"text": "chosen"}}}}
     shared_id = "00000000-0000-4000-8000-000000000003"
     shared = [
-        dict(id=shared_id, subject="other", sharedWith="account-id", name="Shared", online=True)
+        dict(
+            id=shared_id,
+            subject="other",
+            ownerHandle="alice",
+            sharedWith="account-id",
+            name="Shared",
+            online=True,
+        )
     ]
     outputs = {"a": {"out": "chosen"}}
 
@@ -596,7 +603,10 @@ def test_remote_project_choices_follow_live_browser_home_and_uid(identity, tmp_p
             ).json() == dict(keys, state="queued")
             assert await (await request("lookup", **run)).json() == dict(keys, state="completed")
             guest = (await (await request("listDestinations")).json())["items"][-1]
-            assert guest["saved"] == dict(name="Echo", record=offer["record"], revision=1)
+            assert guest["homeLabel"] == "Shared"
+            assert guest["saved"] == dict(
+                name="Echo", owner="@alice", record=offer["record"], revision=1
+            )
             job = dict(run, handle=guest["handle"])
             assert (await request("listProjects", handle=guest["handle"])).status == 409
             assert (await request("submit", **job, graph=graph, targets=["a"])).status == 409

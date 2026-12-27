@@ -167,6 +167,8 @@ class RemoteProjects:
                             row["installationLabel"] = _text(item["name"])
                         if inspection:
                             row["inspectionProject"] = inspection.project
+                        if shared:
+                            row["owner"] = "@" + _text(home.get("ownerHandle"))
                         rows.append(row)
                 self.current()
             except Exception:
@@ -194,7 +196,10 @@ class RemoteProjects:
                 )
                 if pin.shared_workflow:
                     item["saved"] = dict(
-                        name=pin.shared_workflow, record=pin.record, revision=pin.revision
+                        name=pin.shared_workflow,
+                        owner=row["owner"],
+                        record=pin.record,
+                        revision=pin.revision,
                     )
                 items.append(item)
                 continue
