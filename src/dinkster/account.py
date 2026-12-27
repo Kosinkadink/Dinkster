@@ -351,6 +351,62 @@ class AccountSession:
             raise AccountError("Choose the project again")
         return cast("dict[str, object]", result)
 
+    def development_workflow(
+        self,
+        enrollment: UUID,
+        *,
+        session: str,
+        subject: str,
+        handle: str,
+        project: str,
+        uid: str,
+        record: str,
+        revision: int,
+    ) -> bytes:
+        """Read one owner-selected document without exposing either exchange to the editor."""
+        from cryptography.exceptions import InvalidTag
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        from .development_home_runs import WORKFLOW_READ, loopback_origin
+
+        loopback_origin(self.services.identity_base)
+        if self.authenticated_identity() != (session, subject):
+            raise AccountError("Account changed")
+        with hold_lock(self.lock_path, timeout=20):
+            state = self._read()
+            if _text(state, "session_id") != session:
+                raise AccountError("Account changed")
+            token = self._oauth(state)
+        path = f"/development/homes/{enrollment}{WORKFLOW_READ}"
+        request = {
+            "handle": handle,
+            "project": project,
+            "expectedProjectUid": uid,
+            "record": record,
+            "revision": revision,
+        }
+        first = self._request(path, token=token, document=request, timeout=30)
+        if not self.matches_session(session) or not isinstance(first, dict):
+            raise AccountError("Workflow unavailable")
+        stamp = _text(first, "stamp")
+        try:
+            sealed = base64.b64decode(_text(first, "document"), validate=True)
+            if len(stamp) != 32 or not 28 < len(sealed) <= 7168 + 28:
+                raise ValueError
+            last = self._request(
+                path, token=token, document={**request, "confirm": stamp}, timeout=30
+            )
+            if (
+                not isinstance(last, dict)
+                or last.get("stamp") != stamp
+                or not self.matches_session(session)
+            ):
+                raise ValueError
+            key = bytes.fromhex(_text(last, "key"))
+            return AESGCM(key).decrypt(sealed[:12], sealed[12:], stamp.encode())
+        except (InvalidTag, ValueError):
+            raise AccountError("Workflow unavailable") from None
+
     def enroll_home(self, record: Mapping[str, str]) -> dict[str, object]:
         """Bind a staged Home credential to the explicitly selected native account."""
         if record["identity"] != self.services.identity_base:

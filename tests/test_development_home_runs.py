@@ -289,6 +289,33 @@ def test_owner_selected_original(
                 await read(handle, saved.id)
             token = issued
             assert await read(handle, saved.id) == document
+            relay.listener = origin.rstrip("/")
+            request = {
+                "subject": "alice",
+                "grant": "fixture",
+                "handle": handle,
+                "project": "film",
+                "expectedProjectUid": project["uid"],
+                "record": saved.id,
+                "revision": saved.revision,
+            }
+            for changed in (
+                {"record": private.id},
+                {"revision": saved.revision + 1},
+                {"grant": "other"},
+            ):
+                with pytest.raises(EndpointError):
+                    await reader.deliver({**request, **changed})
+            transfer = await reader.deliver(request)
+            assert "key" not in transfer
+            confirmation = {**request, "confirm": transfer["stamp"]}
+            assert "key" in await reader.deliver(confirmation)
+            with pytest.raises(EndpointError):
+                await reader.deliver(confirmation)
+            transfer = await reader.deliver(request)
+            token = reader.select(chosen)
+            with pytest.raises(EndpointError):
+                await reader.deliver({**request, "confirm": transfer["stamp"]})
             async with aiohttp.ClientSession() as client:
                 async with client.post(
                     listener.make_url(SELECTED_WORKFLOW),

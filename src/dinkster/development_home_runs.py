@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -23,6 +23,10 @@ from dinkster_supervisor.environment_state import read_current, read_environment
 from dinkster_supervisor.environment_stores import installation_id, installation_name
 from dinkster_supervisor.home import Home
 
+if TYPE_CHECKING:
+    from .development_home_workflow import DevelopmentWorkflow
+
+WORKFLOW_READ = "/api/selected-workflow"
 PROJECT_RUNS = "/api/project-runs"
 JOB_PATH = re.compile(
     r"/api/jobs/(?!by-ref/)([a-zA-Z0-9_:-][a-zA-Z0-9_.:-]{0,127})/([a-zA-Z0-9_:-][a-zA-Z0-9_.:-]{0,127})"
@@ -386,19 +390,31 @@ class DevelopmentHomeRuns:
             raise
         return result
 
-    async def step(self) -> None:
+    async def step(self, workflow: DevelopmentWorkflow | None = None) -> str | None:
+        """Return the verified discovery grant for a separate, local owner selection."""
         self.principal()
         message = await self.mailbox("/next")
         if not message:
-            return
+            return None
         operation = str(message.pop("operation"))
         try:
             if message.get("subject") != self.subject:
                 raise EndpointError(403, "wrong-home-owner", "Different account")
-            if "read" in message:
+            if message.get("read") == WORKFLOW_READ:
+                if (
+                    workflow is None
+                    or workflow.relay is not self
+                    or await self.mailbox(f"/operations/{operation}/check") != message
+                ):
+                    raise EndpointError(403, "workflow-unavailable", "Workflow unavailable")
+                status, result = 200, await workflow.deliver(message)
+            elif "read" in message:
                 status, result = 200, await self.read(message)
             else:
                 status, result = 202, await self.submit(operation, message)
         except EndpointError as error:
             status, result = error.status, {"error": error.code}
         await self.mailbox(f"/operations/{operation}/reply", {"status": status, "body": result})
+        if status == 200 and message.get("read") == "/supervisor/status":
+            return str(message["grant"])
+        return None
