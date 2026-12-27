@@ -544,16 +544,8 @@ def test_saved_run_checks_owner_record_and_live_dispatch_grant(tmp_path, monkeyp
                     jobId="job",
                     destination=destination["runDestination"],
                     expectedEnvironmentId="a" * 32,
-                    graph={
-                        "nodes": {
-                            "a": {"nodeType": "test.echo", "inputs": {"text": "chosen"}},
-                            "b": {
-                                "nodeType": "test.echo",
-                                "inputs": {"text": {"$link": {"node": "a", "output": "out"}}},
-                            },
-                        }
-                    },
-                    targets=["b"],
+                    record=saved.id,
+                    revision=saved.revision,
                 )
                 checks = {}
 
@@ -563,6 +555,8 @@ def test_saved_run_checks_owner_record_and_live_dispatch_grant(tmp_path, monkeyp
                 monkeypatch.setattr(relay, "mailbox", mailbox)
                 for change in (
                     {"handle": offer["handle"]},
+                    {"record": "c" * 32},
+                    {"revision": saved.revision + 1},
                     {"targets": ["a"]},
                     {"graph": {"nodes": {"b": {"nodeType": "paid", "inputs": {}}}}},
                 ):
