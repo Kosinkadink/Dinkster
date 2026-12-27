@@ -295,6 +295,7 @@ class AccountSession:
         path: str,
         document: Mapping[str, object] | None = None,
         *,
+        handle: str | None = None,
         project: str | None = None,
         expected_project_uid: str | None = None,
     ) -> dict[str, object]:
@@ -327,6 +328,13 @@ class AccountSession:
                 raise AccountError("Unsupported Home read")
         elif path != PROJECT_RUNS:
             raise AccountError("Unsupported Home submission")
+        if path != "/supervisor/status":
+            if not handle:
+                raise AccountError("Choose the installation again")
+            if document is None:
+                path += ("&" if "?" in path else "?") + urlencode({"handle": handle})
+            else:
+                document = {**document, "handle": handle}
         with hold_lock(self.lock_path, timeout=20):
             state = self._read()
             session = _text(state, "session_id")
