@@ -306,7 +306,7 @@ def test_complete_asset_references_traverse_beyond_display_limits() -> None:
     }
     with pytest.raises(AssetError, match="cannot exclude"):
         value_asset_references(
-            {"output": value}, complete_registry=registry, include_asset_values=False
+            {"output": value}, complete_registry=registry, include_mounted_values=False
         )
 
 
