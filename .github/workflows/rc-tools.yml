@@ -1,12 +1,15 @@
 name: Mirror reviewed Desktop tools 78f619ca
 on:
   push:
-    branches: [rc-tools-78f619ca]
+    branches: [rc-tools-draft-78f619ca]
 permissions:
   contents: read
 jobs:
   mirror:
-    if: github.repository == 'Kosinkadink/Dinkster' && github.event.created && !github.event.deleted && github.run_attempt == '1' && github.ref == 'refs/heads/rc-tools-78f619ca'
+    if: github.repository == 'Kosinkadink/Dinkster' && github.event.created && !github.event.deleted && github.run_attempt == '1' && github.ref == 'refs/heads/rc-tools-draft-78f619ca'
+    # GitHub restricts unpublished drafts to callers with push access, even for GET.
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -24,16 +27,19 @@ jobs:
           version: '0.13.9'
           python-version: '3.12.12'
           enable-cache: false
-      - name: Check source and download exactly five pinned draft assets
+      - name: Verify reviewed parent and immutable inputs
+        run: |
+          set -euo pipefail
+          test "$(git log -1 --format=%P)" = 1ea9d412d20ce7cea29008ca6cc3cfa7e5863d99
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/rc-tools.yml
+          test "$(git -C .release/retention rev-parse HEAD)" = 3e505bfcef03fa8b263ff92dd06a920ac028f6ed
+          echo 'f5146eed294b547157415ba867305a6d0c803fe9cb30003de2bc475d8853d00c  .github/rc-tools/bootstrap.py' | sha256sum -c -
+          echo '424037a9cde41650ea243ce3d00f21438353ad3f0b80cef5fe9ea37ab9ae5e87  .github/rc-tools/assets.json' | sha256sum -c -
+      - name: Read exactly five pinned draft assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          test "$(git log -1 --format=%P)" = c753e8aeed8881e86d63ef27ea8f592f3ffcce4d
-          test "$(git -C .release/retention rev-parse HEAD)" = 3e505bfcef03fa8b263ff92dd06a920ac028f6ed
-          echo 'f5146eed294b547157415ba867305a6d0c803fe9cb30003de2bc475d8853d00c  .github/rc-tools/bootstrap.py' | sha256sum -c -
-          echo '424037a9cde41650ea243ce3d00f21438353ad3f0b80cef5fe9ea37ab9ae5e87  .github/rc-tools/assets.json' | sha256sum -c -
-          uv sync --locked --only-group release-publication
           gh api repos/Kosinkadink/Dinkster/releases/500023910 > .release/draft.json
           jq -e '.draft and .id==500023910 and .tag_name=="rc-stage-78f619ca" and .target_commitish=="0a83823cb44f8bd4ceb40801688f8ebb0d3da969"' .release/draft.json
           jq -S '[.assets[]|{id,name,size,digest,state}]|sort_by(.id)' .release/draft.json | cmp - .github/rc-tools/assets.json
@@ -42,6 +48,7 @@ jobs:
             gh api -H 'Accept: application/octet-stream' "repos/Kosinkadink/Dinkster/releases/assets/$id" > ".release/input/tools/$name"
             echo "${digest#sha256:}  .release/input/tools/$name" | sha256sum -c -
           done
+      - run: uv sync --locked --only-group release-publication
       - name: Create immutable tools only under the shared publisher lock
         env:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
