@@ -538,6 +538,19 @@ def test_managed_source_registry_plan_uses_target_distribution_versions(tmp_path
         planned = subprocess.run(arguments, capture_output=True, text=True)
         assert planned.returncode == 0, planned.stderr
         assert json.loads(planned.stdout)["sources"]["packs"][0]["version"] == "2.0"
+        # With no official packs an engine review must not interpret an empty
+        # update list as permission to upgrade every third-party publisher.
+        reviewed = subprocess.run(
+            [*arguments[:-2], "--engine-update"], capture_output=True, text=True
+        )
+        assert reviewed.returncode == 0, reviewed.stderr
+        review = json.loads(reviewed.stdout)
+        assert review["sources"] == review["previousSources"]
+        assert (
+            review["publishedBindings"]["example-pack"]
+            == releases[0]["installLocks"]["fixture-cpu"]
+        )
+        assert review["dependencyLocks"]["example-pack"]["pack"] == "example-pack"
         engine["version"] = "9.0"
         manifest.write_bytes(_json(engine))
         refused = subprocess.run(arguments, capture_output=True, text=True)

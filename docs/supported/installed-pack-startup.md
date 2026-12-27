@@ -130,8 +130,9 @@
   the selected sources, wheels, published bindings and effective dependency
   locks for every execution part. A different selection requires a new plan.
   Preparation admits exact versions and uses the reviewed locks on published
-  bases. An installed manager without engine-update review support refuses the
-  operation rather than selecting newer packs under an older approval.
+  bases. The supervisor supplies the review command so an installed engine with
+  an older command parser can still verify the complete plan. Missing registry
+  capabilities or incomplete lock bindings refuse the operation.
 - Equivalent requirement spelling and unordered namespace or base replacement
   declarations do not refuse admission. Namespaces must still match their grants,
   replacement names remain unique, and selected wheel identities stay exact.
