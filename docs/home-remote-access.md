@@ -94,6 +94,10 @@ absolute installation root before starting Home with runtime offline and the
 configured QA Identity. Use a fresh loopback engine without other authentication.
 This engine requires relay authentication and disables secret execution. Install
 the trusted offline node implementations in that generation before starting it.
+Give the dedicated engine exactly one writable folder and assign it as the
+project output. Home checks the startup grant against live settings and project
+membership before submission and again before dispatch. Restart the engine
+after changing the writable grant.
 
 After enrollment, sign in as the enrolled owner on the selected installation.
 Use `dinkster remote-access` with these commands on Home:

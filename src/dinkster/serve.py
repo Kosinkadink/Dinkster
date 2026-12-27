@@ -2129,6 +2129,8 @@ def _serve(
         if args.allow_mount_changes or args.generation is not None:
             for mount in shared_model_mounts(library_helper):
                 if mount_table.get(mount.id) is None:
+                    if installed_runs:
+                        mount = replace(mount, mode="read")
                     mount_table.add(mount, source="shared-models")
                     sandbox_mounts.append(mount)
                     redaction_roots.append((f"<mount:{mount.id}>", mount.path))
@@ -2140,7 +2142,7 @@ def _serve(
             mount_table,
             mounts_config,
             allow_changes=args.allow_mount_changes,
-            restart_for_changes=args.sandbox_packs,
+            restart_for_changes=args.sandbox_packs or installed_runs is not None,
             shared_models=args.allow_mount_changes or args.generation is not None,
             library=library_helper,
         )
@@ -3320,6 +3322,8 @@ def _serve(
         app.on_startup.append(start_composition)
         app.on_cleanup.append(stop_composition)
         if installed_runs:
+            if mount_service:
+                installed_runs.output_allowed = mount_service.home_output_guard()
             app.cleanup_ctx.append(installed_runs.lifetime)
         if generation_service is not None:
             add_generation_routes(app, generation_service, register_cleanup=False)

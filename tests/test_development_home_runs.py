@@ -13,7 +13,7 @@ import aiohttp
 import pytest
 from aiohttp.test_utils import TestServer
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from dinkster_assets import AssetVault, LibraryStore, digest_bytes
+from dinkster_assets import AssetVault, LibraryStore, MountTable, digest_bytes
 from dinkster_library import LibraryClient
 from dinkster_library._workflows import WORKFLOW_MEDIA_TYPE
 from dinkster_server import STATE_KEY, HistoryStore, Principal, create_app
@@ -39,6 +39,7 @@ from dinkster.development_home_workflow import (
     OwnerSelection,
     read_selected_workflow,
 )
+from dinkster.mounts_api import MountService
 from dinkster.workflow_overview import decode_overview, project_overview
 from tests.async_scenarios import run_scenario
 from tests.platform_support import symlink_or_skip
@@ -95,7 +96,11 @@ def test_installed_binding_ends_on_consent_loss_or_supervisor_shutdown(tmp_path,
                 async with client.get(listener.make_url("/supervisor/status")) as response:
                     status = await response.json()
             installed = InstalledHome(
-                status["homeId"], status["selectionEpoch"], home.target, home.enrollment
+                status["homeId"],
+                status["selectionEpoch"],
+                home.target,
+                home.enrollment,
+                lambda _: False,
             )
             assert installed.ready()
             monkeypatch.setattr(remote_home, "running_status", lambda: ("http://localhost", status))
@@ -580,6 +585,39 @@ def test_saved_run_checks_owner_record_and_live_dispatch_grant(tmp_path, monkeyp
             ):
                 home.link.base_url = str(engine.make_url("/")).rstrip("/")
                 relay.listener = str(listener.make_url("/")).rstrip("/")
+                output = tmp_path / "renders"
+                output.mkdir()
+                library.call(
+                    "folders.grants.patch",
+                    revision=cast(dict, library.call("folders.grants.get")["folders"])["revision"],
+                    patch={
+                        "mounts": {"renders": {"path": str(output), "mode": "readwrite"}},
+                        "settings": {"output-mount": "renders"},
+                    },
+                )
+                mounts = MountService(MountTable(tmp_path / "snapshot.json"), library=library)
+                assert home.bind_selection() == home.selection_epoch
+                relay.home = InstalledHome(
+                    home.home_id,
+                    home.selection_epoch,
+                    home.target,
+                    home.enrollment,
+                    mounts.home_output_guard(),
+                )
+
+                def assign(enabled: bool):
+                    folders = cast(dict, library.call("folders.projects.get")["folders"])
+                    library.call(
+                        "folders.projects.patch",
+                        revision=folders["revision"],
+                        patch={
+                            "projects": {"film": ["renders"] if enabled else []},
+                            "excluded": {"film": [] if enabled else ["renders"]},
+                            "outputs": {"film": "renders" if enabled else None},
+                        },
+                    )
+
+                assign(True)
                 await reader.select_run("grant", saved.id, ("b",), acl)
                 offer = await reader.offer("grant")
                 assert offer and offer["runHandle"] != offer["handle"]
@@ -632,6 +670,17 @@ def test_saved_run_checks_owner_record_and_live_dispatch_grant(tmp_path, monkeyp
                 assert await relay.read(lookup) == dict(
                     clientId="client", jobId="job", state="completed"
                 )
+                queue.pause()
+                checks["/operations/output/check"] = dict(proof, jobId="output")
+                await relay.submit("output", checks["/operations/output/check"])
+                assign(False)
+                queue.resume()
+                assert await terminal("output") == "failed"
+                checks["/operations/denied/check"] = dict(proof, jobId="denied")
+                with pytest.raises(EndpointError, match="Project output unavailable"):
+                    await relay.submit("denied", checks["/operations/denied/check"])
+                assert queue.get("client", "denied") is None
+                assign(True)
                 queue.pause()
                 checks["/operations/two/check"] = dict(proof, jobId="second")
                 await relay.submit("two", checks["/operations/two/check"])

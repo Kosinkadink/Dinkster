@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import json
 import secrets
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
 
 import aiohttp
@@ -31,6 +31,7 @@ class InstalledRuns:
         self.root = root.resolve(strict=True)
         self.identity = relay_origin(identity)
         self.library = library
+        self.output_allowed: Callable[[str], bool] = lambda _: False
         self.relay: DevelopmentHomeRuns | None = None
         self.enrollment = HomeEnrollment(dinkster_home(), RemoteAccessConsent(dinkster_home()))
         self.acl = self.root / "remote-run.toml"
@@ -84,7 +85,7 @@ class InstalledRuns:
             or type(epoch) is not int
         ):
             return
-        home = InstalledHome(home_id, epoch, target, self.enrollment)
+        home = InstalledHome(home_id, epoch, target, self.enrollment, self.output_allowed)
         approval: str | None = None
         acl = read_text(self.acl)
 

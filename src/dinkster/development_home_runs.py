@@ -70,6 +70,7 @@ class InstalledHome:
     selection_epoch: int
     target: OpenTarget
     enrollment: HomeEnrollment
+    output_allowed: Callable[[str], bool]
 
     async def installations(self) -> frozenset[Path]:
         return frozenset({self.target.root})
@@ -379,6 +380,10 @@ class DevelopmentHomeRuns:
         if await self.mailbox(f"/operations/{entry.operation}/check") != entry.proof:
             raise EndpointError(403, "home-request-ended", "Request changed")
         saved = await self.check_selection(entry.proof)
+        if isinstance(self.home, InstalledHome) and not self.home.output_allowed(
+            str(entry.proof["project"])
+        ):
+            raise EndpointError(403, "home-output-denied", "Project output unavailable")
         scope = "project:" + str(entry.proof["expectedProjectUid"])
         if not self.principal().allows_in(scope, "jobs:submit"):
             raise EndpointError(403, "home-project-ended", "Project access ended")
