@@ -33,7 +33,6 @@ from dinkster_values import (
     Value,
     ValueMeta,
     default_decode,
-    iter_value_tree,
 )
 
 _COPY_BYTES = MEBIBYTE
@@ -189,7 +188,8 @@ def result_asset_digests(header: Mapping[str, object], blobs: Sequence[bytes]) -
 
 def offer_source_assets(outputs: Mapping[str, Value]) -> None:
     """Record publication handoff before transfer or direct engine adoption."""
-    offer_produced_outputs(value_asset_references(outputs, include_asset_values=False))
+    # The job journal only offers bytes its writers actually published.
+    offer_produced_outputs(value_asset_references(outputs, include_mounted_values=False))
 
 
 def source_asset_files(
@@ -200,11 +200,9 @@ def source_asset_files(
 ) -> list[tuple[str, Path]]:
     """Resolve declared source identities without decoding value payloads."""
     files: dict[str, Path] = {}
-    for output in outputs.values():
-        for value in iter_value_tree(output):
-            for ref in _references(value.meta.get("asset_refs", []), resolver):
-                if ref.digest not in files:
-                    files[ref.digest] = ref.local_path()
+    for ref in value_asset_references(outputs, include_mounted_values=False).values():
+        bound = AssetRef.from_wire(ref.to_wire(), resolver)
+        files[ref.digest] = bound.local_path()
     for claim in previews:
         try:
             ref = AssetRef.from_wire(cast("Mapping[str, object]", claim["preview"]), resolver)
@@ -283,7 +281,7 @@ class ProducedAssetAuthority:
     ) -> None:
         incoming = value_asset_references(inputs or {})
         offer_source_assets(outputs)
-        for ref in value_asset_references(outputs, include_asset_values=False).values():
+        for ref in value_asset_references(outputs, include_mounted_values=False).values():
             if ref.digest in incoming:
                 if incoming[ref.digest].size != ref.size:
                     raise AssetError("source references disagree about byte size")

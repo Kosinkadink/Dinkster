@@ -52,7 +52,7 @@ from .declared import MOUNTS_ENV, produced_output_scratch, resolver_from_env
 from .identity import AssetError, digest_bytes, digest_file
 from .image import bind_image_value, bind_video_images
 from .model import AssetRef, AssetResolver, LocalAssetRef, LocalAssetResolver
-from .mounts import MountSnapshotResolver
+from .mounts import MOUNT_NAMESPACE, MountSnapshotResolver
 
 ASSET_TYPE = ASSET_BASE_TYPE
 """Alias for dinkster_values.ASSET_BASE_TYPE, allowing TypeRegistry to resolve
@@ -84,7 +84,7 @@ def metadata_asset_references(
 def value_asset_references(
     values: Mapping[str, Value],
     *,
-    include_asset_values: bool = True,
+    include_mounted_values: bool = True,
     complete_registry: TypeRegistry | None = None,
 ) -> dict[str, AssetRef]:
     """Collect identities through recursive value containers without decoding payloads.
@@ -92,8 +92,8 @@ def value_asset_references(
     Supplying complete_registry requires an exhaustive declaration for every
     atom. A declared codec or absent asset_refs alone never establishes it.
     """
-    if complete_registry is not None and not include_asset_values:
-        raise AssetError("complete asset references cannot exclude asset values")
+    if complete_registry is not None and not include_mounted_values:
+        raise AssetError("complete asset references cannot exclude mounted values")
     references: dict[str, AssetRef] = {}
     for value in values.values():
         for child in iter_value_tree(value):
@@ -104,8 +104,13 @@ def value_asset_references(
                     complete = False
                 if not complete:
                     raise AssetError(f"asset references are incomplete for {child.type_id}")
+            # The host owns mounted saves. Embedded sources still require transfer.
+            path = child.meta.entries.get("virtualPath")
+            mounted = isinstance(path, str) and path.startswith(f"{MOUNT_NAMESPACE}/")
             for ref in metadata_asset_references(
-                child.type_id, child.meta.entries, include_asset_value=include_asset_values
+                child.type_id,
+                child.meta.entries,
+                include_asset_value=include_mounted_values or not mounted,
             ):
                 previous = references.setdefault(ref.digest, ref)
                 if previous.size != ref.size:
