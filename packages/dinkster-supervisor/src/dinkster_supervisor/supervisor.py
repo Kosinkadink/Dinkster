@@ -1006,8 +1006,9 @@ def main() -> None:
         help="opaque launcher identifier echoed by /supervisor/status",
     )
     parser.add_argument(
-        "--shutdown-token",
-        help="opaque token required with the matching instance to stop this supervisor",
+        "--shutdown-token-file",
+        type=Path,
+        help="private runtime JSON containing instance and shutdownToken; requires --instance",
     )
     parser.add_argument(
         "--process-state",
@@ -1067,8 +1068,24 @@ def main() -> None:
         command = [sys.executable, "-m", "dinkster.serve"]
 
     from .environment_listener import PublicListener, read_runtime_offline
-    from .environment_state import read_document
+    from .environment_state import EnvironmentError, read_document
     from .security.origins import listener_origins
+
+    shutdown_token = None
+    if args.shutdown_token_file is not None:
+        try:
+            record = read_document(args.shutdown_token_file)
+        except EnvironmentError:
+            parser.error("cannot read shutdown token file")
+        token = record.get("shutdownToken")
+        if (
+            not args.instance
+            or record.get("instance") != args.instance
+            or not isinstance(token, str)
+            or not token
+        ):
+            parser.error("shutdown token file must contain a token for the matching instance")
+        shutdown_token = token
 
     runtime_offline = (
         read_runtime_offline(
@@ -1106,7 +1123,7 @@ def main() -> None:
             else args.allow_host,
             allow_origins=public_listener.allowed_origins if public_listener else args.allow_origin,
             instance=args.instance,
-            shutdown_token=args.shutdown_token,
+            shutdown_token=shutdown_token,
             shutdown=stopped.set,
             validate_origins=public_listener is not None,
             runtime_offline=runtime_offline,
