@@ -32,6 +32,7 @@ from dinkster_supervisor.home import Home, OpenTarget, create_home_app
 from dinkster_supervisor.home_enrollment import EnrollmentBody
 from dinkster_supervisor.routes.home import SELECTED_WORKFLOW
 
+from dinkster import remote_home
 from dinkster.development_home_runs import DevelopmentHomeRuns, InstalledHome
 from dinkster.development_home_workflow import (
     DevelopmentWorkflow,
@@ -97,8 +98,32 @@ def test_installed_binding_ends_on_consent_loss_or_supervisor_shutdown(tmp_path,
                 status["homeId"], status["selectionEpoch"], home.target, home.enrollment
             )
             assert installed.ready()
+            monkeypatch.setattr(remote_home, "running_status", lambda: ("http://localhost", status))
+            monkeypatch.setenv("DINKSTER_SERVICES", "qa")
+            monkeypatch.setenv("DINKSTER_ACCOUNT_IDENTITY_BASE", record["identity"])
+            monkeypatch.setenv("DINKSTER_REMOTE_CATALOG_BASE", record["identity"])
+            with LibraryClient(tmp_path / "library") as library:
+                uid = cast(dict, library.call("projects.register", id="film")["project"])["uid"]
+            subject = "bob"
+            monkeypatch.setattr(
+                remote_home.AccountSession,
+                "authenticated_identity",
+                lambda *_: ("session", subject),
+            )
+            args = ["allow-project", "--root", str(active), "--project", "film", "--uid"]
+            assert remote_home.main([*args, uid]) == 1
+            subject = "alice"
+            assert remote_home.main([*args, "replaced"]) == 1
+            acl = active / "remote-run.toml"
+            assert not acl.exists()
+            assert remote_home.main([*args, uid]) == 0
+            principal = load_authenticator(acl).principal(subject)
+            assert principal and set(principal.grants) == {"project:" + uid}
             home.remote_access.set_enabled(False)
             assert home.enrollment.active(record["identity"]) is None
+            assert remote_home.main([*args, uid]) == 1
+            assert remote_home.main(["withdraw-run", "--root", str(active)]) == 0
+            assert not acl.exists()
         await home.close()
         assert not installed.ready()
 

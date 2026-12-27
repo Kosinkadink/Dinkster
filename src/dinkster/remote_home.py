@@ -1,19 +1,119 @@
-"""Opt-in Home enrollment using the existing native account, without remote execution."""
+"""Manage Home enrollment and local saved workflow approval."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import secrets
 import sys
 from pathlib import Path
 from typing import cast
 
+from dinkster_library import LibraryClient, LibraryError
+from dinkster_library._workflows import WORKFLOW_MEDIA_TYPE
+from dinkster_store.primitives import atomic_write, read_text
+from dinkster_supervisor.environment_state import dinkster_home, library_root
 from dinkster_supervisor.home import request_home, running_status
+from dinkster_supervisor.home_enrollment import HomeEnrollment
+from dinkster_supervisor.home_remote_access import RemoteAccessConsent
 from dinkster_supervisor.home_remote_access import main as consent_main
 
 from .account import AccountError, AccountSession
 from .services import resolve_services
+
+
+def _check_project(library: LibraryClient, project_id: str, uid: str) -> None:
+    project = library.call("projects.get", id=project_id)["project"]
+    if not isinstance(project, dict) or project.get("deleted") or project.get("uid") != uid:
+        raise AccountError("Project changed")
+
+
+def _owner(args: argparse.Namespace, account: AccountSession) -> None:
+    root = args.root.resolve(strict=True)
+    acl = root / "remote-run.toml"
+    approval = root / "remote-approval.json"
+    request = root / "remote-request.json"
+    if args.operation == "withdraw-run":
+        # The local operator can always stop access, even if Identity is offline.
+        acl.unlink(missing_ok=True)
+        approval.unlink(missing_ok=True)
+        request.unlink(missing_ok=True)
+        print("Home project and workflow approval withdrawn")
+        return
+    identity = account.authenticated_identity("machines:manage")
+    home = dinkster_home()
+    enrollment = HomeEnrollment(home, RemoteAccessConsent(home)).active(
+        account.services.identity_base
+    )
+    if not identity or not enrollment or identity[1] != enrollment["subject"]:
+        raise AccountError("Sign in as the enrolled Home owner")
+    running = running_status()
+    status = running[1] if running else {}
+    opened = status.get("open")
+    if (
+        status.get("state") != "ready"
+        or type(status.get("selectionEpoch")) is not int
+        or not isinstance(opened, dict)
+        or opened.get("root") != str(root)
+        or opened.get("engine") != "main"
+    ):
+        raise AccountError("Open the dedicated Home installation first")
+    if args.operation == "allow-project":
+        if not args.project or not args.uid:
+            raise AccountError("Choose --project and its exact --uid")
+        with LibraryClient(Path(library_root(root))) as library:
+            _check_project(library, args.project, args.uid)
+        approval.unlink(missing_ok=True)
+        request.unlink(missing_ok=True)
+        atomic_write(
+            acl,
+            f'version=1\n[[tokens]]\ntoken="{secrets.token_hex(32)}"\n'
+            f"principalId={json.dumps(identity[1])}\n[tokens.grants]\n"
+            f'{json.dumps("project:" + args.uid)}=["assets:read","jobs:read","jobs:submit"]\n',
+        )
+        print("Project discovery allowed. Refresh the remote picker before approving a run.")
+        return
+    pending = json.loads(read_text(request))
+    if (
+        not isinstance(pending, dict)
+        or pending.get("subject") != identity[1]
+        or pending.get("enrollment") != enrollment["id"]
+        or pending.get("home") != status.get("homeId")
+        or pending.get("selection") != status.get("selectionEpoch")
+    ):
+        raise AccountError("Refresh the remote picker")
+    if args.operation == "pending-run":
+        print(json.dumps(pending))
+        return
+    if not args.challenge or pending.get("challenge") != args.challenge:
+        raise AccountError("Review the current pending-run challenge")
+    if not args.record or not args.revision or not args.node or not args.target or not args.uid:
+        raise AccountError("Choose --uid, --record, --revision, --node and --target")
+    with LibraryClient(Path(library_root(root))) as library:
+        row = library.call("records.get", scope="local", id=args.record)["record"]
+        if (
+            not isinstance(row, dict)
+            or row.get("revision") != args.revision
+            or row.get("mediaType") != WORKFLOW_MEDIA_TYPE
+        ):
+            raise AccountError("Saved workflow changed")
+        _check_project(library, row["project"], args.uid)
+    atomic_write(
+        approval,
+        json.dumps(
+            dict(
+                challenge=args.challenge,
+                uid=args.uid,
+                record=args.record,
+                revision=args.revision,
+                digest=row["digest"],
+                nodes=args.node,
+                targets=args.target,
+            )
+        ),
+    )
+    print("Approval recorded. Refresh the remote picker to verify availability.")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -21,7 +121,19 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] in {"status", "enable", "revoke"}:
         return consent_main(argv)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("enroll", "list"))
+    owner = ("allow-project", "pending-run", "approve-run", "withdraw-run")
+    parser.add_argument("operation", choices=("enroll", "list", *owner))
+    parser.add_argument("--project")
+    parser.add_argument("--uid")
+    parser.add_argument("--challenge")
+    parser.add_argument("--record")
+    parser.add_argument("--revision", type=int)
+    parser.add_argument(
+        "--node", action="append", help="trusted offline node type; repeat as needed"
+    )
+    parser.add_argument(
+        "--target", action="append", help="ordered target node ID; repeat as needed"
+    )
     parser.add_argument("--root", type=Path, required=True, help="installation with native sign-in")
     parser.add_argument("--name", help="name to show for this Home")
     args = parser.parse_args(argv)
@@ -34,6 +146,9 @@ def main(argv: list[str] | None = None) -> int:
             gateway_base=os.environ.get("DINKSTER_REMOTE_GATEWAY_BASE"),
         )
         account = AccountSession(services, install_root=args.root)
+        if args.operation in owner:
+            _owner(args, account)
+            return 0
         if args.operation == "list":
             print(json.dumps(account.homes()))
             return 0
@@ -71,6 +186,6 @@ def main(argv: list[str] | None = None) -> int:
             )
         print(json.dumps(result))
         return 0
-    except (ValueError, OSError) as error:
+    except (ValueError, OSError, LibraryError) as error:
         print(f"remote-access: {error}", file=sys.stderr)
         return 1

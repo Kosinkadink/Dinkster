@@ -95,15 +95,19 @@ configured QA Identity. Use a fresh loopback engine without other authentication
 This engine requires relay authentication and disables secret execution. Install
 the trusted offline node implementations in that generation before starting it.
 
-After enrollment, put a private v1 auth file `remote-run.toml` in that root
-with the enrolled subject and exact project grants below. This enables project
-discovery. Review `remote-request.json` after signed-in discovery: verify the
-subject, grant, enrollment, Home and selection. To approve one saved record,
-atomically write a private `remote-approval.json` with the current `challenge`,
-project `uid`, local `record`, integer `revision`, content `digest`, trusted
-node type list `nodes` and ordered target node IDs `targets`. Discover again.
-Remove the approval to withdraw the choice. Reconnection requires a fresh
-challenge. Remove the auth file to stop discovery or revoke remote access.
+After enrollment, sign in as the enrolled owner on the selected installation.
+Use `dinkster remote-access` with these commands on Home:
+
+1. `allow-project --root ROOT --project ID --uid UID` enables discovery for
+   one project, replacing the previous approval. Refresh the remote picker.
+2. `pending-run --root ROOT` shows the requesting grant, owner, enrollment,
+   Home and selection. Check them before using the challenge.
+3. `approve-run --root ROOT --challenge CHALLENGE --uid UID --record RECORD
+   --revision REVISION --node TYPE --target ID` pins the saved content digest.
+   Repeat `--node` for each trusted offline type and `--target` in run order.
+   Refresh the picker again. Reconnection requires a fresh challenge.
+4. `withdraw-run --root ROOT` stops project discovery and execution even
+   offline. Use `revoke` to end enrollment as well.
 
 An isolated test host can compose `DevelopmentHomeRuns` with an offline engine,
 a loopback Identity mailbox and explicit owner grants. Home polls outbound and
