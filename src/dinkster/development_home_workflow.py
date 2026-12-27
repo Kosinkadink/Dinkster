@@ -1,18 +1,22 @@
-"""One disposable, host-selected workflow. No account or mailbox route installs this."""
+"""One disposable, host-selected workflow. Never enabled by discovery."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import secrets
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 import aiohttp
 from aiohttp import web
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from dinkster_library import LibraryClient, LibraryError
 from dinkster_library._helper_locks import database_identity
 from dinkster_library._workflows import WORKFLOW_MEDIA_TYPE
 from dinkster_library.client import MAX_MESSAGE
+from dinkster_server.auth import Principal
 from dinkster_store.http_endpoints import EndpointError
 from dinkster_supervisor import home_workflows
 from dinkster_supervisor.environment_state import library_root
@@ -44,12 +48,63 @@ class DevelopmentWorkflow:
         self.root = Path(library_root(relay.target.root)).resolve(strict=True)
         self._database = database_identity(self.root)[:2]
         self._binding: tuple[OwnerSelection | None, str] = (None, "")
+        self._pending: tuple[str, bytes, float, Principal] | None = None
 
     def select(self, selection: OwnerSelection | None) -> str:
         """Host only. Replacing or withdrawing consent retires even pending reads."""
         token = secrets.token_hex(32) if selection else ""
+        self._pending = None
         self._binding = (selection, token)
         return token
+
+    async def deliver(self, message: dict[str, object]) -> dict[str, object]:
+        binding = self._binding
+        permit, token = binding
+        denied = EndpointError(403, "workflow-unavailable", "Workflow unavailable")
+        if (
+            permit is None
+            or message.get("subject") != permit.account
+            or message.get("grant") != permit.grant
+            or message.get("handle") != permit.handle
+            or message.get("project") != permit.project
+            or message.get("expectedProjectUid") != permit.uid
+            or message.get("record") != permit.record
+            or message.get("revision") != permit.revision
+        ):
+            raise denied
+        # Re-read through the authenticated listener on confirmation too. It checks
+        # the pinned digest and the current installation and grants on both sides.
+        principal = self.relay.principal()
+        try:
+            data = await read_selected_workflow(
+                self.relay.listener, token, permit.handle, permit.record
+            )
+        except (aiohttp.ClientError, OSError, ValueError):
+            raise denied from None
+        if binding is not self._binding or not 0 < len(data) <= 7168:
+            raise denied
+        if (
+            principal != self.relay.principal()
+            or permit.installation not in self.relay.authorized_installations()
+        ):
+            raise denied
+        if "confirm" in message:
+            pending = self._pending
+            if (
+                not pending
+                or message["confirm"] != pending[0]
+                or time.monotonic() >= pending[2]
+                or principal != pending[3]
+            ):
+                raise denied
+            self._pending = None
+            return {"stamp": pending[0], "key": pending[1].hex()}
+        stamp = secrets.token_hex(16)
+        key = AESGCM.generate_key(bit_length=256)
+        nonce = secrets.token_bytes(12)
+        sealed = nonce + AESGCM(key).encrypt(nonce, data, stamp.encode())
+        self._pending = (stamp, key, time.monotonic() + 25, principal)
+        return {"stamp": stamp, "document": base64.b64encode(sealed).decode()}
 
     def _matches(self, permit: OwnerSelection) -> bool:
         root = self.relay.target.root
