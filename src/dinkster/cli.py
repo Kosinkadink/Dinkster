@@ -20,6 +20,11 @@ class _Command:
 
 
 _COMMANDS: dict[str, _Command] = {
+    "remote-access": _Command(
+        "dinkster.remote_home",
+        True,
+        "enable, enroll, inspect or revoke this Home's private directory connection",
+    ),
     "account": _Command(
         "dinkster.account",
         True,
