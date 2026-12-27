@@ -1075,6 +1075,17 @@ class Home:
         await self._cancel()
         await asyncio.to_thread(self.readers.close)
 
+    def bind_selection(self) -> int | None:
+        if self.link.state != "ready":
+            return None
+        if self.bound_epoch != self.selection_epoch:
+            try:
+                self.run_selection.enter_context(hold_selection(self.home_id, self.selection_epoch))
+            except OSError:
+                return None
+            self.bound_epoch = self.selection_epoch
+        return self.bound_epoch
+
     async def _cancel(self) -> None:
         self.run_selection.close()
         self.bound_epoch = None
@@ -1564,10 +1575,7 @@ async def _route(request: web.Request) -> web.StreamResponse:
         del headers["X-Dinkster-Execution"]
         request = request.clone(headers=headers)
     if request.path in {"/api/environment", "/api/project-runs", "/api/workflows/check"}:
-        if home.bound_epoch != home.selection_epoch and home.link.state == "ready":
-            with contextlib.suppress(OSError):
-                home.run_selection.enter_context(hold_selection(home.home_id, home.selection_epoch))
-                home.bound_epoch = home.selection_epoch
+        home.bind_selection()
         headers = request.headers.copy()
         headers["X-Dinkster-Home"] = home.home_id
         headers["X-Dinkster-Selection"] = str(home.selection_epoch)
@@ -1720,6 +1728,8 @@ async def _status(request: web.Request, project: str | None) -> dict[str, object
     status["role"] = "home"
     status["supervisor"] = {"pid": os.getpid()}
     status["homeId"] = home.home_id
+    if os.environ.get("DINKSTER_HOME_RUN_ROOT"):
+        status["selectionEpoch"] = home.bind_selection()
     status["execution"] = execution
     if home.target is not None:
         opened = home.target.wire()

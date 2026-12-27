@@ -1737,6 +1737,28 @@ def _serve(
         _IDENTITY_OWNER_SCOPE_ENV,
     ):
         os.environ.pop(name, None)
+    remote_root = os.environ.pop("DINKSTER_HOME_RUN_ROOT", "")
+    installed_runs = None
+    if (
+        remote_root
+        and args.generation
+        and args.generation.parent.parent.resolve() == Path(remote_root).resolve()
+    ):
+        from .installed_home_runs import InstalledRuns
+
+        if (
+            not runtime_offline
+            or not library_helper
+            or not _is_loopback_bind(args.host)
+            or args.auth
+            or args.identity_jwks_url
+            or args.remote_auth_token_file
+        ):
+            parser.error("Home runs require a dedicated offline loopback installation")
+        installed_runs = InstalledRuns(
+            args.generation.parent.parent, services.identity_base, library_helper
+        )
+        secret_base_available = False
     identity_values = (
         args.identity_jwks_url,
         args.identity_issuer,
@@ -2842,7 +2864,7 @@ def _serve(
                 ),
                 response_compression=response_compression,
                 runtime_offline=runtime_offline,
-                authenticator=authenticator,
+                authenticator=installed_runs or authenticator,
                 principal_permissions=principal_permissions,
                 make_library=bind_library if library_helper is not None else None,
                 history=history,
@@ -2875,8 +2897,14 @@ def _serve(
                 place_execution=composer.place_execution,
                 full_free=composer.full_free,
                 prepare_project_run=prepare_project_run,
-                prepare_remote_run=prepare_remote_run if account is not None else None,
-                finish_remote_run=finish_remote_run if account is not None else None,
+                prepare_remote_run=installed_runs.prepare
+                if installed_runs
+                else prepare_remote_run
+                if account is not None
+                else None,
+                finish_remote_run=finish_remote_run
+                if account is not None and not installed_runs
+                else None,
                 federated_asset_paths=(
                     _FEDERATED_ASSET_PATHS if resolution_store is not None else None
                 ),
@@ -3291,6 +3319,8 @@ def _serve(
 
         app.on_startup.append(start_composition)
         app.on_cleanup.append(stop_composition)
+        if installed_runs:
+            app.cleanup_ctx.append(installed_runs.lifetime)
         if generation_service is not None:
             add_generation_routes(app, generation_service, register_cleanup=False)
         pack_note = f", composing {total} pack(s)" if total else ""
