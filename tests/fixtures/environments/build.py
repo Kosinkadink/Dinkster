@@ -75,6 +75,19 @@ def wheel(
                 source = Path(__file__).resolve().parents[3] / "src/dinkster"
                 for module in sorted(source.rglob("*.py")):
                     relative = module.relative_to(source)
+                    if version == "1.0" and relative == Path("manager.py"):
+                        # The first engine has registry APIs but predates the tools' review flag.
+                        archive.writestr("dinkster/_manager.py", module.read_bytes())
+                        archive.writestr(
+                            "dinkster/manager.py",
+                            "import sys\n"
+                            "from ._manager import main\n"
+                            "if __name__ == '__main__':\n"
+                            "    if '--engine-update' in sys.argv:\n"
+                            "        sys.exit('unrecognized arguments: --engine-update')\n"
+                            "    main()\n",
+                        )
+                        continue
                     if relative != Path("serve.py"):
                         archive.writestr(
                             f"dinkster/{relative.as_posix()}",
