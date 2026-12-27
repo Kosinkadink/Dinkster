@@ -1,0 +1,37 @@
+[
+  {
+    "digest": "sha256:924871348891ef80d4bf284503ad54a8ac670536b56b791efc3aa3fe0a11b42f",
+    "id": 954530236,
+    "name": "dinkster-tools-linux-x86_64.zip",
+    "size": 181819472,
+    "state": "uploaded"
+  },
+  {
+    "digest": "sha256:720dca7fb77b304e0b7b0440489e04e97358943e4e41106336c6d407e45c8331",
+    "id": 954532187,
+    "name": "dinkster-tools-macos-arm64.zip",
+    "size": 104068879,
+    "state": "uploaded"
+  },
+  {
+    "digest": "sha256:c61f263d179d3d5dd32b322b43c1f931eacc2b734b5e061312320cd7c0b7a321",
+    "id": 954532893,
+    "name": "dinkster-tools-windows-x86_64.zip",
+    "size": 100952137,
+    "state": "uploaded"
+  },
+  {
+    "digest": "sha256:b0fa432c9ed0ab4a40d69ef67444329f8fd40a9cb3ed726f739556e59881731b",
+    "id": 954534357,
+    "name": "SHA256SUMS",
+    "size": 381,
+    "state": "uploaded"
+  },
+  {
+    "digest": "sha256:78f619ca8a736a1a955e95f874930ac328f9631ee05bc565b77e3df192c13116",
+    "id": 954534411,
+    "name": "tools-manifest.json",
+    "size": 762,
+    "state": "uploaded"
+  }
+]
