@@ -24,6 +24,7 @@ SUPERVISOR_ROUTES: tuple[Routes, ...] = (
     supervisor.shutdown_routes,
     station.routes,
     home.routes,
+    home.development_routes,
     folders.routes,
     installations.routes,
     setup.routes,

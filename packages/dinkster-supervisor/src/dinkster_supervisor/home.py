@@ -257,9 +257,12 @@ from .routes.folders import FOLDER_CONTROLS_KEY
 from .routes.folders import routes as folder_routes
 from .routes.home import (
     HOME_CONTROLS_KEY,
+    WORKFLOW_READER_KEY,
     HomeControls,
     OpenEngineBody,
     ProjectInstallationBody,
+    WorkflowReader,
+    development_routes,
 )
 from .routes.home import routes as home_routes
 from .routes.installations import (
@@ -2611,6 +2614,7 @@ def create_home_app(
     library: Path | None = None,
     exit: Callable[[], None] = lambda: None,
     open_folder: OpenFolder | None = None,
+    development_workflow: WorkflowReader | None = None,
 ) -> web.Application:
     """The process's web app for one of its addresses.
 
@@ -2802,6 +2806,9 @@ def create_home_app(
         setup_routes,
     ):
         install_routes(app, routes)
+    if development_workflow is not None:
+        app[WORKFLOW_READER_KEY] = development_workflow
+        install_routes(app, development_routes)
     app[PRINCIPALS_KEY] = _local_person
     app[PROJECT_CALL_KEY] = _library_project_call
     app[LIBRARY_LIST_KEY] = _library_list
