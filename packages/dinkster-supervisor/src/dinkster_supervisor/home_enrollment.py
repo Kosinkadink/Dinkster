@@ -89,6 +89,13 @@ class HomeEnrollment:
             self.wake.set()
             return record
 
+    def permits(self, record: dict[str, str]) -> bool:
+        """A replacement or local withdrawal invalidates even an in-flight relay."""
+        try:
+            return self._read() == record and self.consent.permits(record["revision"])
+        except (OSError, ValueError):
+            return False
+
     def status(self) -> dict[str, object]:
         record = self._read()
         if record is None:

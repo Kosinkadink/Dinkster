@@ -75,6 +75,7 @@ class DevelopmentHomeRuns:
         self.target = home.target
         self.epoch = home.selection_epoch
         self.listener = loopback_origin(listener)
+        self.record = dict(record)
         self.identity = loopback_origin(record["identity"]) + "/development/homes/" + record["id"]
         self.credential = record["token"]
         self.subject = record["subject"]
@@ -142,7 +143,8 @@ class DevelopmentHomeRuns:
     def principal(self) -> Principal:
         person = self.authorize()
         if (
-            not person
+            not self.home.enrollment.permits(self.record)
+            or not person
             or person.local
             or person.kind != "human"
             or person.principal_id != self.subject

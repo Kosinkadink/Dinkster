@@ -84,17 +84,20 @@ across offline restarts; it never reconnects the revoked revision. Status shows
 never reached identity also remains pending rather than silently discarding an
 ambiguous credential. No new enrollment replaces an unresolved one.
 
-## Execution remains disabled
+## Development relay
 
-Directory status reports `execution:false`. There is no workflow route, relay,
-arbitrary HTTP forwarding, project upload, Library access or paid operation.
-These local development endpoints do not establish a second-network result.
+Directory status reports `execution:false`. Normal startup does not install the
+development relay. Enrollment alone never grants access to projects or jobs.
 
-The shared private-hop caller boundary uses an independently pinned entry key,
-the existing `Principal` and existing route capabilities. A listener configured
-with `forwarded_by` refuses missing or invalid caller assertions even over
-loopback; it never falls back to `LOCAL_PRINCIPAL`. Ordinary direct local use
-remains unchanged. This subset is not wired to a remote execution listener.
-Enabling execution still needs project-scoped admission, live permission
-rechecks through Home and engine transitions, and durable completed-run replay
-protection. Active-job deduplication alone is insufficient.
+An isolated test host can compose `DevelopmentHomeRuns` with an offline engine,
+a loopback Identity mailbox and explicit owner grants. Home polls outbound and
+checks the stored enrollment, consent revision, selected installation and
+project permissions. Replacing an enrollment or withdrawing consent invalidates
+the relay even before Identity acknowledges revocation.
+
+The signed-in Desktop bridge can list authorized projects and inspect a
+Home-selected root graph. It receives labels, positions and links only. It
+cannot open the original in an editor or run it. Separately, the native test
+client can submit an allowed local model graph and recover a lost admission
+response by looking up the same job key without repeating the submission.
+The mailbox is transient and does not provide a production transport.

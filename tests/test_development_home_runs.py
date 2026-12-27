@@ -28,6 +28,7 @@ from dinkster_supervisor.environment_stores import (
     register_installation,
 )
 from dinkster_supervisor.home import Home, OpenTarget, create_home_app
+from dinkster_supervisor.home_enrollment import EnrollmentBody
 from dinkster_supervisor.routes.home import SELECTED_WORKFLOW
 
 from dinkster.development_home_runs import DevelopmentHomeRuns
@@ -68,6 +69,14 @@ def _studios(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Pat
     return store, active, other
 
 
+async def _enroll(home: Home) -> dict[str, str]:
+    revision = home.remote_access.set_enabled(True).revision
+    assert revision
+    return await home.enrollment.prepare(
+        EnrollmentBody("http://127.0.0.1:1", "alice", "Studio", revision)
+    )
+
+
 @pytest.mark.parametrize(
     "engine_id", ["a" * 32, "b" * 32, "c" * 32], ids=["first", "historical", "second"]
 )
@@ -101,12 +110,7 @@ def test_inventory_uses_live_home_selection_and_project_grants(
                 relay = DevelopmentHomeRuns(
                     home,
                     str(listener.make_url("/")),
-                    {
-                        "subject": "alice",
-                        "identity": "http://127.0.0.1:1",
-                        "id": "home",
-                        "token": "test",
-                    },
+                    await _enroll(home),
                     authorize=lambda: person,
                     authorized_installations=lambda: allowed,
                     job_for_run=lambda _: None,
@@ -257,12 +261,7 @@ def test_owner_selected_original(
             relay = DevelopmentHomeRuns(
                 home,
                 "http://127.0.0.1:1",
-                {
-                    "subject": "alice",
-                    "identity": "http://127.0.0.1:1",
-                    "id": "fixture",
-                    "token": "fixture",
-                },
+                await _enroll(home),
                 authorize=lambda: person,
                 authorized_installations=lambda: frozenset(
                     {installation_id(first), installation_id(second)}
@@ -440,6 +439,12 @@ def test_owner_selected_original(
             token = reader.select(replace(chosen, record=new.id, revision=new.revision))
             with pytest.raises(PermissionError):
                 await read(handle, new.id)
+            assert await relay.resolve({"grant": "fixture", "handle": handle})
+            home.remote_access.set_enabled(False)
+            home.remote_access.set_enabled(True)
+            with pytest.raises(EndpointError) as withdrawn:
+                await relay.resolve({"grant": "fixture", "handle": handle})
+            assert withdrawn.value.status == 403
         await home.close()
 
     run_scenario(scenario())

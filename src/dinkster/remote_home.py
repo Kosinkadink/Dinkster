@@ -29,6 +29,7 @@ def main(argv: list[str] | None = None) -> int:
         services = resolve_services(
             os.environ.get("DINKSTER_SERVICES", "production"),
             identity_base=os.environ.get("DINKSTER_ACCOUNT_IDENTITY_BASE"),
+            machine_client_id=os.environ.get("DINKSTER_ACCOUNT_MACHINE_CLIENT_ID"),
             catalog_base=os.environ.get("DINKSTER_REMOTE_CATALOG_BASE"),
             gateway_base=os.environ.get("DINKSTER_REMOTE_GATEWAY_BASE"),
         )
