@@ -535,8 +535,12 @@ def test_remote_project_choices_follow_live_browser_home_and_uid(identity, tmp_p
             first, second = (home["handle"] for home in homes)
             assert first != second and PROJECT not in str(homes) and "/private" not in str(homes)
             assert homes[0]["inspectionProject"] == "film" and offer["record"] not in str(homes)
+            assert await (await request("checkInspection", handle=first)).json() == {
+                "current": True
+            }
             for change in ({"revision": 2}, {"record": "c" * 32}, {"generation": "reselected"}):
                 offer.update(change)
+                assert (await request("checkInspection", handle=second)).status == 409
                 assert (await request("inspectWorkflow", handle=first)).status == 409
                 homes = (await (await request("listHomes")).json())["homes"]
                 assert first != homes[0]["handle"]

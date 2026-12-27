@@ -184,11 +184,13 @@ class RemoteProjects:
         choice = self.choices.get(body.handle or "")
         if choice is None or choice.installation.startswith("offline:"):
             raise AccountError("Choose a live Home")
-        if body.operation == "inspectWorkflow" and choice.inspection:
+        if body.operation in ("inspectWorkflow", "checkInspection") and choice.inspection:
             pin = choice.inspection
             await self.homes(choice.enrollment)
             if self.choices.get(choice.handle) is not choice:
                 raise AccountError("Workflow changed")
+            if body.operation == "checkInspection":
+                return {"current": True}
             data = await asyncio.to_thread(
                 self.account.development_workflow,
                 choice.enrollment,
