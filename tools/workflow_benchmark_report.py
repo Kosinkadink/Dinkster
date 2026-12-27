@@ -785,6 +785,7 @@ def validate_workflow_report(report: dict[str, Any]) -> tuple[str, ...]:
         not isinstance(guard, dict)
         or guard.get("limits") != LIMITS
         or guard.get("stopped") is not None
+        or "ram_qualified_rolling" in guard
     ):
         problems.append("memory pressure guard stopped the run or ran other limits")
     if (
@@ -895,7 +896,10 @@ def validate_workflow_files(report: dict[str, Any], directory: Path) -> tuple[st
         count, rss, private, device_used = 0, 0, None, None
         system_summary: dict[str, Any] = {}
         first_system = None
-        guard = PressureGuard()
+        # Replayed under the rule the run recorded.
+        guard = PressureGuard(
+            (report["memory"].get("pressure_guard") or {}).get("ram_qualified_rolling", False)
+        )
         with local(report["memory"]["samples_file"]).open() as stream:
             for line in stream:
                 sample = json.loads(line)
@@ -912,7 +916,10 @@ def validate_workflow_files(report: dict[str, Any], directory: Path) -> tuple[st
                     )
                 if "pressure" in sample:
                     guard.observe(
-                        sample["monotonic_seconds"], sample["epoch_ns"], sample["pressure"]
+                        sample["monotonic_seconds"],
+                        sample["epoch_ns"],
+                        sample["pressure"],
+                        sample.get("system", {}).get("available_bytes"),
                     )
         memory = report["memory"]
         if (

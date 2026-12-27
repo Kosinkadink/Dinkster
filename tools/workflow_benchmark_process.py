@@ -448,6 +448,11 @@ class MemorySampler:
     private bytes, its share of the host commit charge. Every sample passes
     through the pressure guard; `check` raises once the guard has stopped the run,
     and a stop with a job outstanding halts the server from the sampling thread.
+
+    A guard's first stop is written beside the samples, with the sample that
+    caused it, before anything acts on it, so it outlasts a teardown that the
+    report does not. With `ram_qualified` the diagnostic rule governs the run and
+    the plain rule is followed too: its first stop is retained and stops nothing.
     """
 
     def __init__(
@@ -457,12 +462,17 @@ class MemorySampler:
         gpu_uuid: str | None,
         job_outstanding: Callable[[], bool],
         interval: float = 0.1,
+        *,
+        ram_qualified: bool = False,
     ):
         self.server, self.path, self.gpu_uuid, self.interval = server, path, gpu_uuid, interval
         self.job_outstanding = job_outstanding
         self.stopping, self.ready = threading.Event(), threading.Event()
         self.errors: list[str] = []
-        self.guard = PressureGuard()
+        self.guard = PressureGuard(ram_qualified)
+        self.plain = PressureGuard() if ram_qualified else None
+        self.stops = path.with_suffix(".stops.jsonl")
+        self.recorded: list[PressureGuard] = []
         self.state: dict[str, Any] = {
             "samples_file": path.name,
             "requested_interval_seconds": interval,
@@ -530,7 +540,12 @@ class MemorySampler:
                         "query_seconds": time.monotonic() - start,
                     }
                     output.write(json.dumps(row) + "\n")
-                    self.guard.observe(start, row["epoch_ns"], row["pressure"])
+                    self.guard.observe(
+                        start, row["epoch_ns"], row["pressure"], system["available_bytes"]
+                    )
+                    if self.plain is not None:
+                        self.plain.observe(start, row["epoch_ns"], row["pressure"])
+                    self._record_stops(row)
                     if self.guard.stopped is not None and self.job_outstanding():
                         # The caller may be waiting on a server too starved to answer.
                         self.server.halt(0)
@@ -561,6 +576,26 @@ class MemorySampler:
         finally:
             self.ready.set()
 
+    def _record_stops(self, row: dict[str, Any]) -> None:
+        """Append each guard's first stop, as its state then and the sample that caused it."""
+        for guard in (self.plain, self.guard):
+            if guard is None or guard.stopped is None or guard in self.recorded:
+                continue
+            self.recorded.append(guard)
+            record = {
+                "applied": guard is self.guard,
+                "job_outstanding": self.job_outstanding(),
+                "rolling_pages_out": guard.rolling,
+                "guard": guard.summary(),
+                "sample": row,
+            }
+            try:
+                with self.stops.open("a") as output:
+                    output.write(json.dumps(record) + "\n")
+            except OSError as error:
+                # The stop still takes effect; the run fails on the missing record.
+                self.errors.append(f"pressure stop record: {type(error).__name__}: {error}")
+
     def start(self) -> None:
         self.thread.start()
         if not self.ready.wait(5) or self.errors or not self.state["count"]:
@@ -585,8 +620,14 @@ class MemorySampler:
         self.stopping.set()
         if self.thread.ident is not None:
             self.thread.join(5)
+        diagnostic: dict[str, Any] = {}
+        if self.plain is not None:
+            diagnostic["plain_pressure_guard"] = self.plain.summary()
+        if self.stops.is_file():
+            diagnostic["pressure_stops_file"] = self.stops.name
         return {
             **self.state,
+            **diagnostic,
             "pressure_guard": self.guard.summary(),
             "errors": list(self.errors),
             "cleanup_verified": not self.thread.is_alive(),
