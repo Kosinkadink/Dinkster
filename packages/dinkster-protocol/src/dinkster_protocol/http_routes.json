@@ -930,6 +930,22 @@
       "bodyLimit": null
     },
     {
+      "listener": "supervisor",
+      "area": "developmentHome",
+      "name": "selectedWorkflow",
+      "method": "POST",
+      "path": "/supervisor/development/selected-workflow",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "loopback",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
       "listener": "engine",
       "area": "execution",
       "name": "cancel",

@@ -17,6 +17,30 @@ from aiohttp import web
 from dinkster_store.http_endpoints import Routes
 
 routes = Routes("home")
+development_routes = Routes("developmentHome", error_headers={"Cache-Control": "no-store"})
+SELECTED_WORKFLOW = "/supervisor/development/selected-workflow"
+
+
+@dataclass(frozen=True)
+class WorkflowRead:
+    handle: str
+    record: str
+
+
+WorkflowReader = Callable[[web.Request, WorkflowRead], Awaitable[bytes]]
+WORKFLOW_READER_KEY: web.AppKey[WorkflowReader] = web.AppKey("development_workflow_reader")
+
+
+@development_routes.post(
+    SELECTED_WORKFLOW, audience={"operator"}, capability="loopback", body=WorkflowRead, strict=True
+)
+async def selected_workflow(request: web.Request, *, body: WorkflowRead) -> web.Response:
+    data = await request.app[WORKFLOW_READER_KEY](request, body)
+    return web.Response(
+        body=data,
+        content_type="application/x-dinkster-workflow+json",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 def _non_empty(name: str, value: str) -> None:

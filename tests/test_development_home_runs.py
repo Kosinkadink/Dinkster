@@ -3,10 +3,12 @@
 import asyncio
 import json
 import threading
-from dataclasses import dataclass, replace
+from contextlib import AsyncExitStack
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
+import aiohttp
 import pytest
 from aiohttp.test_utils import TestServer
 from dinkster_assets import AssetVault, LibraryStore, digest_bytes
@@ -16,7 +18,6 @@ from dinkster_server import Principal, create_app
 from dinkster_server.projects import add_project_routes
 from dinkster_store.http_endpoints import EndpointError
 from dinkster_supervisor import home_workflows
-from dinkster_supervisor.environment_state import library_root
 from dinkster_supervisor.environment_stores import (
     installation_environment_ids,
     installation_id,
@@ -25,8 +26,14 @@ from dinkster_supervisor.environment_stores import (
     register_installation,
 )
 from dinkster_supervisor.home import Home, OpenTarget, create_home_app
+from dinkster_supervisor.routes.home import SELECTED_WORKFLOW
 
 from dinkster.development_home_runs import DevelopmentHomeRuns
+from dinkster.development_home_workflow import (
+    DevelopmentWorkflow,
+    OwnerSelection,
+    read_selected_workflow,
+)
 from tests.async_scenarios import run_scenario
 from tests.platform_support import symlink_or_skip
 from tests.test_history import SCHEMAS, make_engine
@@ -83,6 +90,11 @@ def test_inventory_uses_live_home_selection_and_project_grants(
             scope = "project:" + project["uid"]
             person = Principal("alice", {scope: frozenset({"assets:read", "jobs:submit"})})
             async with TestServer(create_home_app(home, frontend=None)) as listener:
+                async with aiohttp.ClientSession() as client:
+                    async with client.post(
+                        listener.make_url(SELECTED_WORKFLOW), json={}
+                    ) as response:
+                        assert response.status == 404
                 relay = DevelopmentHomeRuns(
                     home,
                     str(listener.make_url("/")),
@@ -183,18 +195,6 @@ def test_inventory_uses_live_home_selection_and_project_grants(
     run_scenario(scenario())
 
 
-@dataclass(frozen=True)
-class _OwnerSelection:
-    account: str
-    home: str
-    installation: str
-    project: str
-    uid: str
-    record: str
-    revision: int
-    digest: str
-
-
 @pytest.mark.parametrize("studio", [0, 1], ids=["first", "second"])
 def test_owner_selected_original(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, studio: int
@@ -218,7 +218,8 @@ def test_owner_selected_original(
         home = Home(installations=lambda: frozenset(installation_roots(store)), stop=lambda _: None)
         home.target = OpenTarget(selected, "main")
         home.link.state = "ready"
-        with LibraryClient(root) as library:
+        async with AsyncExitStack() as stack:
+            library = stack.enter_context(LibraryClient(root))
             project = cast(dict, library.call("projects.register", id="film")["project"])
             sibling = cast(dict, library.call("projects.register", id="other")["project"])
             grants = {
@@ -256,7 +257,8 @@ def test_owner_selected_original(
                 )
                 for name in ("film", "other")
             )
-            chosen = _OwnerSelection(
+            handle = str(current["handle"])
+            chosen = OwnerSelection(
                 "alice",
                 home.home_id,
                 installation_id(selected),
@@ -265,61 +267,41 @@ def test_owner_selected_original(
                 saved.id,
                 saved.revision,
                 saved.digest,
+                "fixture",
+                handle,
             )
-            consent: _OwnerSelection | None = None
+            reader = DevelopmentWorkflow(relay, library)
+            listener = await stack.enter_async_context(
+                TestServer(create_home_app(home, frontend=None, development_workflow=reader.answer))
+            )
+            origin = str(listener.make_url("/"))
+            token = relay.bearer
 
-            # Only this disposable Home holds a selection. The reader cannot supply a scope,
-            # path, digest, project, or permission, and no operation is installed on a listener.
-            async def read(handle: object, identifier: str) -> bytes:
-                permit = consent
-                if permit is None or identifier != permit.record:
-                    raise PermissionError
+            async def read(handle: str, identifier: str) -> bytes:
+                return await read_selected_workflow(origin, token, handle, identifier)
 
-                async def check() -> None:
-                    await relay.resolve({"grant": "fixture", "handle": handle})
-                    principal = relay.principal()
-                    if (
-                        consent is not permit
-                        or principal.principal_id != permit.account
-                        or home.home_id != permit.home
-                        or installation_id(relay.target.root) != permit.installation
-                        or Path(library_root(relay.target.root)) != root
-                        or not principal.allows_in("project:" + permit.uid, "assets:read")
-                    ):
-                        raise PermissionError
-                    owner = library.call("projects.get", id=permit.project)["project"]
-                    row = library.call("records.get", scope="local", id=permit.record)["record"]
-                    if (
-                        not isinstance(owner, dict)
-                        or owner.get("deleted")
-                        or owner.get("uid") != permit.uid
-                        or not isinstance(row, dict)
-                        or row.get("project") != permit.project
-                        or row.get("mediaType") != WORKFLOW_MEDIA_TYPE
-                        or row.get("revision") != permit.revision
-                        or row.get("digest") != permit.digest
-                        or not records.has_asset_grant("local", permit.digest)
-                    ):
-                        raise PermissionError
-
-                await check()
-                result = await asyncio.to_thread(home_workflows._document, root, permit.digest)
-                await check()
-                return result
-
-            handle = current["handle"]
             before = library.call("changes")
             files = set(tmp_path.rglob("*"))
             with pytest.raises(PermissionError):
                 await read(handle, saved.id)
-            consent = chosen
+            issued = reader.select(chosen)
+            with pytest.raises(PermissionError):
+                await read(handle, saved.id)
+            token = issued
             assert await read(handle, saved.id) == document
+            async with aiohttp.ClientSession() as client:
+                async with client.post(
+                    listener.make_url(SELECTED_WORKFLOW),
+                    headers={"Authorization": "Bearer " + token},
+                    json={"handle": handle, "record": saved.id, "digest": digest_bytes(media)},
+                ) as response:
+                    assert response.status == 400
             person = Principal("alice", {"project:" + sibling["uid"]: frozenset({"assets:read"})})
             with pytest.raises(PermissionError):
                 await read(handle, saved.id)
             person = Principal("alice", grants)
-            with pytest.raises(EndpointError):
-                await read(other["handle"], saved.id)
+            with pytest.raises(PermissionError):
+                await read(str(other["handle"]), saved.id)
             for substitute in (private.id, digest_bytes(media), saved.digest):
                 with pytest.raises(PermissionError):
                     await read(handle, substitute)
@@ -330,7 +312,7 @@ def test_owner_selected_original(
                 replace(chosen, record=private.id),
                 replace(chosen, digest=digest_bytes(media)),
             ):
-                consent = wrong
+                token = reader.select(wrong)
                 with pytest.raises(PermissionError):
                     await read(handle, wrong.record)
 
@@ -344,26 +326,36 @@ def test_owner_selected_original(
                 return result
 
             monkeypatch.setattr(home_workflows, "_document", paused)
-            consent = chosen
-            pending = asyncio.create_task(read(handle, saved.id))
-            try:
-                assert await asyncio.to_thread(loaded.wait, 5)
-                consent = None
-            finally:
-                release.set()
-            with pytest.raises(PermissionError):
-                await pending
+            token = reader.select(chosen)
+            for revoke in ("account", "selection"):
+                loaded.clear()
+                release.clear()
+                pending = asyncio.create_task(read(handle, saved.id))
+                try:
+                    assert await asyncio.to_thread(loaded.wait, 5)
+                    if revoke == "account":
+                        person = Principal("bob", grants)
+                    else:
+                        reader.select(None)
+                finally:
+                    release.set()
+                with pytest.raises(PermissionError):
+                    await pending
+                person = Principal("alice", grants)
             assert library.call("changes") == before
             assert set(tmp_path.rglob("*")) == files
-            consent = chosen
+            refreshed = reader.select(chosen)
+            with pytest.raises(PermissionError):
+                await read(handle, saved.id)
+            token = refreshed
+            assert await read(handle, saved.id) == document
             # Substitute another valid document under the original digest, without changing
             # the record. The verified Home reader must reject it before returning bytes.
             blob = vault.resolve(saved.digest)
             assert blob is not None
             blob.write_bytes(document.replace(selected.name.encode(), b"substitute"))
-            with pytest.raises(EndpointError) as corrupted:
+            with pytest.raises(PermissionError):
                 await read(handle, saved.id)
-            assert corrupted.value.status == 409
             blob.write_bytes(document)
             library.call(
                 "records.patch",
@@ -383,7 +375,7 @@ def test_owner_selected_original(
             new = records.create(
                 "local", "Saved", saved.digest, WORKFLOW_MEDIA_TYPE, project="film"
             )
-            consent = replace(chosen, record=new.id, revision=new.revision)
+            token = reader.select(replace(chosen, record=new.id, revision=new.revision))
             with pytest.raises(PermissionError):
                 await read(handle, new.id)
         await home.close()
