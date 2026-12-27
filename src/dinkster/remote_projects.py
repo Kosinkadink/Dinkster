@@ -12,6 +12,7 @@ from uuid import UUID
 from dinkster_server.routes.identity import RemoteProjectsBody
 
 from .account import AccountError, AccountSession
+from .development_home_runs import relay_origin, run_fingerprint
 from .workflow_overview import OVERVIEW_FORMAT
 
 
@@ -24,6 +25,7 @@ class _Inspection:
     generation: str
     run: str | None
     name: str | None
+    fingerprint: str | None
 
 
 @dataclass
@@ -80,6 +82,8 @@ class RemoteProjects:
                 inventory = await asyncio.to_thread(self.account.homes)
                 for home in _rows(inventory.get("homes")):
                     self.current()
+                    if "sharedWith" in home:
+                        continue
                     if home.get("subject") != self.subject:
                         raise AccountError("Different Home owner")
                     enrollment = UUID(_text(home.get("id")))
@@ -118,6 +122,7 @@ class RemoteProjects:
                                 not isinstance(version, int)
                                 or isinstance(version, bool)
                                 or version < 1
+                                or version > 2**53 - 1
                             ):
                                 raise AccountError("Invalid workflow revision")
                             inspection = _Inspection(
@@ -128,6 +133,7 @@ class RemoteProjects:
                                 _text(offer.get("generation")),
                                 _text(offer["runHandle"]) if "runHandle" in offer else None,
                                 _text(offer["projectName"]) if "projectName" in offer else None,
+                                _text(offer["runFingerprint"]) if "runHandle" in offer else None,
                             )
                         binding = (
                             enrollment,
@@ -184,6 +190,8 @@ class RemoteProjects:
             if body.operation == "submit":
                 if not body.graph or not isinstance(body.graph.value, dict) or not body.targets:
                     raise AccountError("Missing graph or targets")
+                if run_fingerprint(body.graph.value, body.targets) != pin.fingerprint:
+                    raise AccountError("The saved workflow does not match this run")
                 environment = await asyncio.to_thread(
                     self.account.development_home_request,
                     choice.enrollment,
@@ -208,8 +216,8 @@ class RemoteProjects:
                     expectedProjectUid=pin.uid,
                     expectedEnvironmentId=_text(dest.get("environmentId")),
                     destination=dest,
-                    graph=body.graph.value,
-                    targets=body.targets,
+                    record=pin.record,
+                    revision=pin.revision,
                 )
             result = await asyncio.to_thread(
                 self.account.development_home_request,
@@ -233,9 +241,7 @@ class RemoteProjects:
         return {"items": items}
 
     async def request(self, body: RemoteProjectsBody) -> dict[str, object]:
-        from .development_home_runs import loopback_origin
-
-        loopback_origin(self.account.services.identity_base)
+        relay_origin(self.account.services.identity_base)
         if body.operation in ("listDestinations", "submit", "lookup"):
             return await self.run(body)
         if body.operation == "listHomes":

@@ -301,9 +301,9 @@ class AccountSession:
         expected_session: str | None = None,
     ) -> dict[str, object]:
         """Use only the selected Home's read and guarded submission routes."""
-        from .development_home_runs import JOB_PATH, PROJECT_RUNS, loopback_origin
+        from .development_home_runs import JOB_PATH, PROJECT_RUNS, relay_origin
 
-        loopback_origin(self.services.identity_base)
+        relay_origin(self.services.identity_base)
         discovering = path == "/api/environment" and document is None
         if discovering:
             if not project or not expected_project_uid:
@@ -344,7 +344,7 @@ class AccountSession:
             token = self._oauth(state)
         # Sign-out must not wait for a Home to answer.
         result = self._request(
-            f"/development/homes/{enrollment}{path}", token=token, document=document, timeout=30
+            f"/homes/{enrollment}{path}", token=token, document=document, timeout=30
         )
         if not self.matches_session(session):
             raise AccountError("The signed-in account changed")
@@ -370,10 +370,10 @@ class AccountSession:
         from cryptography.exceptions import InvalidTag
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-        from .development_home_runs import WORKFLOW_READ, loopback_origin
+        from .development_home_runs import WORKFLOW_READ, relay_origin
         from .workflow_overview import MAX_OVERVIEW, decode_overview
 
-        loopback_origin(self.services.identity_base)
+        relay_origin(self.services.identity_base)
         if self.authenticated_identity() != (session, subject):
             raise AccountError("Account changed")
         with hold_lock(self.lock_path, timeout=20):
@@ -381,7 +381,7 @@ class AccountSession:
             if _text(state, "session_id") != session:
                 raise AccountError("Account changed")
             token = self._oauth(state)
-        path = f"/development/homes/{enrollment}{WORKFLOW_READ}"
+        path = f"/homes/{enrollment}{WORKFLOW_READ}"
         request = {
             "handle": handle,
             "project": project,
