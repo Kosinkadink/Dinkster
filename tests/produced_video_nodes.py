@@ -8,13 +8,37 @@ from typing import Any, cast
 
 import av
 import numpy as np
-from dinkster_api.v1 import AUDIO_TYPE, VIDEO_TYPE, Node, NodeSchema, Output, TypeExpr
-from dinkster_assets import register_video_value_type, resolver_from_env
+from dinkster_api.v1 import ASSET_TYPE, AUDIO_TYPE, VIDEO_TYPE, Node, NodeSchema, Output, TypeExpr
+from dinkster_assets import AssetRef, digest_bytes, register_asset_type, register_video_value_type
+from dinkster_assets.declared import produced_output_scratch, resolver_from_env
 from dinkster_values import TypeRegistry, video_from_source
 
 
 def register_types(registry: TypeRegistry) -> None:
     register_video_value_type(registry, VIDEO_TYPE, resolver_from_env())
+    register_asset_type(registry, resolver_from_env())
+
+
+class ProduceAsset(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema(
+            node_type="vproducer.asset",
+            display_name="Produce asset",
+            category="test",
+            body=(Output("asset", TypeExpr.concrete(ASSET_TYPE)),),
+        )
+
+    @classmethod
+    def execute(cls) -> Mapping[str, object]:
+        vault = produced_output_scratch()
+        assert vault is not None
+        data = bytes(range(251)) * 1200
+        digest = digest_bytes(data)
+        with vault.writer(digest) as writer:
+            writer.write(data)
+            writer.commit()
+        return cls.outputs(asset=AssetRef(digest, "produced.bin", len(data), resolver=vault))
 
 
 class ProduceVideo(Node):
@@ -65,4 +89,4 @@ class ProduceAudio(Node):
         return cls.outputs(audio={"waveform": pcm, "sample_rate": 8000})
 
 
-NODES = (ProduceVideo,)
+NODES = (ProduceVideo, ProduceAsset)
