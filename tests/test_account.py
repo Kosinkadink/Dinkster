@@ -88,6 +88,9 @@ def identity():
             observed["requests"].append((self.path, self.headers.get("Authorization")))
             assert not self.headers.get("Cookie")
             assert self.headers.get("Authorization") in {"Bearer oauth-first", "Bearer oauth-next"}
+            if self.path == "/homes" or self.path.startswith("/development/homes/"):
+                self.reply(observed["remote"](self.path))
+                return
             if observed["redirect"]:
                 self.send_response(302)
                 self.send_header("Location", observed["base"] + "/not-allowed")
@@ -455,6 +458,110 @@ def _signed_in(identity: dict, tmp_path: Path) -> AccountSession:
     for thread in callbacks:
         thread.join(timeout=5)
     return session
+
+
+def test_remote_project_choices_follow_live_browser_home_and_uid(identity, tmp_path):
+    session = AccountSession(
+        resolve_services(identity_base=identity["base"], catalog_base=identity["base"]),
+        home=tmp_path,
+    )
+    app = web.Application()
+    install_auth(app)
+    add_account_routes(app, session)
+    endpoint = "/api/account/remote-projects"
+    started, release = threading.Event(), threading.Event()
+    release.set()
+    uid, revision = "original", "read-1"
+    enrollments = [PROJECT, "00000000-0000-0000-0000-000000000002"]
+
+    def remote(path):
+        if path == "/homes":
+            return {
+                "homes": [
+                    {"id": key, "subject": "account-id", "name": "Studio", "online": True}
+                    for key in enrollments
+                ]
+            }
+        if path.endswith("/supervisor/status"):
+            return {
+                "readRevision": revision,
+                "installations": [
+                    {"handle": "a" * 64, "name": "Desk", "selected": True, "root": "/private"}
+                ],
+            }
+        query = parse_qs(urlsplit(path).query)
+        assert urlsplit(path).path == f"/development/homes/{PROJECT}/api/projects"
+        assert query["handle"] == ["a" * 64]
+        started.set()
+        assert release.wait(10)
+        if "cursor" not in query:
+            return {"items": [{"id": "art", "uid": "first", "name": "Art"}], "cursor": "art"}
+        assert query["cursor"] == ["art"]
+        return {
+            "items": [{"id": "film", "uid": uid, "name": "Film", "extensions": ["private"]}],
+            "cursor": None,
+        }
+
+    identity["remote"] = remote
+
+    async def scenario():
+        nonlocal uid, revision
+        async with TestClient(TestServer(app)) as client:
+
+            async def request(operation, **fields):
+                return await client.post(endpoint, json={"operation": operation, **fields})
+
+            async def login():
+                response = await client.post("/api/account/sign-in", json={})
+                opener, threads = browser(identity)
+                opener((await response.json())["authorizationUrl"])
+                await asyncio.to_thread(threads[0].join, 5)
+                async with asyncio.timeout(5):
+                    while not (await (await client.get("/api/account")).json())["signedIn"]:
+                        await asyncio.sleep(0.01)
+
+            assert (await request("listHomes")).status == 403
+            await login()
+            homes = (await (await request("listHomes")).json())["homes"]
+            first, second = (home["handle"] for home in homes)
+            assert first != second and PROJECT not in str(homes) and "/private" not in str(homes)
+            page = await (await request("listProjects", handle=first)).json()
+            cursor = page["cursor"]
+            assert cursor and cursor != "art"
+            assert (await request("listProjects", handle=second, cursor=cursor)).status == 409
+            page = await (await request("listProjects", handle=first, cursor=cursor)).json()
+            assert page == {"items": [{"id": "film", "uid": uid, "name": "Film"}], "cursor": None}
+            selection = {"handle": first, "id": "film", "uid": uid}
+            assert await (await request("openOriginal", **selection)).json() == {
+                "status": "unavailable"
+            }
+            uid = "replacement"
+            assert (await request("openOriginal", **selection)).status == 409
+            for change in ("grant", "home", "sign-out"):
+                started.clear()
+                release.clear()
+                pending = asyncio.create_task(request("listProjects", handle=first))
+                try:
+                    assert await asyncio.to_thread(started.wait, 5)
+                    if change == "grant":
+                        revision = "read-2"
+                    elif change == "home":
+                        enrollments.remove(PROJECT)
+                        remaining = (await (await request("listHomes")).json())["homes"]
+                        assert len(remaining) == 1
+                        enrollments.insert(0, PROJECT)
+                    else:
+                        assert (await client.post("/api/account/sign-out", json={})).status == 200
+                finally:
+                    release.set()
+                assert (await pending).status in {403, 409}
+                if change == "sign-out":
+                    await login()
+                assert (await request("listProjects", handle=first)).status == 409
+                first = (await (await request("listHomes")).json())["homes"][0]["handle"]
+                assert (await request("listProjects", handle=first, cursor=cursor)).status == 409
+
+    run_scenario(scenario())
 
 
 def test_sign_out_revokes_the_session_at_identity(identity, tmp_path):

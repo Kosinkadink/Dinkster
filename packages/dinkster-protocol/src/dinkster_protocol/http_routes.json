@@ -1979,6 +1979,22 @@
     {
       "listener": "engine",
       "area": "identity",
+      "name": "remoteProjects",
+      "method": "POST",
+      "path": "/api/account/remote-projects",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:read",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "identity",
       "name": "revokeDelegation",
       "method": "DELETE",
       "path": "/api/auth/delegations/{delegationId}",
