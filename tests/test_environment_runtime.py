@@ -2108,8 +2108,8 @@ def test_start_status_idempotence_and_stop(
         token = persisted["shutdownToken"]
         supervisor = psutil.Process(supervisor_pid)
         for process in (supervisor, *supervisor.children(recursive=True)):
-            assert token not in "\0".join(process.cmdline())
-            assert token not in json.dumps(process.environ())
+            assert all(token not in argument for argument in process.cmdline())
+            assert all(token not in value for value in process.environ().values())
         assert token not in (tmp_path / "runtime/1/main.log").read_text()
         for headers in (
             {},
