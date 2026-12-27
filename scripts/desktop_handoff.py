@@ -198,7 +198,7 @@ def verify_upload(policy: dict) -> None:
         or run["id"] != run_id
         or run["path"] != PREPARE
         or run["event"] != "workflow_dispatch"
-        or run["head_branch"] != tag
+        or run["head_branch"] != "main"
         or any(
             row["run_attempt"] != attempt
             or row["head_sha"] != source

@@ -40,10 +40,12 @@ delete reservations. Each file is one JSON object:
   `minimumDesktop`, optional `maximumDesktopExclusive`, `notes`, `windowsSubject`,
   `appleTeam` and `approvedArchives` (three installer names mapped to SHA256s).
 - `prepare`: the approved Desktop handoff pin with `workflow`
-  (`.github/workflows/publish-desktop.yml`), `workflowCommit` (tagged source),
+  (`.github/workflows/publish-desktop.yml`), `workflowCommit` (Desktop main SHA),
   `runId`, `runAttempt`, `jobId` (numeric `sign` job), `artifactId`,
   `artifactSha256` (raw `desktop-release-assets` ZIP) and `recordSha256`
-  (canonical ten-file `prepare.json`). Review the job and record independently.
+  (canonical ten-file `prepare.json`). Dispatch from protected Desktop `main`
+  with the existing tag as `release_tag`, never from the tag. The dispatch SHA
+  and the tag must both match `sourceCommit`. Review the job and record independently.
 - `previous`: for the first issuance only, approve `{"tag":"desktop-v0.2.9","release":0}`
   for Stable or `{"tag":"desktop-v0.2.5-rc.2","release":0}` for RC. The unsigned
   baseline must still be current and the channel must have no published offers.
