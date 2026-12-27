@@ -18,12 +18,21 @@ from aiohttp.test_utils import TestServer
 from dinkster_assets import digest_bytes
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine
-from dinkster_graph import Graph, GraphNode
+from dinkster_graph import Graph, GraphNode, Link
 from dinkster_protocol import Invocation
-from dinkster_schema import Node, NodeSchema, Output, TypeExpr, build_node_types, build_schemas
+from dinkster_schema import (
+    Input,
+    Node,
+    NodeSchema,
+    Output,
+    TypeExpr,
+    build_node_types,
+    build_schemas,
+)
 from dinkster_server.journal import JournalStore
+from dinkster_server.partner_runs import partner_call_plan
 from dinkster_server.queue import Job, JobQueue
-from dinkster_values import TypeRegistry, register_core_types
+from dinkster_values import CORE_STRING, TypeRegistry, register_core_types
 from dinkster_workers import InProcessWorker
 
 from dinkster.account import AccountError
@@ -32,6 +41,71 @@ from dinkster.partner_run import PartnerRuns, _PartnerRun
 from dinkster.pending_run import PendingRunActions, PendingRunContext, PendingRunRequest
 from dinkster.services import Services
 from tests.async_scenarios import run_scenario
+
+
+@pytest.mark.parametrize(
+    ("node_type", "default_resolution", "selected_resolution"),
+    [
+        ("dinkster.remote.nanobanana3.image", "1K", "2K"),
+        ("dinkster.remote.kling45.video", "480p", "1080p"),
+        ("dinkster.remote.seedance26.video", "720p", "4K"),
+    ],
+)
+def test_paid_generation_admission_pins_resolution_and_refuses_executed_selectors(
+    node_type: str, default_resolution: str, selected_resolution: str
+) -> None:
+    text = TypeExpr.concrete(CORE_STRING)
+    schema = NodeSchema(
+        node_type,
+        version=1,
+        body=(
+            Input("resolution", text, default=default_resolution, required=False),
+            Output("video", text),
+        ),
+        io_bound=True,
+        idempotent=False,
+    )
+    source = NodeSchema("test.resolution", body=(Output("value", text),))
+    schemas = {schema.node_type: schema, source.node_type: source}
+    graph = Graph({"video": GraphNode(schema.node_type, {"resolution": selected_resolution})})
+    plan = partner_call_plan(graph, ["video"], schemas)
+    assert plan == {
+        "calls": [
+            {
+                "id": hashlib.sha256(b"video").hexdigest(),
+                "path": "video",
+                "nodeType": schema.node_type,
+                "schemaVersion": 1,
+                "inputs": {"resolution": selected_resolution},
+                "providedInputs": {},
+                "maxInvocations": 1,
+            }
+        ],
+        "problems": [],
+    }
+    default = partner_call_plan(Graph({"video": GraphNode(schema.node_type)}), ["video"], schemas)
+    assert cast(list[dict[str, object]], default["calls"])[0]["inputs"] == {
+        "resolution": default_resolution
+    }
+    graph = Graph(
+        {
+            "resolution": GraphNode(source.node_type),
+            "video": GraphNode(schema.node_type, {"resolution": Link("resolution", "value")}),
+        }
+    )
+    assert partner_call_plan(graph, ["video"], schemas) == {
+        "calls": [],
+        "problems": [
+            {"code": "partner-executed-selector", "nodeId": "video", "inputId": "resolution"}
+        ],
+    }
+    unknown = NodeSchema("dinkster.remote.unknown", body=(Output("value", text),))
+    assert partner_call_plan(
+        Graph({"other": GraphNode(unknown.node_type)}), ["other"], {unknown.node_type: unknown}
+    ) == {
+        "calls": [],
+        "problems": [{"code": "partner-unsupported-operation", "nodeId": "other", "inputId": ""}],
+    }
 
 
 def test_partner_media_is_private_and_reads_only_owned_verified_bytes() -> None:

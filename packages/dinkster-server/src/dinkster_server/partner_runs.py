@@ -27,6 +27,9 @@ class PartnerRunService(Protocol):
 
 _SELECTORS = {
     "dinkster.remote.nanobanana.image": ("model",),
+    "dinkster.remote.nanobanana3.image": ("resolution",),
+    "dinkster.remote.kling45.video": ("resolution",),
+    "dinkster.remote.seedance26.video": ("resolution",),
     "dinkster.remote.seedance.video": ("model", "task_type", "draft", "draft_job_id"),
     "dinkster.remote.seedance.asset_group": (),
     "dinkster.remote.seedance.image_asset": (),
