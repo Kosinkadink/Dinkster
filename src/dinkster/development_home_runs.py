@@ -20,12 +20,11 @@ from dinkster_graph import graph_to_wire
 from dinkster_server.auth import Principal
 from dinkster_server.queue import Job
 from dinkster_store.http_endpoints import EndpointError
-from dinkster_supervisor.environment_state import read_current, read_environment_identity
-from dinkster_supervisor.environment_stores import installation_id, installation_name
-from dinkster_supervisor.home import Home, OpenTarget
-from dinkster_supervisor.home_enrollment import HomeEnrollment
 
 if TYPE_CHECKING:
+    from dinkster_supervisor.home import Home, OpenTarget
+    from dinkster_supervisor.home_enrollment import HomeEnrollment
+
     from .development_home_workflow import DevelopmentWorkflow
 
 WORKFLOW_READ = "/api/selected-workflow"
@@ -124,6 +123,9 @@ class DevelopmentHomeRuns:
         self.operations: dict[tuple[str, str], Submission] = {}
 
     def inventory(self, roots: frozenset[Path], grant: str) -> list[dict[str, object]]:
+        from dinkster_supervisor.environment_state import read_current, read_environment_identity
+        from dinkster_supervisor.environment_stores import installation_id, installation_name
+
         allowed = self.authorized_installations()
         rows: list[dict[str, object]] = []
         seen: set[str] = set()
