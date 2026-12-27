@@ -557,6 +557,10 @@ class RemoteProjectsBody:
     cursor: str | None = None
     id: str | None = None
     uid: str | None = None
+    clientId: str | None = None
+    jobId: str | None = None
+    graph: JsonBody | None = None
+    targets: list[str] | None = None
 
 
 @dataclass(frozen=True)

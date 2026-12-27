@@ -96,8 +96,18 @@ project permissions. Replacing an enrollment or withdrawing consent invalidates
 the relay even before Identity acknowledges revocation.
 
 The signed-in Desktop bridge can list authorized projects and inspect a
-Home-selected root graph. It receives labels, positions and links only. It
-cannot open the original in an editor or run it. Separately, the native test
-client can submit an allowed local model graph and recover a lost admission
-response by looking up the same job key without repeating the submission.
+Home-selected root graph. Inspection receives labels, positions and links only.
+It never grants execution or opens the original in an editor.
+
+For execution the Home operator must separately call `DevelopmentWorkflow.select_run`
+with the verified grant, local record ID, ordered targets and a Home-local v1
+auth file. The enrolled human needs `assets:read`, `jobs:read` and `jobs:submit`
+on the exact project UID. Use a dedicated offline engine with secret execution
+disabled. The host must pin `offline_nodes` to trusted local implementations.
+Home accepts only plain root nodes with scalar inputs and direct links matching
+the saved record. Subgraphs, custom lowering and additional node fields are
+unsupported. Admission and dispatch both check the live selection and grants.
+
+Desktop uses a separate opaque run choice, receives only job keys and state,
+and can look up a lost admission response without repeating the submission.
 The mailbox is transient and does not provide a production transport.

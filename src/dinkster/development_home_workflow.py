@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import secrets
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 import aiohttp
 from aiohttp import web
@@ -16,7 +18,7 @@ from dinkster_library import LibraryClient, LibraryError
 from dinkster_library._helper_locks import database_identity
 from dinkster_library._workflows import WORKFLOW_MEDIA_TYPE
 from dinkster_library.client import MAX_MESSAGE
-from dinkster_server.auth import Principal
+from dinkster_server.auth import Principal, load_authenticator
 from dinkster_store.http_endpoints import EndpointError
 from dinkster_supervisor import home_workflows
 from dinkster_supervisor.environment_state import library_root
@@ -50,14 +52,103 @@ class DevelopmentWorkflow:
         self._database = database_identity(self.root)[:2]
         self._binding: tuple[OwnerSelection | None, str] = (None, "")
         self._pending: tuple[str, bytes, float, Principal] | None = None
+        self._execution: tuple[str, Path, tuple[str, ...]] | None = None
+        relay.workflow = self
 
     def select(self, selection: OwnerSelection | None) -> str:
         """Host only. Replacing or withdrawing consent retires even pending reads."""
         token = secrets.token_hex(32) if selection else ""
         self._pending = None
+        self._execution = None
         self._binding = (selection, token)
         self._generation = secrets.token_hex(32)
         return token
+
+    async def select_run(
+        self, grant: str, record: str, targets: tuple[str, ...], acl: Path
+    ) -> None:
+        """Only the Home operator chooses the local record, targets and grant file."""
+        self.select(None)
+        binding = self._binding
+        rows = await self.relay.resolve({"grant": grant, "read": "/supervisor/status"})
+        (active,) = (r for r in rows if r["selected"])
+        row = cast(dict, self.library.call("records.get", scope="local", id=record)["record"])
+        project = cast(dict, self.library.call("projects.get", id=row["project"])["project"])
+        selection = OwnerSelection(
+            self.relay.subject,
+            self.relay.home.home_id,
+            installation_id(self.relay.target.root),
+            row["project"],
+            project["uid"],
+            record,
+            row["revision"],
+            row["digest"],
+            grant,
+            str(active["handle"]),
+        )
+        if self._binding is not binding or not self._matches(selection):
+            raise ValueError("Home selection changed")
+        expected = _plain_graph(
+            home_workflows._document(self.root, selection.digest), self.relay.offline_nodes
+        )
+        if not 1 <= len(targets) <= 16 or not set(targets) <= expected["nodes"].keys():
+            raise ValueError("Invalid saved workflow targets")
+        if not self._allowed(selection, acl):
+            raise PermissionError("Home execution not authorized")
+        self.select(selection)
+        self._execution = (secrets.token_hex(32), acl, targets)
+
+    def _allowed(self, selection: OwnerSelection, acl: Path) -> bool:
+        owner = load_authenticator(acl).principal(selection.account)
+        scope = "project:" + selection.uid
+        return bool(
+            owner
+            and owner.kind == "human"
+            and all(
+                owner.allows_in(scope, action) and self.relay.principal().allows_in(scope, action)
+                for action in ("assets:read", "jobs:read", "jobs:submit")
+            )
+        )
+
+    async def authorize_run(self, proof: dict[str, object]) -> None:
+        binding = self._binding
+        permit, token = binding
+        denied = EndpointError(403, "workflow-unavailable", "Workflow unavailable")
+        if (
+            not permit
+            or not self._execution
+            or proof.get("handle") != self._execution[0]
+            or proof.get("grant") != permit.grant
+            or proof.get("project") != permit.project
+            or proof.get("expectedProjectUid") != permit.uid
+            or proof.get("subject") != permit.account
+            or proof.get("targets") != list(self._execution[2])
+        ):
+            raise denied
+        try:
+            await self.relay.resolve({**proof, "handle": permit.handle})
+            original = await read_selected_workflow(
+                self.relay.listener, token, permit.handle, permit.record
+            )
+            expected = _plain_graph(original, self.relay.offline_nodes)
+            if (
+                self._binding is not binding
+                or not self._execution
+                or not self._allowed(permit, self._execution[1])
+                or json.dumps(proof.get("graph"), sort_keys=True, allow_nan=False)
+                != json.dumps(expected, sort_keys=True, allow_nan=False)
+            ):
+                raise denied
+        except (
+            aiohttp.ClientError,
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+            RecursionError,
+        ):
+            raise denied from None
 
     async def offer(self, grant: object) -> dict[str, object] | None:
         """Advertise only the chosen record to its grant, never the listener token."""
@@ -77,7 +168,7 @@ class DevelopmentWorkflow:
                 return None
         except (LibraryError, OSError, ValueError, EndpointError):
             return None
-        return {
+        result: dict[str, object] = {
             "handle": permit.handle,
             "project": permit.project,
             "uid": permit.uid,
@@ -86,6 +177,18 @@ class DevelopmentWorkflow:
             "generation": self._generation,
             "format": OVERVIEW_FORMAT,
         }
+        try:
+            if self._execution and not self._allowed(permit, self._execution[1]):
+                self._execution = None
+            if self._execution:
+                project = cast(
+                    dict, self.library.call("projects.get", id=permit.project)["project"]
+                )
+                if project["uid"] == permit.uid:
+                    result.update(runHandle=self._execution[0], projectName=project["name"])
+        except (LibraryError, OSError, ValueError, EndpointError):
+            self._execution = None
+        return result
 
     async def deliver(self, message: dict[str, object]) -> dict[str, object]:
         binding = self._binding
@@ -209,6 +312,34 @@ class DevelopmentWorkflow:
             return data
         except (LibraryError, OSError, ValueError, EndpointError):
             raise denied from None
+
+
+def _plain_graph(data: bytes, offline_nodes: frozenset[str]) -> dict:
+    """Only direct root occurrences with literal inputs and ordinary port links."""
+    document = json.loads(data)
+    root = document["graphs"][document["root"]]
+    nodes = {}
+    for key, node in root["nodes"].items():
+        if (
+            not key
+            or node["id"] != key
+            or node["type"] not in offline_nodes
+            or set(node) - {"id", "type", "values"}
+        ):
+            raise ValueError("Unsupported saved node")
+        values = node.get("values", {})
+        if not isinstance(values, dict) or any(
+            isinstance(v, (dict, list)) for v in values.values()
+        ):
+            raise ValueError("Expected plain literals")
+        nodes[key] = {"nodeType": node["type"], "inputs": values}
+    for link in root["links"].values():
+        src, dst = link["from"], link["to"]
+        inputs = nodes[dst["node"]]["inputs"]
+        if src["node"] not in nodes or dst["port"] in inputs:
+            raise ValueError("Invalid saved link")
+        inputs[dst["port"]] = {"$link": {"node": src["node"], "output": src["port"]}}
+    return {"nodes": nodes}
 
 
 async def read_selected_workflow(listener: str, token: str, handle: str, record: str) -> bytes:

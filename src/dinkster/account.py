@@ -298,6 +298,7 @@ class AccountSession:
         handle: str | None = None,
         project: str | None = None,
         expected_project_uid: str | None = None,
+        expected_session: str | None = None,
     ) -> dict[str, object]:
         """Use only the selected Home's read and guarded submission routes."""
         from .development_home_runs import JOB_PATH, PROJECT_RUNS, loopback_origin
@@ -338,6 +339,8 @@ class AccountSession:
         with hold_lock(self.lock_path, timeout=20):
             state = self._read()
             session = _text(state, "session_id")
+            if expected_session is not None and session != expected_session:
+                raise AccountError("The signed-in account changed")
             token = self._oauth(state)
         # Sign-out must not wait for a Home to answer.
         result = self._request(
