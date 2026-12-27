@@ -379,7 +379,7 @@ class DevelopmentHomeRuns:
                 ):
                     await self.check_selection(proof)
                     receipt = {k: result[k] for k in ("clientId", "jobId", "state")}
-                    if "share" in proof and result["state"] == "completed":
+                    if result["state"] == "completed":
                         outputs = cast(dict, result.get("outputs", {}))
                         values = {
                             node: {

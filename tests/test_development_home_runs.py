@@ -668,7 +668,10 @@ def test_saved_run_checks_owner_record_and_live_dispatch_grant(tmp_path, monkeyp
                 assert await terminal("job") == "completed"
                 lookup = dict(common, read="/api/jobs/client/job", handle=offer["runHandle"])
                 assert await relay.read(lookup) == dict(
-                    clientId="client", jobId="job", state="completed"
+                    clientId="client",
+                    jobId="job",
+                    state="completed",
+                    outputs={"b": {"out": "chosen"}},
                 )
                 share = dict(
                     id="share",

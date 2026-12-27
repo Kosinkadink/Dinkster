@@ -501,7 +501,7 @@ def test_remote_project_choices_follow_live_browser_home_and_uid(identity, tmp_p
             online=True,
         )
     ]
-    outputs = {"a": {"out": "chosen"}}
+    outputs: dict[str, dict[str, object]] = {"a": {"out": "chosen"}}
 
     def remote(path, document=None):
         if path == "/homes":
@@ -537,7 +537,7 @@ def test_remote_project_choices_follow_live_browser_home_and_uid(identity, tmp_p
             assert document["handle"] == offer["runHandle"]
             assert document["record"] == offer["record"] and document["revision"] == 1
             assert not {"graph", "targets"}.intersection(document)
-            return dict(keys, state="queued", private="hidden")
+            return dict(keys, state="queued", private="hidden", outputs=outputs)
         if "/api/jobs/" in path:
             assert query == {"handle": [offer["runHandle"]]}
             return dict(keys, state="completed", outputs=outputs)
@@ -601,7 +601,15 @@ def test_remote_project_choices_follow_live_browser_home_and_uid(identity, tmp_p
             assert await (
                 await request("submit", **run, graph=graph, targets=["a"])
             ).json() == dict(keys, state="queued")
-            assert await (await request("lookup", **run)).json() == dict(keys, state="completed")
+            assert await (await request("lookup", **run)).json() == dict(
+                keys, state="completed", outputs=outputs
+            )
+            for invalid in ("x" * 7168, {"path": "/private"}):
+                outputs["a"]["out"] = invalid
+                assert await (await request("lookup", **run)).json() == dict(
+                    keys, state="completed"
+                )
+            outputs["a"]["out"] = "chosen"
             guest = (await (await request("listDestinations")).json())["items"][-1]
             assert guest["homeLabel"] == "Shared"
             assert guest["saved"] == dict(

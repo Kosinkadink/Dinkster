@@ -264,8 +264,7 @@ class RemoteProjects:
             receipt: dict[str, object] = {**keys, "state": state}
             outputs = result.get("outputs")
             if (
-                pin.shared_workflow
-                and body.operation == "lookup"
+                body.operation == "lookup"
                 and state == "completed"
                 and isinstance(outputs, dict)
                 and all(
