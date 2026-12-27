@@ -165,6 +165,11 @@ def restore_entry(
         selected_plan = plan_restore(root, entry_id, consent=consent or None)
     except (OSError, ValueError) as exc:
         raise EnvironmentError(f"snapshot recorded by tools {recorded_tools}: {exc}") from exc
+    for item in cast("list[dict[str, object]]", selected_plan["missing"]):
+        if item["kind"] == "live source":
+            raise EnvironmentError(
+                f"{item['error']}; run develop without live marks to capture a restorable snapshot"
+            )
     selected_plan.update(consent)
     alternatives = cast("list[dict[str, object]]", selected_plan["alternatives"])
     approximate = not selected_plan["exact"]
