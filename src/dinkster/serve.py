@@ -3043,6 +3043,7 @@ def _serve(
                 app,
                 bundle=frontend_bundle,
                 development_url=args.frontend_dev or None,
+                authenticated=isinstance(partner_runs, EngineRunConsent),
             )
 
         state = app[STATE_KEY]

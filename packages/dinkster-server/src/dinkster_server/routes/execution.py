@@ -34,6 +34,37 @@ PLAN_WORKFLOW_KEY: web.AppKey[Callable[[web.Request, object], Awaitable[web.Resp
 )
 
 
+@dataclass(frozen=True)
+class LoginProject:
+    project: str
+
+
+@dataclass(frozen=True)
+class LoginCode:
+    code: str
+
+
+@run_consent_routes.get(
+    "/run-consent/login", audience={"operator"}, capability=None, query=LoginProject
+)
+async def browser_login_page(request: web.Request, *, query: LoginProject) -> web.Response:
+    return await request.app[RUN_CONSENT_KEY].login_page(request, query.project)
+
+
+@run_consent_routes.post(
+    "/api/run-consent/login/start", audience={"operator"}, capability=None, body=LoginProject
+)
+async def login_browser(request: web.Request, *, body: LoginProject) -> web.Response:
+    return await request.app[RUN_CONSENT_KEY].login_start(request, body.project)
+
+
+@run_consent_routes.post(
+    "/api/run-consent/login/finish", audience={"operator"}, capability=None, body=LoginCode
+)
+async def finish_browser_login(request: web.Request, *, body: LoginCode) -> web.Response:
+    return await request.app[RUN_CONSENT_KEY].login_finish(request, body.code)
+
+
 @run_consent_routes.post(
     "/api/run-consent/browser", audience={"frontend"}, capability="jobs:submit"
 )

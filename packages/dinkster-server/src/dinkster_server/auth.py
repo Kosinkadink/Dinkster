@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import inspect
 import json
 import re
 import secrets
@@ -211,7 +212,9 @@ class Authenticator(Protocol):
 class BrowserAuthenticator(Protocol):
     """Authenticate an initiating browser and recheck its session on live streams."""
 
-    def authenticate(self, request: web.Request) -> Principal | None: ...
+    def authenticate(
+        self, request: web.Request
+    ) -> Principal | None | Awaitable[Principal | None]: ...
 
     def current(self, principal: Principal) -> bool: ...
 
@@ -221,6 +224,8 @@ class BrowserAuthenticator(Protocol):
 
 
 BROWSER_AUTH_KEY: web.AppKey[BrowserAuthenticator] = web.AppKey("browser_auth")
+AUTH_BOOTSTRAP_KEY: web.AppKey[frozenset[tuple[str, str]]] = web.AppKey("auth_bootstrap")
+AUTHENTICATED_FRONTEND_KEY: web.AppKey[Callable[..., object]] = web.AppKey("authenticated_frontend")
 # Exact browser origins the operator allows, never "*". Behind a proxy such as
 # the supervisor, the browser's origin is not this server's own Host.
 BROWSER_ORIGINS_KEY: web.AppKey[frozenset[str]] = web.AppKey("browser_origins")
@@ -1104,6 +1109,11 @@ def install_auth(
         resource = route.resource if isinstance(route, ResourceRoute) else None
         canonical = resource.canonical if resource is not None else None
         endpoint = endpoint_for(request)
+        # Only an explicitly installed host may expose its declared bootstrap.
+        if endpoint is not None and (endpoint.method, endpoint.path) in request.app.get(
+            AUTH_BOOTSTRAP_KEY, frozenset[tuple[str, str]]()
+        ):
+            return await handler(request)
 
         def refusal(
             status: int,
@@ -1134,11 +1144,16 @@ def install_auth(
             else None
         )
         browser = request.app.get(BROWSER_AUTH_KEY)
-        browser_principal = (
-            browser.authenticate(request)
-            if browser is not None and "Authorization" not in request.headers
-            else None
-        )
+        try:
+            browser_principal = (
+                browser.authenticate(request)
+                if browser is not None and "Authorization" not in request.headers
+                else None
+            )
+            if inspect.isawaitable(browser_principal):
+                browser_principal = await browser_principal
+        except EndpointError as error:
+            return refusal(error.status, error.code, str(error))
         if browser_principal is not None:
             if ticket is not None:
                 ticket_principal = request.app[WS_TICKETS_KEY].redeem(ticket)
@@ -1230,6 +1245,12 @@ def install_auth(
                 or required_capability(request.method, request.path)
             )
         )
+        if (
+            endpoint is None
+            and request.method in {"GET", "HEAD"}
+            and route.handler is request.app.get(AUTHENTICATED_FRONTEND_KEY)
+        ):
+            capability = _AUTHENTICATED
         principal = principal_for(request)
         if principal.authorization_error is not None:
             fields: dict[str, object] = {}

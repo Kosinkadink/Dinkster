@@ -932,6 +932,22 @@
     {
       "listener": "engine",
       "area": "execution",
+      "name": "browserLoginPage",
+      "method": "GET",
+      "path": "/run-consent/login",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "execution",
       "name": "cancel",
       "method": "DELETE",
       "path": "/api/jobs/{clientId}/{jobId}",
@@ -1071,6 +1087,22 @@
     {
       "listener": "engine",
       "area": "execution",
+      "name": "finishBrowserLogin",
+      "method": "POST",
+      "path": "/api/run-consent/login/finish",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "execution",
       "name": "history",
       "method": "GET",
       "path": "/api/history",
@@ -1158,6 +1190,22 @@
       "socketTicket": false,
       "personOnly": false,
       "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "execution",
+      "name": "loginBrowser",
+      "method": "POST",
+      "path": "/api/run-consent/login/start",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
     },
     {
       "listener": "engine",
