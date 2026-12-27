@@ -256,7 +256,7 @@ def test_editor_compiler_only_installs_and_rebuilds_without_engine_change(compon
 
 
 def test_explicit_tools_selection_installs_real_helper_without_engine_payloads(
-    components, tmp_path
+    components, tmp_path, monkeypatch
 ):
     import blake3
     import filelock
@@ -337,7 +337,9 @@ def test_explicit_tools_selection_installs_real_helper_without_engine_payloads(
             path.unlink()
     project = tmp_path / "project"
     ordinary = {"mirrors": [str(mirror)], "channel": "stable"}
+    monkeypatch.setattr(sys, "executable", str(interpreter(tree)))
     current = library_command(project, engine, sources=ordinary, expected_tools=reference)
+    assert not (site / "dinkster_library/__pycache__").exists()
     assert not project.exists()
     sources = {"mirrors": [str(mirror)], "channel": document}
     with pytest.raises(EnvironmentError, match="update tools first"):
@@ -363,6 +365,7 @@ def test_explicit_tools_selection_installs_real_helper_without_engine_payloads(
     with LibraryClient(project / "library", command=selected) as helper:
         created = helper.call("projects.register", id="film", name="Film")
         assert helper.call("projects.get", id="film") == created
+    assert not list((project / "tools").rglob("dinkster_library/__pycache__"))
     assert (mirror / "channels/nightly.json").read_bytes() == channel_json(initial, "nightly")
 
 
