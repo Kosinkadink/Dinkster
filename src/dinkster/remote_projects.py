@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import math
 import re
 import secrets
 from dataclasses import dataclass, field
@@ -14,11 +16,21 @@ from dinkster_server.routes.identity import RemoteProjectsBody
 from .account import AccountError, AccountSession
 
 
+@dataclass(frozen=True)
+class _Inspection:
+    project: str
+    uid: str
+    record: str
+    revision: int
+    generation: str
+
+
 @dataclass
 class _Choice:
     enrollment: UUID
     installation: str
     revision: str
+    inspection: _Inspection | None
     handle: str = field(default_factory=lambda: secrets.token_hex(32))
     cursors: dict[str, str] = field(default_factory=dict)
     listed: dict[tuple[str, str], str] = field(default_factory=dict)
@@ -34,6 +46,35 @@ def _text(value: object) -> str:
     if not isinstance(value, str) or not value or len(value) > 2048:
         raise AccountError("Invalid Home field")
     return value
+
+
+def _overview(data: bytes) -> dict[str, object]:
+    """Only inert root geometry crosses the renderer boundary. No values or schemas."""
+    try:
+        doc = json.loads(data)
+        root = doc["root"]
+        graph = doc["graphs"][root]
+        view = doc["view"]["graphs"][root]["nodes"]
+        nodes = []
+        indices: dict[str, int] = {}
+        for key, node in graph["nodes"].items():
+            position = view[key]["position"]
+            x, y = position["x"], position["y"]
+            if not all(
+                type(n) in (int, float) and math.isfinite(n) and abs(n) <= 1e7 for n in (x, y)
+            ):
+                raise ValueError
+            indices[key] = len(nodes)
+            nodes.append({"label": _text(node["type"]), "x": x, "y": y})
+        links = [
+            {"from": indices[link["from"]["node"]], "to": indices[link["to"]["node"]]}
+            for link in graph["links"].values()
+        ]
+        if not nodes:
+            raise ValueError
+        return {"nodes": nodes, "links": links}
+    except (KeyError, AttributeError, TypeError, ValueError, OverflowError, RecursionError):
+        raise AccountError("Unsupported workflow overview") from None
 
 
 class RemoteProjects:
@@ -53,7 +94,8 @@ class RemoteProjects:
         async with self.refresh:
             self.current()
             previous = {
-                (c.enrollment, c.installation, c.revision): c for c in self.choices.values()
+                (c.enrollment, c.installation, c.revision, c.inspection): c
+                for c in self.choices.values()
             }
             choices = {
                 key: c
@@ -73,6 +115,7 @@ class RemoteProjects:
                     label = _text(home.get("name"))
                     installations: list[dict[str, object]] = []
                     revision = ""
+                    offer = None
                     if home.get("online") is True:
                         try:
                             status = await asyncio.to_thread(
@@ -82,6 +125,7 @@ class RemoteProjects:
                             )
                             revision = _text(status.get("readRevision"))
                             installations = _rows(status.get("installations"))
+                            offer = status.get("inspection")
                         except AccountError:
                             self.current()
                     if not installations:
@@ -89,7 +133,28 @@ class RemoteProjects:
                     for item in installations:
                         key = _text(item.get("handle"))
                         selected = item.get("selected") is True and key != "offline"
-                        binding = (enrollment, key if selected else "offline:" + key, revision)
+                        inspection = None
+                        if selected and isinstance(offer, dict) and offer.get("handle") == key:
+                            version = offer.get("revision")
+                            if (
+                                not isinstance(version, int)
+                                or isinstance(version, bool)
+                                or version < 1
+                            ):
+                                raise AccountError("Invalid workflow revision")
+                            inspection = _Inspection(
+                                _text(offer.get("project")),
+                                _text(offer.get("uid")),
+                                _text(offer.get("record")),
+                                version,
+                                _text(offer.get("generation")),
+                            )
+                        binding = (
+                            enrollment,
+                            key if selected else "offline:" + key,
+                            revision,
+                            inspection,
+                        )
                         choice = previous.get(binding) or _Choice(*binding)
                         choices[choice.handle] = choice
                         row = {
@@ -99,6 +164,8 @@ class RemoteProjects:
                         }
                         if "name" in item:
                             row["installationLabel"] = _text(item["name"])
+                        if inspection:
+                            row["inspectionProject"] = inspection.project
                         rows.append(row)
                 self.current()
             except Exception:
@@ -117,6 +184,26 @@ class RemoteProjects:
         choice = self.choices.get(body.handle or "")
         if choice is None or choice.installation.startswith("offline:"):
             raise AccountError("Choose a live Home")
+        if body.operation == "inspectWorkflow" and choice.inspection:
+            pin = choice.inspection
+            await self.homes(choice.enrollment)
+            if self.choices.get(choice.handle) is not choice:
+                raise AccountError("Workflow changed")
+            data = await asyncio.to_thread(
+                self.account.development_workflow,
+                choice.enrollment,
+                session=self.session,
+                subject=self.subject,
+                handle=choice.installation,
+                project=pin.project,
+                uid=pin.uid,
+                record=pin.record,
+                revision=pin.revision,
+            )
+            await self.homes(choice.enrollment)
+            if self.choices.get(choice.handle) is not choice:
+                raise AccountError("Workflow changed")
+            return _overview(data)
         if body.operation == "openOriginal":
             cursor = choice.listed.get((_text(body.id), _text(body.uid)))
         elif body.operation == "listProjects":
