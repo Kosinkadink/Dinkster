@@ -1,6 +1,7 @@
 """Private development submissions retain run identity and recheck live authority."""
 
 import asyncio
+import json
 from collections.abc import Sequence
 from dataclasses import fields
 from pathlib import Path
@@ -13,27 +14,84 @@ from dinkster_assets import AssetVault, LibraryStore
 from dinkster_graph import Graph, GraphNode, TypedLiteral, graph_to_wire
 from dinkster_library import LibraryClient
 from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+from dinkster_security.machine_access import MachineAccessPolicy
 from dinkster_server import STATE_KEY, HistoryStore, Principal, create_app
 from dinkster_server.home_runs import DevelopmentHomeRunGate
 from dinkster_server.library import ServerLibrary
 from dinkster_server.projects import add_project_routes
 from dinkster_store.http_endpoints import EndpointError
+from dinkster_supervisor.home import Home, OpenTarget
+from dinkster_supervisor.home_enrollment import EnrollmentBody
 from dinkster_values import CORE_FLOAT
 
+from dinkster.development_home_runs import DevelopmentHomeRuns
 from tests.async_scenarios import run_scenario
 from tests.test_history import SCHEMAS, make_engine
+
+ROUTE = "/api/project-runs"
+DESTINATION = {
+    "homeId": "a" * 32,
+    "selection": "2",
+    "principalId": "alice",
+    "ownerId": "alice",
+    "environmentId": "41" * 16,
+    "snapshot": "3",
+}
+
+
+def test_home_selection_rejects_duplicate_or_replaced_release(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        root, copy = tmp_path / "active", tmp_path / "copy"
+        roots = {root}
+        for folder in (root, copy):
+            folder.mkdir()
+            (folder / "environment-id").write_text("a" * 32, encoding="ascii")
+            (folder / "current").write_bytes(b"3\n")
+        home = Home(installations=lambda: frozenset(roots))
+        home.target = OpenTarget(root, "main")
+        revision = home.remote_access.set_enabled(True).revision
+        assert revision is not None
+        record = await home.enrollment.prepare(
+            EnrollmentBody("http://127.0.0.1:1234", "alice", "Office", revision)
+        )
+        with LibraryClient(tmp_path / "library") as library:
+            connector = DevelopmentHomeRuns(
+                home,
+                record,
+                engine_origin="http://127.0.0.1:1235",
+                home_policy=MachineAccessPolicy(tmp_path / "home.sqlite"),
+                engine_policy=MachineAccessPolicy(tmp_path / "engine.sqlite"),
+                home_grants=tmp_path / "home.toml",
+                engine_grants=tmp_path / "engine.toml",
+                library=library,
+            )
+            await connector.check_installation()
+            roots.add(copy)
+            with pytest.raises(EndpointError):
+                await connector.check_installation()
+            roots.remove(copy)
+            await connector.check_installation()
+            (root / "environment-id").write_text("b" * 32, encoding="ascii")
+            with pytest.raises(EndpointError):
+                await connector.check_installation()
+            (root / "environment-id").write_text("a" * 32, encoding="ascii")
+            home.selection_epoch += 1
+            with pytest.raises(EndpointError):
+                await connector.check_installation()
+
+    run_scenario(scenario())
 
 
 def test_local_model_requires_exact_host_approval_and_live_authority() -> None:
     async def scenario() -> None:
         check = AsyncMock()
-        gate = DevelopmentHomeRunGate(b"", check, local_model_node="test.classify")
+        gate = DevelopmentHomeRunGate(b"", check, DESTINATION, local_model_node="test.classify")
         principal = Principal("alice", {"project:p": frozenset({"jobs:submit"})})
         args = (principal, "home", "request", "private", "project:p")
         node = GraphNode("test.classify")
         graph = Graph(nodes={"model": node})
         with pytest.raises(EndpointError):
-            await DevelopmentHomeRunGate(b"", check).admit(*args, graph, ["model"])
+            await DevelopmentHomeRunGate(b"", check, DESTINATION).admit(*args, graph, ["model"])
         for changed, targets in (
             (Graph(nodes={"model": GraphNode("test.classify", {"path": "other"})}), ["model"]),
             (Graph(nodes={"model": node, "extra": node}), ["model"]),
@@ -50,7 +108,16 @@ def test_local_model_requires_exact_host_approval_and_live_authority() -> None:
     run_scenario(scenario())
 
 
-def test_private_home_run_replay_restart_and_dispatch_revocation(tmp_path: Path) -> None:
+def test_private_home_run_replay_restart_and_dispatch_revocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(
+        "DINKSTER_ENGINE_IDENTITY",
+        json.dumps(
+            {"identityVersion": 1, "environment": DESTINATION["environmentId"], "snapshot": "3"}
+        ),
+    )
+
     async def scenario() -> None:
         key = Ed25519PrivateKey.generate()
         allowed = True
@@ -73,7 +140,7 @@ def test_private_home_run_replay_restart_and_dispatch_revocation(tmp_path: Path)
             preparing.set()
             await release.wait()
 
-        gate = DevelopmentHomeRunGate(key.public_key().public_bytes_raw(), check)
+        gate = DevelopmentHomeRunGate(key.public_key().public_bytes_raw(), check, DESTINATION)
         with LibraryClient(tmp_path / "library") as helper:
             helper.call("references.engine.attach", engine="41" * 16)
             project = helper.call("projects.register", id="private")["project"]
@@ -90,13 +157,15 @@ def test_private_home_run_replay_restart_and_dispatch_revocation(tmp_path: Path)
 
             def headers(subject: str = "alice") -> dict[str, str]:
                 return {
+                    "X-Dinkster-Home": DESTINATION["homeId"],
+                    "X-Dinkster-Selection": DESTINATION["selection"],
                     CALLER_HEADER: sign_caller(
                         key,
                         {**record, "principal_id": subject},
                         method="POST",
-                        target="/api/jobs",
+                        target=ROUTE,
                         local_to_machine=False,
-                    )
+                    ),
                 }
 
             def body(value: float = -4.75) -> dict[str, object]:
@@ -107,6 +176,9 @@ def test_private_home_run_replay_restart_and_dispatch_revocation(tmp_path: Path)
                     "clientId": "home",
                     "jobId": "request-one",
                     "project": "private",
+                    "expectedProjectUid": project["uid"],
+                    "expectedEnvironmentId": DESTINATION["environmentId"],
+                    "destination": DESTINATION,
                     "scope": scope,
                     "graph": graph_to_wire(graph),
                     "targets": ["whole"],
@@ -129,31 +201,41 @@ def test_private_home_run_replay_restart_and_dispatch_revocation(tmp_path: Path)
 
             app, history = application()
             async with TestClient(TestServer(app)) as client:
-                assert (await client.post("/api/jobs", json=body())).status == 403
                 assert (
-                    await client.post("/api/jobs", headers=headers("bob"), json=body())
+                    await client.post("/api/jobs", headers=headers(), json=body())
                 ).status == 403
+                assert (await client.post(ROUTE, json=body())).status == 403
+                assert (await client.post(ROUTE, headers=headers("bob"), json=body())).status == 409
+                for change in (
+                    {"expectedProjectUid": other["uid"]},
+                    {"expectedEnvironmentId": "b" * 32},
+                    *({"destination": DESTINATION | {key: "stale"}} for key in DESTINATION),
+                ):
+                    assert (
+                        await client.post(ROUTE, headers=headers(), json=body() | change)
+                    ).status == 409
+                assert not history.query(scope) and not preparing.is_set()
                 assert (await client.get("/api/projects", headers=headers())).status == 403
                 other_graph = Graph(nodes={"whole": GraphNode("test.echo", {"text": "blocked"})})
                 response = await client.post(
-                    "/api/jobs",
+                    ROUTE,
                     headers=headers(),
                     json={**body(), "graph": graph_to_wire(other_graph)},
                 )
                 assert response.status == 403
                 assert (await response.json())["error"] == "home-free-only"
                 response = await client.post(
-                    "/api/jobs",
+                    ROUTE,
                     headers=headers(),
                     json={**body(), "scope": other_scope},
                 )
                 assert response.status == 403
-                response = await client.post("/api/jobs", headers=headers(), json=body())
+                response = await client.post(ROUTE, headers=headers(), json=body())
                 assert response.status == 202, await response.text()
                 run_id = (await response.json())["runId"]
                 async with asyncio.timeout(10):
                     while True:
-                        response = await client.post("/api/jobs", headers=headers(), json=body())
+                        response = await client.post(ROUTE, headers=headers(), json=body())
                         result = await response.json()
                         assert response.status == 202, result
                         assert result["state"] not in {"failed", "interrupted", "cancelled"}, result
@@ -165,14 +247,17 @@ def test_private_home_run_replay_restart_and_dispatch_revocation(tmp_path: Path)
                 assert job is not None and job.result is not None
                 assert job.result.outputs["whole"]["result"].resolve() == -4
                 assert len(history.query(scope)) == 1
-                assert (
-                    await client.post("/api/jobs", headers=headers(), json=body(8.25))
-                ).status == 409
+                assert (await client.post(ROUTE, headers=headers(), json=body(8.25))).status == 409
                 assert (
                     await client.post(
-                        "/api/jobs",
+                        ROUTE,
                         headers=headers(),
-                        json={**body(), "project": "other", "scope": other_scope},
+                        json={
+                            **body(),
+                            "project": "other",
+                            "scope": other_scope,
+                            "expectedProjectUid": other["uid"],
+                        },
                     )
                 ).status == 409
 
@@ -180,7 +265,7 @@ def test_private_home_run_replay_restart_and_dispatch_revocation(tmp_path: Path)
                 preparing.clear()
                 release.clear()
                 response = await client.post(
-                    "/api/jobs", headers=headers(), json={**body(), "jobId": "revoked"}
+                    ROUTE, headers=headers(), json={**body(), "jobId": "revoked"}
                 )
                 assert response.status == 202
                 await preparing.wait()
@@ -191,14 +276,12 @@ def test_private_home_run_replay_restart_and_dispatch_revocation(tmp_path: Path)
                         await asyncio.sleep(0.01)
                 blocked = app[STATE_KEY].queue.get("home", "revoked")
                 assert blocked is not None and blocked.state == "failed" and blocked.result is None
-                assert (
-                    await client.post("/api/jobs", headers=headers(), json=body())
-                ).status == 403
+                assert (await client.post(ROUTE, headers=headers(), json=body())).status == 403
 
             allowed = True
             app, history = application()
             async with TestClient(TestServer(app)) as client:
-                response = await client.post("/api/jobs", headers=headers(), json=body())
+                response = await client.post(ROUTE, headers=headers(), json=body())
                 result = await response.json()
                 assert response.status == 202, result
                 assert (
@@ -208,7 +291,7 @@ def test_private_home_run_replay_restart_and_dispatch_revocation(tmp_path: Path)
                 )
                 assert app[STATE_KEY].queue.get("home", "request-one") is None
                 assert history.delete(scope, run_id)
-                response = await client.post("/api/jobs", headers=headers(), json=body())
+                response = await client.post(ROUTE, headers=headers(), json=body())
                 result = await response.json()
                 assert result == {
                     "runId": run_id,

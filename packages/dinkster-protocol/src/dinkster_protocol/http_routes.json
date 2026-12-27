@@ -1242,6 +1242,23 @@
     {
       "listener": "engine",
       "area": "execution",
+      "name": "submitProject",
+      "method": "POST",
+      "path": "/api/project-runs",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "jobs:submit",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 104857600,
+      "bodyLimitPolicy": "workflow"
+    },
+    {
+      "listener": "engine",
+      "area": "execution",
       "name": "value",
       "method": "GET",
       "path": "/api/values",
