@@ -25,6 +25,7 @@ from dinkster_supervisor.home import HOME_KEY
 from dinkster_supervisor.routes.home import SELECTED_WORKFLOW, WorkflowRead
 
 from .development_home_runs import DevelopmentHomeRuns, loopback_origin
+from .workflow_overview import OVERVIEW_FORMAT, project_overview
 
 
 @dataclass(frozen=True)
@@ -83,6 +84,7 @@ class DevelopmentWorkflow:
             "record": permit.record,
             "revision": permit.revision,
             "generation": self._generation,
+            "format": OVERVIEW_FORMAT,
         }
 
     async def deliver(self, message: dict[str, object]) -> dict[str, object]:
@@ -104,19 +106,26 @@ class DevelopmentWorkflow:
         # the pinned digest and the current installation and grants on both sides.
         principal = self.relay.principal()
         try:
-            data = await read_selected_workflow(
+            original = await read_selected_workflow(
                 self.relay.listener, token, permit.handle, permit.record
+            )
+            # Confirmation verifies the same digest; do not delay key release
+            # with another parse after the listener's final authorization check.
+            data = (
+                None
+                if "confirm" in message
+                else await asyncio.to_thread(project_overview, original)
             )
         except (aiohttp.ClientError, OSError, ValueError):
             raise denied from None
-        if binding is not self._binding or not 0 < len(data) <= 7168:
+        if binding is not self._binding:
             raise denied
         if (
             principal != self.relay.principal()
             or permit.installation not in self.relay.authorized_installations()
         ):
             raise denied
-        if "confirm" in message:
+        if data is None:
             pending = self._pending
             if (
                 not pending
