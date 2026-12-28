@@ -119,10 +119,14 @@ class _Scope:
 
 
 def partner_call_plan(
-    graph: Graph, targets: Sequence[str], schemas: Mapping[str, NodeSchema]
+    graph: Graph,
+    targets: Sequence[str],
+    schemas: Mapping[str, NodeSchema],
+    *,
+    native_asset_inputs: Mapping[str, Mapping[str, str]] | None = None,
 ) -> dict[str, object]:
     """Draft call specifications, not a gateway manifest or execution authority."""
-    diagnostics = validate(graph, schemas, targets=targets)
+    diagnostics = validate(graph, schemas, targets=targets, native_asset_inputs=native_asset_inputs)
     errors = [diagnostic for diagnostic in diagnostics if diagnostic.severity == "error"]
     if errors:
         return {

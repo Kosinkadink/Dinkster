@@ -67,7 +67,12 @@ class PartnerRuns:
         targets = job.compiled_graph.targets if job.compiled_graph is not None else job.targets
         if job.compiled_graph is None and job.execution.resolve_providers is not None:
             graph = job.execution.resolve_providers(graph)
-        plan = partner_call_plan(graph, targets, job.execution.schemas)
+        plan = partner_call_plan(
+            graph,
+            targets,
+            job.execution.schemas,
+            native_asset_inputs=job.execution.native_asset_inputs,
+        )
         if plan["problems"]:
             raise AccountError("The partner call plan cannot be authorized")
         calls = cast("list[Mapping[str, object]]", plan["calls"])

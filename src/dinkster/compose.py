@@ -268,7 +268,7 @@ from .extension_assets import read_module, resolve_frontend_modules
 from .lazy_worker import CatalogTypeRegistry, LazyWorker
 from .native_policy import NativeDispatchPolicy, select_resident_producer
 from .pack_spec import PackSpec, shared_process_refusal
-from .packs import first_party_pack_metadata, pack_info_from_manifest
+from .packs import first_party_pack_metadata, native_asset_inputs, pack_info_from_manifest
 from .remotes import RemoteSpec
 
 T = TypeVar("T")
@@ -3894,6 +3894,18 @@ class ServingComposer:
         self._runtime_seat.publish(
             ExecutionRuntime(
                 worker=worker,
+                native_asset_inputs=MappingProxyType(
+                    {
+                        node_type: MappingProxyType(inputs)
+                        for record in self._records.values()
+                        for node_type, inputs in native_asset_inputs(
+                            record.manifest,
+                            record.worker.schemas,
+                            record.delta.packs.get(record.manifest.name, PackInfo(display_name="")),
+                            trusted=record.spec.trust_reserved,
+                        ).items()
+                    }
+                ),
                 node_unavailability={
                     node_type: reason
                     for record in self._records.values()

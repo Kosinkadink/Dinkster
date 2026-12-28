@@ -66,6 +66,7 @@ from dinkster_graph.numeric import (
 )
 from dinkster_graph.plan import dependency_map, output_node_targets, reachable_from
 from dinkster_graph.residency import ResidentTopology
+from dinkster_graph.validate import native_asset_diagnostics, native_asset_input_accepted
 from dinkster_protocol import (
     GRAPH_COMPILE_ERROR_GENERATION_MISMATCH,
     AdmissionInvocation,
@@ -337,6 +338,10 @@ class ExecutionRuntime:
     graph_compiler_registry: GraphCompilerRegistrySnapshot = GraphCompilerRegistrySnapshot()
     graph_compile_transport: GraphCompileTransport | None = None
     schemas: Mapping[str, NodeSchema] | None = None
+    native_asset_inputs: Mapping[str, Mapping[str, str]] = field(
+        default_factory=dict[str, Mapping[str, str]]
+    )
+    """Host-derived native encoders, scoped to one installed node type and input."""
     resident_topology: ResidentTopology | None = None
     node_unavailability: Mapping[str, str] = field(default_factory=dict[str, str])
     node_exclusions: Mapping[str, str] = field(default_factory=dict[str, str])
@@ -1512,6 +1517,22 @@ class Engine:
         if (problem := record_value_problem(spec.type, value)) is not None:
             raise ExecutionError(NodeError(node_id, node_type, f"input '{spec.id}': {problem}"))
         if is_absent(value) or spec.type.accepts_concrete(value.type_id):
+            return value
+        native = native_asset_input_accepted(
+            value.type_id,
+            spec.type,
+            self._runtime().native_asset_inputs.get(node_type, {}).get(spec.id),
+            spec.accepts_list,
+        )
+        if native is not None:
+            if not native:
+                raise ExecutionError(
+                    NodeError(
+                        node_id,
+                        node_type,
+                        f"input '{spec.id}' has no matching native asset encoder",
+                    )
+                )
             return value
         if numeric_conversion(value.type_id, spec.type):
             try:
@@ -3066,6 +3087,7 @@ class Engine:
                     initial_targets,
                     admitted,
                     known_types=self._runtime().known_types or self._registry,
+                    native_asset_inputs=self._runtime().native_asset_inputs,
                     loop_pairs=controls.loop_pairs,
                     ports=region_ports,
                 )
@@ -3137,6 +3159,7 @@ class Engine:
                     expansion_demands,
                     controls.loop_pairs,
                     initial_targets,
+                    self._runtime().native_asset_inputs,
                 )
             except (KeyError, TypeError, ValueError) as exc:
                 message = f"invalid expansion: {exc}"
@@ -4109,7 +4132,7 @@ class Engine:
             self.pin_execution() if execution is None else execution
         )
         assert runtime.schemas is not None
-        return await compile_graph(
+        compiled = await compile_graph(
             graph,
             targets,
             generation_key=runtime.extension_snapshot_digest,
@@ -4117,6 +4140,15 @@ class Engine:
             transport=runtime.graph_compile_transport,
             schemas=runtime.schemas,
         )
+        native_problems = native_asset_diagnostics(
+            compiled.graph,
+            runtime.schemas,
+            targets,
+            runtime.native_asset_inputs,
+        )
+        if native_problems:
+            raise GraphCompileError("native-asset-encoder", native_problems[0].message)
+        return compiled
 
     async def run(
         self,
@@ -4350,6 +4382,7 @@ class Engine:
                 known_types=runtime.known_types
                 if runtime.known_types is not None
                 else self._registry,
+                native_asset_inputs=runtime.native_asset_inputs,
             )
             if has_errors(diagnostics):
                 raise GraphValidationError(diagnostics)

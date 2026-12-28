@@ -267,6 +267,7 @@ from dinkster_graph import (
 )
 from dinkster_graph.model import placement_nodes
 from dinkster_graph.numeric import NUMERIC_OPERATIONS
+from dinkster_graph.validate import native_asset_diagnostics
 from dinkster_image_document import IMAGE_DOCUMENT_MEDIA_TYPE, InvalidDocument, decode_document
 from dinkster_library import LibraryClient
 from dinkster_memory import (
@@ -2589,6 +2590,8 @@ def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str,
         # attaches pack ids at collection, so a node cannot claim a pack.
         # The key is always present ("core" included) by frontend contract.
         entry["pack"] = pack_id
+        if native_inputs := execution.native_asset_inputs.get(type_id):
+            entry["nativeAssetInputs"] = dict(native_inputs)
         if (pack_id, type_id) in documented_nodes:
             entry["hasDocs"] = True
         entry["executionArms"] = list(state.execution_arms[type_id])
@@ -3545,6 +3548,10 @@ async def handle_submit(
             raise invalid_request(str(exc)) from exc
         graph = lowered.graph
         targets = list(lowered.targets)
+        if native_problems := native_asset_diagnostics(
+            graph, execution.schemas, targets, execution.native_asset_inputs
+        ):
+            raise EndpointError(400, "native-asset-encoder", native_problems[0].message)
         # Facts and FILE_3D binding read source bytes, so admission must precede both.
         remote_inputs: dict[str, list[AssetNeed]] = {}
         try:
@@ -3824,7 +3831,12 @@ async def handle_submit(
         consent = request.app.get(RUN_CONSENT_KEY)
         admitted = None
         if consent is not None and execution.schemas is not None:
-            plan = partner_call_plan(preflight_graph, targets, execution.schemas)
+            plan = partner_call_plan(
+                preflight_graph,
+                targets,
+                execution.schemas,
+                native_asset_inputs=execution.native_asset_inputs,
+            )
             if plan["calls"]:
                 admitted = await consent.admit(request, project, project_uid, scope)
         if check_destination is not None:

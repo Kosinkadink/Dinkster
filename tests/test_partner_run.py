@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from dinkster_assets import digest_bytes
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine
-from dinkster_graph import Graph, GraphNode, Link
+from dinkster_graph import Graph, GraphNode, Link, TypedLiteral, graph_to_wire
 from dinkster_protocol import Invocation
 from dinkster_schema import (
     Input,
@@ -302,6 +302,204 @@ def test_partner_media_is_private_and_reads_only_owned_verified_bytes() -> None:
             await operation("poll", {"gateway": base, "jobId": job_id})
             with pytest.raises(AccountError, match="does not match"):
                 await operation("read", {**read, "digest": descriptor["digest"]})
+
+    run_scenario(scenario())
+
+
+def test_native_partner_admission_is_host_scoped_and_revocable(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    import numpy as np
+    from aiohttp.test_utils import TestClient
+    from dinkster_engine import ExecutionRuntime, GraphCompileError, GraphValidationError
+    from dinkster_inference_wire.media_wire import register_media_types
+    from dinkster_registry import artifact_digest
+    from dinkster_schema import schema_signature, schema_to_wire
+    from dinkster_server import PackInfo, create_app
+    from dinkster_values import IMAGE_TYPE, MASK_TYPE
+    from dinkster_workers import load_manifest
+
+    from dinkster.packs import native_asset_inputs
+
+    class Source(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                "test.native",
+                body=(
+                    Output("image", TypeExpr.concrete(IMAGE_TYPE)),
+                    Output("mask", TypeExpr.concrete(MASK_TYPE)),
+                    Output("images", TypeExpr.list_of(TypeExpr.concrete(IMAGE_TYPE))),
+                ),
+            )
+
+        @classmethod
+        def execute(cls) -> dict[str, object]:
+            return {
+                "image": np.ones((2, 3, 3), dtype=np.float32),
+                "mask": np.ones((2, 3), dtype=np.float32),
+                "images": [np.ones((2, 3, 3), dtype=np.float32)] * 2,
+            }
+
+    class Remote(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                "dinkster.remote.nanobanana3.image",
+                body=(
+                    Input(
+                        "images",
+                        TypeExpr.asset_of(TypeExpr.concrete(IMAGE_TYPE)),
+                        accepts_list=True,
+                    ),
+                    Input("mask", TypeExpr.asset_of(TypeExpr.concrete(MASK_TYPE))),
+                    Input(
+                        "other", TypeExpr.asset_of(TypeExpr.concrete(IMAGE_TYPE)), required=False
+                    ),
+                    Output("pixels", TypeExpr.concrete(CORE_INT)),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, images: object, mask: object, other: object = None) -> dict[str, object]:
+            return {"pixels": int(np.asarray(images).sum() + np.asarray(mask).sum())}
+
+    async def scenario() -> None:
+        schemas = build_schemas([Source, Remote])
+        remote = Remote.define_schema().node_type
+        before = schema_to_wire(schemas[remote]), schema_signature(schemas[remote])
+        manifest_path = tmp_path / "dinkster-pack.toml"
+        manifest_path.write_text(
+            '[pack]\nname="dinkster-nodes-remote"\npublisher="dinkster"\n'
+            'node-source="remote-gateway-catalog"\nnamespaces=["dinkster.remote"]\n'
+            '[pack.capabilities]\n"remote.native-png-inputs"="1.0.0"\n'
+            '[pack.entry]\nnodes="unused:NODES"\n'
+        )
+        manifest = load_manifest(manifest_path)
+        info = PackInfo(
+            "Remote", publisher="dinkster", artifact_digest=artifact_digest(b"installed")
+        )
+        allowed = native_asset_inputs(manifest, schemas, info, trusted=True)
+        assert allowed == {remote: {"images": IMAGE_TYPE, "mask": MASK_TYPE}}
+        assert native_asset_inputs(manifest, schemas, info, trusted=False) == {}
+        assert (
+            native_asset_inputs(replace(manifest, capabilities=()), schemas, info, trusted=True)
+            == {}
+        )
+        assert (
+            native_asset_inputs(replace(manifest, name="foreign"), schemas, info, trusted=True)
+            == {}
+        )
+        assert (
+            native_asset_inputs(manifest, schemas, replace(info, artifact_digest=""), trusted=True)
+            == {}
+        )
+        registry = TypeRegistry()
+        register_core_types(registry)
+        register_media_types(registry)
+        worker = InProcessWorker(build_node_types([Source, Remote]), registry)
+        runtime = ExecutionRuntime(worker=worker, schemas=schemas, native_asset_inputs=allowed)
+        engine = Engine(
+            schemas=schemas,
+            registry=registry,
+            worker=worker,
+            cache=MemoryLRUCache(),
+            on_event=lambda event: None,
+            pin_execution=lambda: runtime,
+        )
+        graph = Graph(
+            {
+                "source": GraphNode("test.native"),
+                "remote": GraphNode(
+                    remote, {"images": Link("source", "image"), "mask": Link("source", "mask")}
+                ),
+            }
+        )
+        assert (
+            partner_call_plan(graph, ["remote"], schemas, native_asset_inputs=allowed)["problems"]
+            == []
+        )
+        assert partner_call_plan(graph, ["remote"], schemas)["problems"]
+        async with TestClient(
+            TestServer(
+                create_app(
+                    lambda event: engine,
+                    schemas,
+                    node_packs={remote: manifest.name},
+                    packs={manifest.name: info},
+                )
+            )
+        ) as client:
+            catalog = await (await client.get("/api/nodes")).json()
+            assert catalog["nodes"][remote]["nativeAssetInputs"] == allowed[remote]
+            compiled = await engine.compile_for_execution(graph, ["remote"])
+            result = await engine.run(compiled.graph, ["remote"])
+            assert result.outputs["remote"]["pixels"].resolve() == 24
+            listed = Graph(
+                {
+                    **graph.nodes,
+                    "remote": GraphNode(
+                        remote, {"images": Link("source", "images"), "mask": Link("source", "mask")}
+                    ),
+                }
+            )
+            compiled_list = await engine.compile_for_execution(listed, ["remote"])
+            result = await engine.run(compiled_list.graph, ["remote"])
+            assert result.outputs["remote"]["pixels"].resolve() == 42
+            for input_id, output_id in (("mask", "image"), ("images", "mask"), ("other", "image")):
+                bad = Graph(
+                    {
+                        **graph.nodes,
+                        "remote": GraphNode(
+                            remote,
+                            {
+                                **cast(GraphNode, graph.nodes["remote"]).inputs,
+                                input_id: Link("source", output_id),
+                            },
+                        ),
+                    }
+                )
+                with pytest.raises(GraphCompileError, match="host-approved"):
+                    await engine.compile_for_execution(bad, ["remote"])
+                refused = await client.post(
+                    "/api/jobs",
+                    json={
+                        "clientId": "native",
+                        "jobId": "denied",
+                        "graph": graph_to_wire(bad),
+                        "targets": ["remote"],
+                    },
+                )
+                assert refused.status == 400
+                assert (await refused.json())["error"] == "native-asset-encoder"
+            runtime = replace(runtime, native_asset_inputs={})
+            withdrawn = await (await client.get("/api/nodes")).json()
+            assert "nativeAssetInputs" not in withdrawn["nodes"][remote]
+            encoded = Graph(
+                {
+                    "remote": GraphNode(
+                        remote,
+                        {
+                            name: TypedLiteral(
+                                f"asset<{kind}>",
+                                {
+                                    "digest": "sha256:" + "a" * 64,
+                                    "name": name + ".png",
+                                    "size": 1,
+                                    "mediaType": "image/png",
+                                },
+                            )
+                            for name, kind in (("images", IMAGE_TYPE), ("mask", MASK_TYPE))
+                        },
+                    )
+                }
+            )
+            assert (await engine.compile_for_execution(encoded, ["remote"])).graph == encoded
+            with pytest.raises(GraphCompileError, match="host-approved"):
+                await engine.compile_for_execution(graph, ["remote"])
+            with pytest.raises(GraphValidationError):
+                await engine.run(graph, ["remote"])
+        assert before == (schema_to_wire(schemas[remote]), schema_signature(schemas[remote]))
 
     run_scenario(scenario())
 
