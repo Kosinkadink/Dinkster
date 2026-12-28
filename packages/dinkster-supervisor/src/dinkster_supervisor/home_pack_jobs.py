@@ -6,20 +6,27 @@ import asyncio
 import json
 import secrets
 import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
+import aiohttp
 from aiohttp import web
 from dinkster_shared_routes.pack_jobs import (
     INSTALL_KEY,
     PACK_JOB_CALL_KEY,
     PACK_JOB_REVOKE_KEY,
+    PACK_TARGET_KEY,
     READBACK_PATHS,
+    RECONNECT_PATH,
+    TARGET_PREFIX,
     InstallControls,
     PackContinuation,
     PackJobManager,
     PackJobRequest,
     PackRevocation,
+    PackTargetRequest,
     PreparationBody,
     install_routes_group,
     proxy_pack_readback,
@@ -27,19 +34,41 @@ from dinkster_shared_routes.pack_jobs import (
 )
 from dinkster_store.account_session import native_session_expiry
 from dinkster_store.http_endpoints import EndpointError, Handler, install_routes
-from dinkster_store.machine_authority import MachineCaller
+from dinkster_store.machine_authority import (
+    TARGET_CONTEXT_HEADER,
+    MachineAuthority,
+    MachineCaller,
+    credential_verifier,
+)
 from dinkster_store.primitives import read_text
 
 from .environment_runtime import engine_connection
+from .environment_state import read_environment_identity
 from .home_setup import SetupJobs, SetupRefused
 
 _ROOT_KEY: web.RequestKey[Path] = web.RequestKey("pack_job_installation")
 
 
+@dataclass(frozen=True)
+class _PackTarget:
+    root: Path
+    project: str
+    origin: str
+    installation: str
+    issuer: str | None
+
+
 class PackJobs:
-    def __init__(self, jobs: SetupJobs, entry_public_key: str) -> None:
+    def __init__(
+        self,
+        jobs: SetupJobs,
+        authority: MachineAuthority,
+        start: Callable[[Path], Awaitable[None]],
+    ) -> None:
         self._jobs = jobs
-        self._entry_public_key = entry_public_key
+        self._authority = authority
+        self._entry_public_key = authority.public_key
+        self._start = start
         self._runner: web.AppRunner | None = None
         self._url = ""
         self._lock = asyncio.Lock()
@@ -48,6 +77,9 @@ class PackJobs:
         self._preparations: dict[tuple[Path, str, str], str] = {}
         self._continuations: dict[tuple[Path, str, str], PackContinuation] = {}
         self._revoked: dict[tuple[Path, str, str], float] = {}
+        self._projects: dict[tuple[Path, str, str], str] = {}
+        self._targets: dict[tuple[Path, str, str], _PackTarget] = {}
+        self._reconnecting: dict[tuple[Path, str, str], asyncio.Task[dict[str, str]]] = {}
 
     async def open(self) -> None:
         async with self._lock:
@@ -56,6 +88,7 @@ class PackJobs:
             app = web.Application()
             app[PACK_JOB_CALL_KEY] = self.call
             app[PACK_JOB_REVOKE_KEY] = self.revoke
+            app[PACK_TARGET_KEY] = self.target
 
             async def admit(request: web.Request, decode: Handler) -> web.StreamResponse:
                 values = request.headers.getall("Authorization", [])
@@ -78,7 +111,7 @@ class PackJobs:
             install_routes(app, routes, guard=admit)
 
             async def readback_guard(request: web.Request, decode: Handler) -> web.StreamResponse:
-                if request.path not in READBACK_PATHS:
+                if request.path not in READBACK_PATHS | {RECONNECT_PATH}:
                     raise EndpointError(
                         403, "readback-only", "Only retained job readback is allowed."
                     )
@@ -93,7 +126,9 @@ class PackJobs:
             async def cancel(request: web.Request, body: PreparationBody) -> web.Response:
                 return await self._public_readback(request, body, cancel=True)
 
-            app[INSTALL_KEY] = InstallControls(unavailable, status, cancel, unavailable)
+            app[INSTALL_KEY] = InstallControls(
+                unavailable, status, cancel, unavailable, self.reconnect
+            )
             install_routes(app, install_routes_group, guard=readback_guard)
             runner = web.AppRunner(app, access_log=None)
             await runner.setup()
@@ -157,6 +192,7 @@ class PackJobs:
                     except KeyError:
                         self._preparations.pop(key, None)
                         self._continuations.pop(key, None)
+                        self._projects.pop(key, None)
                 retained = {
                     (key[0], continuation.source, continuation.revision)
                     for key, continuation in self._continuations.items()
@@ -178,6 +214,7 @@ class PackJobs:
                 preparation = cast("str", job["id"])
                 key = root, body.owner, preparation
                 self._preparations[key] = preparation
+                self._projects[key] = cast(str, body.project)
                 if body.continuation is not None:
                     async with self._lock:
                         continuation = body.continuation
@@ -243,6 +280,17 @@ class PackJobs:
     async def _public_readback(
         self, request: web.Request, body: PreparationBody, *, cancel: bool
     ) -> web.Response:
+        caller, verifier = self._context(request)
+        return await self.readback(
+            request[_ROOT_KEY],
+            body.preparation,
+            cancel=cancel,
+            caller=caller,
+            verifier=verifier,
+        )
+
+    @staticmethod
+    def _context(request: web.Request) -> tuple[MachineCaller, str]:
         try:
             names = ("Origin", "Local", "Expires", "Verifier")
             values: list[str] = []
@@ -257,13 +305,52 @@ class PackJobs:
             raise EndpointError(
                 403, "invalid-pack-context", "Invalid job readback context."
             ) from None
-        return await self.readback(
-            request[_ROOT_KEY],
-            body.preparation,
-            cancel=cancel,
-            caller=caller,
-            verifier=verifier,
-        )
+        return caller, verifier
+
+    async def _owned_key(
+        self,
+        root: Path,
+        preparation: str,
+        caller: MachineCaller,
+        verifier: str,
+    ) -> tuple[Path, str, str]:
+        matches = [
+            (key, continuation)
+            for key, continuation in self._continuations.items()
+            if key[0] == root
+            and key[2] == preparation
+            and caller.origin == continuation.origin
+            and secrets.compare_digest(verifier, continuation.verifier)
+        ]
+        if not caller.local or not time.time() < caller.expires <= time.time() + 30:
+            raise EndpointError(
+                403, "local-operator-required", "Local Manage software is required."
+            )
+        if len(matches) != 1:
+            raise EndpointError(404, "preparation-not-found", "No such owned pack preparation.")
+        key, continuation = matches[0]
+        lifecycle = root, continuation.source, continuation.revision
+        valid = continuation.expires is None or continuation.expires > time.time()
+        if valid and continuation.native_path is not None:
+            try:
+                state: object = json.loads(
+                    await asyncio.to_thread(read_text, Path(continuation.native_path))
+                )
+                valid = (
+                    isinstance(state, dict)
+                    and native_session_expiry(
+                        cast("dict[str, object]", state),
+                        cast("str", continuation.native_session),
+                    )
+                    is not None
+                )
+            except (OSError, ValueError):
+                valid = False
+        if not valid:
+            self._revoked[lifecycle] = time.time() + 30
+        if lifecycle in self._revoked:
+            raise EndpointError(403, "account-session-ended", "Installation authority ended.")
+        return key
 
     async def readback(
         self,
@@ -276,42 +363,7 @@ class PackJobs:
     ) -> web.Response:
         """Read or cancel exactly one retained job, never recover a general principal."""
         async with self._lock:
-            matches = [
-                (key, continuation)
-                for key, continuation in self._continuations.items()
-                if key[0] == root
-                and key[2] == preparation
-                and caller.origin == continuation.origin
-                and secrets.compare_digest(verifier, continuation.verifier)
-            ]
-            if not caller.local or not time.time() < caller.expires <= time.time() + 30:
-                raise EndpointError(
-                    403, "local-operator-required", "Local Manage software is required."
-                )
-            if len(matches) != 1:
-                raise EndpointError(404, "preparation-not-found", "No such owned pack preparation.")
-            key, continuation = matches[0]
-            lifecycle = root, continuation.source, continuation.revision
-            valid = continuation.expires is None or continuation.expires > time.time()
-            if valid and continuation.native_path is not None:
-                try:
-                    state: object = json.loads(
-                        await asyncio.to_thread(read_text, Path(continuation.native_path))
-                    )
-                    valid = (
-                        isinstance(state, dict)
-                        and native_session_expiry(
-                            cast("dict[str, object]", state),
-                            cast("str", continuation.native_session),
-                        )
-                        is not None
-                    )
-                except (OSError, ValueError):
-                    valid = False
-            if not valid:
-                self._revoked[lifecycle] = time.time() + 30
-            if lifecycle in self._revoked:
-                raise EndpointError(403, "account-session-ended", "Installation authority ended.")
+            key = await self._owned_key(root, preparation, caller, verifier)
             try:
                 current = self._preparations[key]
                 if cancel:
@@ -354,14 +406,176 @@ class PackJobs:
                 result["result"] = outcome
         if job.get("error") is not None:
             result["error"] = job["error"]
+        for key in self._targets:
+            if key[2] == preparation:
+                result["reconnect"] = self._target_snapshot(key)
         return result
 
+    def _target_snapshot(self, key: tuple[Path, str, str]) -> dict[str, object]:
+        target = self._targets[key]
+        task = self._reconnecting[key]
+        result: dict[str, object] = {"state": "starting", "project": target.project}
+        if task.done():
+            if task.cancelled() or task.exception() is not None:
+                result.update(state="failed", error="reconnect-failed")
+            else:
+                result.update(
+                    state="available",
+                    basePath=TARGET_PREFIX + key[2],
+                    installationId=target.installation,
+                    engine="main",
+                    instance=task.result()["instance"],
+                    authentication="target-required",
+                )
+        return result
+
+    async def reconnect(self, request: web.Request, body: PreparationBody) -> web.Response:
+        caller, verifier = self._context(request)
+        async with self._lock:
+            key = await self._owned_key(request[_ROOT_KEY], body.preparation, caller, verifier)
+            job = await self._jobs.get(self._preparations[key])
+            if job["operation"] != "packs-apply" or job["state"] != "completed":
+                raise EndpointError(
+                    409, "installation-not-complete", "Wait for installation success."
+                )
+            outcome = cast(dict[str, object], job["result"])
+            destination = outcome.get("destination")
+            identity = outcome.get("preferredEnvironmentId")
+            if not isinstance(destination, str) or not isinstance(identity, str):
+                raise EndpointError(
+                    409, "separate-install-required", "No reviewed sibling to open."
+                )
+            root = Path(destination)
+            if (
+                root == key[0]
+                or await asyncio.to_thread(read_environment_identity, root) != identity
+            ):
+                raise EndpointError(409, "installation-changed", "The reviewed sibling changed.")
+            if key not in self._targets:
+                if len(self._targets) >= 64:
+                    raise EndpointError(
+                        503, "too-many-targets", "Too many installation targets are open."
+                    )
+                self._targets[key] = _PackTarget(
+                    root,
+                    self._projects[key],
+                    cast(str, caller.origin),
+                    identity,
+                    self._continuations[key].issuer,
+                )
+            previous = self._reconnecting.get(key)
+            if previous is None or (
+                previous.done() and (previous.cancelled() or previous.exception() is not None)
+            ):
+
+                async def start() -> dict[str, str]:
+                    # A disconnected acknowledgement never cancels the accepted
+                    # open. Retrying adopts this exact target, never repeats Apply.
+                    async with self._lock:
+                        await self._owned_key(key[0], key[2], caller, verifier)
+                    await self._start(root)
+                    # Startup may outlast the ingress assertion. Recheck the
+                    # retained session before the internal, credential-free probe.
+                    current = replace(caller, expires=time.time() + 30)
+                    async with self._lock:
+                        await self._owned_key(key[0], key[2], current, verifier)
+                    return await self._target_connection(key, current)
+
+                task = asyncio.create_task(start())
+                task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+                self._reconnecting[key] = task
+            state = self._target_snapshot(key)
+        return web.json_response(
+            {"preparation": body.preparation, "state": "applied", "reconnect": state},
+            status=202 if state["state"] == "starting" else 200,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def target(self, request: web.Request, body: PackTargetRequest) -> web.Response:
+        result = await self.resolve_target(request[_ROOT_KEY], body)
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
+
+    async def resolve_target(
+        self, source: Path | None, body: PackTargetRequest
+    ) -> dict[str, object]:
+        caller = body.caller
+        if not caller.local or not time.time() < caller.expires <= time.time() + 30:
+            raise EndpointError(
+                403, "local-operator-required", "Local Manage software is required."
+            )
+        matches = [
+            (key, target)
+            for key, target in self._targets.items()
+            if key[2] == body.preparation
+            and (source is None or key[0] == source)
+            and target.origin == caller.origin
+        ]
+        if len(matches) != 1:
+            raise EndpointError(404, "target-not-found", "No such installation target.")
+        key, target = matches[0]
+        state = self._target_snapshot(key)
+        if state["state"] != "available":
+            raise EndpointError(503, "target-unavailable", "The installed engine is not available.")
+        if await asyncio.to_thread(read_environment_identity, target.root) != target.installation:
+            raise EndpointError(409, "installation-changed", "The reviewed sibling changed.")
+        connection = await self._target_connection(key, caller)
+        # This assertion only restricts routing. The target must authenticate
+        # the presented credential and apply its own project permissions.
+        restricted = replace(
+            caller,
+            target_person=key[1],
+            target_project=target.project,
+            target_issuer=target.issuer,
+        )
+        return {
+            "url": connection["url"],
+            "headers": self._authority.forward_context(
+                restricted, body.method, body.path, body.verifier
+            ),
+        }
+
+    async def _target_connection(
+        self, key: tuple[Path, str, str], caller: MachineCaller
+    ) -> dict[str, str]:
+        target = self._targets[key]
+        try:
+            connection = await self.bind(target.root, "main")
+            # Older supervisors or children may ignore ordinary-route context.
+            # Prove the entire target path supports it before forwarding a write.
+            probe = replace(caller, target_person=key[1], target_project=target.project)
+            headers = self._authority.forward_context(
+                probe, "GET", "/api/health", credential_verifier(None)
+            )
+            async with (
+                aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session,
+                session.get(
+                    connection["url"] + "/api/health", headers=headers, allow_redirects=False
+                ) as response,
+            ):
+                if response.status != 200 or response.headers.get(TARGET_CONTEXT_HEADER) != "1":
+                    raise ValueError("Target authentication context is unsupported")
+            return connection
+        except (OSError, ValueError, aiohttp.ClientError, TimeoutError):
+            raise EndpointError(
+                503,
+                "target-unavailable",
+                "The installed engine cannot verify target authentication.",
+            ) from None
+
     async def close(self) -> None:
+        tasks = tuple(self._reconnecting.values())
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         async with self._lock:
             self._capabilities.clear()
             self._bindings.clear()
             self._continuations.clear()
             self._revoked.clear()
+            self._targets.clear()
+            self._reconnecting.clear()
+            self._projects.clear()
             runner, self._runner = self._runner, None
             self._url = ""
         if runner is not None:

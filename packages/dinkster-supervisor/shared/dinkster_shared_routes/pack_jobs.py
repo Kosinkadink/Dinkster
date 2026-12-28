@@ -19,6 +19,8 @@ from dinkster_store.machine_authority import CALLER_KEY, MachineCaller, credenti
 from dinkster_store.primitives import read_text
 
 PATH = "/supervisor/pack-jobs"
+RECONNECT_PATH = "/api/packs/install/preparation/reconnect"
+TARGET_PREFIX = "/api/packs/install/targets/"
 routes = Routes("pack-jobs", error_headers={"Cache-Control": "no-store"})
 install_routes_group = Routes("packs", error_headers={"Cache-Control": "no-store"})
 
@@ -75,6 +77,7 @@ class InstallControls:
     status: Callable[[web.Request, PreparationBody], Awaitable[web.Response]]
     cancel: Callable[[web.Request, PreparationBody], Awaitable[web.Response]]
     apply: Callable[[web.Request, ApplyBody], Awaitable[web.Response]]
+    reconnect: Callable[[web.Request, PreparationBody], Awaitable[web.Response]]
 
 
 INSTALL_KEY: web.AppKey[InstallControls] = web.AppKey("pack_install_controls")
@@ -189,6 +192,19 @@ async def apply(request: web.Request, *, body: ApplyBody) -> web.Response:
     return await request.app[INSTALL_KEY].apply(request, body)
 
 
+@install_routes_group.post(
+    RECONNECT_PATH,
+    audience={"frontend"},
+    capability="settings:write",
+    operator=True,
+    person_only=True,
+    body=PreparationBody,
+    strict=True,
+)
+async def reconnect(request: web.Request, *, body: PreparationBody) -> web.Response:
+    return await request.app[INSTALL_KEY].reconnect(request, body)
+
+
 @dataclass(frozen=True)
 class PackJobManager:
     url: str
@@ -275,6 +291,37 @@ class PackJobRequest:
             raise ValueError("Supply the owned preparation and its reviewed apply choice.")
 
 
+@dataclass(frozen=True)
+class PackTargetRequest:
+    preparation: str
+    caller: MachineCaller
+    method: str
+    path: str
+    verifier: str
+
+    def __post_init__(self) -> None:
+        address = urlsplit(self.path)
+        if (
+            not self.preparation
+            or self.method not in {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+            or not self.path.startswith("/")
+            or address.scheme
+            or address.netloc
+            or address.fragment
+            or len(self.verifier) != 64
+            or any(char not in "0123456789abcdef" for char in self.verifier)
+        ):
+            raise ValueError("Invalid installation target request.")
+
+
+PACK_TARGET_KEY: web.AppKey[Callable[[web.Request, PackTargetRequest], Awaitable[web.Response]]] = (
+    web.AppKey("pack_target")
+)
+TARGET_RESOLVER_KEY: web.AppKey[
+    Callable[[web.Request, PackTargetRequest], Awaitable[dict[str, object]]]
+] = web.AppKey("pack_target_resolver")
+
+
 PACK_JOB_CALL_KEY: web.AppKey[Callable[[web.Request, PackJobRequest], Awaitable[web.Response]]] = (
     web.AppKey("pack_job_call")
 )
@@ -293,13 +340,26 @@ async def revoke(request: web.Request, *, body: PackRevocation) -> web.Response:
     return await request.app[PACK_JOB_REVOKE_KEY](request, body)
 
 
+@routes.post(
+    PATH + "/target", audience={"peer"}, capability=None, body=PackTargetRequest, strict=True
+)
+async def target(request: web.Request, *, body: PackTargetRequest) -> web.Response:
+    return await request.app[PACK_TARGET_KEY](request, body)
+
+
 async def call_pack_manager(
-    manager_path: Path | None, body: PackJobRequest | PackRevocation
+    manager_path: Path | None, body: PackJobRequest | PackRevocation | PackTargetRequest
 ) -> tuple[int, dict[str, object]]:
     """Make one private request; never retry an installation mutation."""
     try:
         manager = await asyncio.to_thread(PackJobManager.read, manager_path)
-        suffix = "/revoke" if isinstance(body, PackRevocation) else ""
+        suffix = (
+            "/revoke"
+            if isinstance(body, PackRevocation)
+            else "/target"
+            if isinstance(body, PackTargetRequest)
+            else ""
+        )
         async with (
             aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session,
             session.post(

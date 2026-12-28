@@ -104,7 +104,12 @@ from aiohttp.web_log import AccessLogger
 from dinkster_shared_routes.pack_jobs import (
     MANAGER_PATH_ENV,
     READBACK_PATHS,
+    RECONNECT_PATH,
+    TARGET_PREFIX,
+    TARGET_RESOLVER_KEY,
     PackJobManager,
+    PackTargetRequest,
+    call_pack_manager,
     proxy_pack_readback,
 )
 from dinkster_store.http_endpoints import (
@@ -123,8 +128,10 @@ from dinkster_store.http_policy import while_connected
 from dinkster_store.machine_authority import (
     AUTHORITY_KEY,
     CALLER_HEADER,
+    CALLER_KEY,
     SUPERVISOR_KEY_ENV,
     MachineAuthority,
+    credential_verifier,
     install_machine_authority,
 )
 from dinkster_store.primitives import read_bytes
@@ -358,6 +365,8 @@ PACK_MANAGER_KEY: web.AppKey[Path | None] = web.AppKey("supervisor_pack_manager"
 SESSION_KEY: web.AppKey[aiohttp.ClientSession] = web.AppKey("supervisor_session")
 WEBSOCKETS_KEY: web.AppKey[set[web.WebSocketResponse]] = web.AppKey("supervisor_websockets")
 HTTP_TASKS_KEY: web.AppKey[set[asyncio.Task[None]]] = web.AppKey("supervisor_http_tasks")
+TARGET_SOCKETS_KEY: web.AppKey[set[web.WebSocketResponse]] = web.AppKey("target_websockets")
+TARGET_TASKS_KEY: web.AppKey[set[asyncio.Task[None]]] = web.AppKey("target_http_tasks")
 RESTART_KEY: web.AppKey[Callable[[], Awaitable[None]] | None] = web.AppKey("supervisor_restart")
 CORS_KEY: web.AppKey[frozenset[str]] = web.AppKey("supervisor_cors")
 INSTANCE_KEY: web.AppKey[str | None] = web.AppKey("supervisor_instance")
@@ -698,7 +707,11 @@ def _not_ready(link: EngineLink) -> web.Response:
 
 
 async def proxy_to_engine(request: web.Request, *, origin: str | None = None) -> web.StreamResponse:
-    operation = _proxy_to_engine(request, origin=origin)
+    operation = (
+        _proxy_pack_target(request)
+        if request.path.startswith(TARGET_PREFIX)
+        else _proxy_to_engine(request, origin=origin)
+    )
     if (
         request.method in {"GET", "HEAD"}
         and request.headers.get("Upgrade", "").lower() != "websocket"
@@ -707,12 +720,82 @@ async def proxy_to_engine(request: web.Request, *, origin: str | None = None) ->
     return await operation
 
 
+async def _proxy_pack_target(request: web.Request) -> web.StreamResponse:
+    preparation, separator, suffix = request.path[len(TARGET_PREFIX) :].partition("/")
+    path = "/" + suffix
+    target_url = URL(path).with_query(request.rel_url.query)
+    canonical = target_url.path
+    if (
+        not preparation
+        or not separator
+        or target_url.is_absolute()
+        or canonical != path
+        or canonical == "/api/account/home-setup"
+        or canonical == "/api/packs/install"
+        or canonical.startswith("/api/packs/install/")
+        or canonical == "/supervisor"
+        or (
+            canonical.startswith("/supervisor/")
+            and (canonical != STATUS_PATH or request.method != "GET")
+        )
+    ):
+        return EndpointError(404, "target-path-unavailable", "No such target route.").response()
+    # Browsers send a longer-path cookie before the source's root cookie.
+    # aiohttp otherwise chooses the last duplicate, which would cross sessions.
+    headers = request.headers.copy()
+    cookies: list[str] = []
+    account_seen = False
+    for value in request.headers.getall("Cookie", []):
+        for part in value.split(";"):
+            name = part.strip().partition("=")[0]
+            if name == "dinkster_account":
+                if account_seen:
+                    continue
+                account_seen = True
+            cookies.append(part.strip())
+    if cookies:
+        headers["Cookie"] = "; ".join(cookies)
+    target_request = request.clone(rel_url=target_url, headers=headers)
+    try:
+        body = PackTargetRequest(
+            preparation,
+            request[CALLER_KEY],
+            request.method,
+            target_request.rel_url.path_qs,
+            credential_verifier(target_request),
+        )
+        resolver = request.app.get(TARGET_RESOLVER_KEY)
+        if resolver is None:
+            raise EndpointError(503, "target-unavailable", "No managed target connection.")
+        result = await resolver(request, body)
+        url = cast(str, result["url"])
+        link = EngineLink(state="ready", base_url=url)
+        return await _proxy_to_engine(
+            target_request,
+            origin=url,
+            link=link,
+            target_prefix=TARGET_PREFIX + preparation,
+            caller_headers=cast("dict[str, str]", result["headers"]),
+        )
+    except EndpointError as error:
+        return error.response()
+
+
 async def _proxy_to_engine(
-    request: web.Request, *, origin: str | None = None
+    request: web.Request,
+    *,
+    origin: str | None = None,
+    link: EngineLink | None = None,
+    target_prefix: str | None = None,
+    caller_headers: dict[str, str] | None = None,
 ) -> web.StreamResponse:
-    link = request.app[LINK_KEY]
+    link = link or request.app[LINK_KEY]
     manager_path = request.app.get(PACK_MANAGER_KEY)
-    if request.method == "POST" and request.path in READBACK_PATHS and manager_path is not None:
+    if (
+        request.method == "POST"
+        and request.path in READBACK_PATHS | {RECONNECT_PATH}
+        and manager_path is not None
+    ):
         try:
             manager = await asyncio.to_thread(PackJobManager.read, manager_path)
             answer = await proxy_pack_readback(request, manager)
@@ -755,7 +838,13 @@ async def _proxy_to_engine(
             return web.json_response({"error": "update-conflict"}, status=409)
         link.update_lease = (token, now + 300) if action == "reserve" else None
     if request.headers.get("Upgrade", "").lower() == "websocket":
-        return await _proxy_ws(request, link, origin=origin)
+        return await _proxy_ws(
+            request,
+            link,
+            origin=origin,
+            target_prefix=target_prefix,
+            caller_headers=caller_headers,
+        )
 
     session = request.app[SESSION_KEY]
     url = link.base_url + str(request.rel_url)
@@ -765,7 +854,9 @@ async def _proxy_to_engine(
         if name.lower() not in _HOP_BY_HOP
         and name.lower() not in {"x-dinkster-shutdown-token", CALLER_HEADER.lower()}
     }
-    if (authority := request.app.get(AUTHORITY_KEY)) is not None:
+    if caller_headers is not None:
+        headers.update(caller_headers)
+    elif (authority := request.app.get(AUTHORITY_KEY)) is not None:
         headers.update(authority.forward(request))
     if request.path == "/api/account/home-setup":
         # Home and the managed supervisor are two separate hops. Preserve the
@@ -797,6 +888,8 @@ async def _proxy_to_engine(
     )
     tasks = request.app[HTTP_TASKS_KEY]
     tasks.add(request.task)
+    if target_prefix is not None:
+        request.app[TARGET_TASKS_KEY].add(request.task)
     response: web.StreamResponse | None = None
     try:
         async with contextlib.AsyncExitStack() as stack:
@@ -839,6 +932,12 @@ async def _proxy_to_engine(
                     continue
                 if strip_cors and lowered.startswith("access-control-"):
                     continue
+                if (
+                    target_prefix is not None
+                    and lowered == "set-cookie"
+                    and value.startswith("dinkster_account=")
+                ):
+                    value = value.replace("Path=/", "Path=" + target_prefix + "/")
                 response.headers.add(name, value)
             await response.prepare(request)
             async for chunk in upstream.content.iter_chunked(64 * 1024):
@@ -857,10 +956,16 @@ async def _proxy_to_engine(
         return web.json_response({"error": "engine-unreachable", "status": STATUS_PATH}, status=502)
     finally:
         tasks.discard(request.task)
+        request.app[TARGET_TASKS_KEY].discard(request.task)
 
 
 async def _proxy_ws(
-    request: web.Request, link: EngineLink, *, origin: str | None = None
+    request: web.Request,
+    link: EngineLink,
+    *,
+    origin: str | None = None,
+    target_prefix: str | None = None,
+    caller_headers: dict[str, str] | None = None,
 ) -> web.WebSocketResponse:
     """Proxy engine events and frontend development sockets; close both sides together."""
     protocols = tuple(
@@ -873,8 +978,14 @@ async def _proxy_ws(
     headers = {
         name: value
         for name, value in request.headers.items()
-        if name.lower() not in _HOP_BY_HOP and not name.lower().startswith("sec-websocket-")
+        if name.lower() not in _HOP_BY_HOP
+        and not name.lower().startswith("sec-websocket-")
+        and name.lower() not in {"x-dinkster-shutdown-token", CALLER_HEADER.lower()}
     }
+    if caller_headers is not None:
+        headers.update(caller_headers)
+    elif (authority := request.app.get(AUTHORITY_KEY)) is not None:
+        headers.update(authority.forward(request))
     if origin is not None:
         headers = {name: value for name, value in headers.items() if name.lower() != "origin"}
         headers["Origin"] = origin
@@ -914,6 +1025,8 @@ async def _proxy_ws(
 
     sockets = request.app[WEBSOCKETS_KEY]
     sockets.add(server_ws)
+    if target_prefix is not None:
+        request.app[TARGET_SOCKETS_KEY].add(server_ws)
     try:
         async with client_ws:
             await server_ws.prepare(request)
@@ -935,6 +1048,7 @@ async def _proxy_ws(
         log.warning("websocket proxy error for %s: %s", url, exc)
     finally:
         sockets.discard(server_ws)
+        request.app[TARGET_SOCKETS_KEY].discard(server_ws)
         await server_ws.close()
     return server_ws
 
@@ -982,6 +1096,18 @@ def create_supervisor_app(
     app[PACK_MANAGER_KEY] = pack_manager_path
     app[WEBSOCKETS_KEY] = set()
     app[HTTP_TASKS_KEY] = set()
+    app[TARGET_SOCKETS_KEY] = set()
+    app[TARGET_TASKS_KEY] = set()
+
+    async def resolve_target(request: web.Request, body: PackTargetRequest) -> dict[str, object]:
+        status, result = await call_pack_manager(pack_manager_path, body)
+        if status != 200:
+            raise EndpointError(
+                status, str(result.get("error", "target-unavailable")), "Target unavailable."
+            )
+        return result
+
+    app[TARGET_RESOLVER_KEY] = resolve_target
     app[RESTART_KEY] = restart
     app[CORS_KEY] = frozenset(allow_origins)
     app[INSTANCE_KEY] = instance

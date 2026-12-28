@@ -3586,6 +3586,22 @@
       "bodyLimit": 1048576
     },
     {
+      "listener": "pack-manager",
+      "area": "pack-jobs",
+      "name": "target",
+      "method": "POST",
+      "path": "/supervisor/pack-jobs/target",
+      "params": [],
+      "audience": [
+        "peer"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
       "listener": "engine",
       "area": "packExtensions",
       "name": "callFunction",
@@ -3772,6 +3788,22 @@
       "name": "prepare",
       "method": "POST",
       "path": "/api/packs/install/prepare",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "reconnect",
+      "method": "POST",
+      "path": "/api/packs/install/preparation/reconnect",
       "params": [],
       "audience": [
         "frontend"

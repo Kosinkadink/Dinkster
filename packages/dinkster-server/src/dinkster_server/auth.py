@@ -28,6 +28,7 @@ from aiohttp import web
 from aiohttp.web_urldispatcher import ResourceRoute, SystemRoute
 from dinkster_library import LibraryClient, LibraryError
 from dinkster_store.http_endpoints import EndpointError, endpoint_for
+from dinkster_store.machine_authority import CALLER_KEY, TARGET_CONTEXT_HEADER
 from dinkster_store.primitives import open_sqlite, read_text
 from dinkster_token_verifier import TokenVerifier  # pyright: ignore[reportMissingTypeStubs]
 
@@ -1199,6 +1200,39 @@ def install_auth(
         raw = request[RAW_PRINCIPAL_KEY]
         if raw.browser_session_id is not None and browser_principal is None:
             return refusal(401, "account-session-ended")
+        caller = request.get(CALLER_KEY)
+        if (
+            caller is not None
+            and caller.target_person is not None
+            and request.path
+            not in {
+                "/api/account",
+                "/api/account/sign-in",
+                "/api/account/sign-in/code",
+                "/api/account/sign-out",
+                "/api/health",
+            }
+        ):
+            # A completed installation only chooses a route. It never recovers
+            # the source identity or substitutes the target's unsigned operator.
+            if not caller.local:
+                return refusal(403, "local-operator-required", "Local target access is required.")
+            if (
+                not raw.is_person
+                or raw.principal_id != caller.target_person
+                or (caller.target_issuer is not None and raw.issuer != caller.target_issuer)
+            ):
+                return refusal(
+                    401, "target-sign-in-required", "Sign in normally on the installed engine."
+                )
+            from .projects import validate_project
+
+            try:
+                await validate_project(request, caller.target_project)
+            except (EndpointError, web.HTTPException):
+                return refusal(
+                    403, "target-project-unavailable", "The initiating project is unavailable."
+                )
         if (
             authenticator is not None
             and raw.kind != "agent"
@@ -1295,3 +1329,10 @@ def install_auth(
     if federated_asset_paths:
         app.middlewares.append(federated_authority_errors)
     app.middlewares.append(authenticate)
+
+    async def target_context(request: web.Request, response: web.StreamResponse) -> None:
+        caller = request.get(CALLER_KEY)
+        if caller is not None and caller.target_person is not None:
+            response.headers[TARGET_CONTEXT_HEADER] = "1"
+
+    app.on_response_prepare.append(target_context)

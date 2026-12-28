@@ -11,7 +11,7 @@ import hashlib
 import json
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import cast
 
 from aiohttp import web
@@ -22,6 +22,7 @@ from .http_endpoints import EndpointError
 from .http_policy import local_browser_request
 
 CALLER_HEADER = "X-Dinkster-Machine-Caller"
+TARGET_CONTEXT_HEADER = "X-Dinkster-Target-Context"
 SUPERVISOR_KEY_ENV = "DINKSTER_MACHINE_SUPERVISOR_KEY"
 _LEVELS = frozenset({"locked", "this-computer-only", "signed-in-people", "open"})
 _LIFETIME = 30
@@ -32,16 +33,19 @@ class MachineCaller:
     local: bool
     expires: float
     origin: str | None = None
+    target_person: str | None = field(default=None, metadata={"wire_name": "target_person"})
+    target_project: str | None = field(default=None, metadata={"wire_name": "target_project"})
+    target_issuer: str | None = field(default=None, metadata={"wire_name": "target_issuer"})
 
 
 CALLER_KEY: web.RequestKey[MachineCaller] = web.RequestKey("machine_caller")
 AUTHORITY_KEY: web.AppKey[MachineAuthority] = web.AppKey("machine_authority")
 
 
-def credential_verifier(request: web.Request) -> str:
+def credential_verifier(request: web.Request | None) -> str:
     # Bind the assertion to the unchanged credentials the engine authenticates.
     values = [
-        request.headers.getall(name, [])
+        request.headers.getall(name, []) if request is not None else []
         for name in ("Authorization", "Cookie", "X-Dinkster-Actor-Kind")
     ]
     return hashlib.sha256(json.dumps(values).encode("utf-8")).hexdigest()
@@ -81,21 +85,45 @@ class MachineAuthority:
                 f"{request.scheme}://{request.host}",
             )
         # Locked withdraws even a previously admitted local caller's authority.
-        return MachineCaller(caller.local and self.level != "locked", caller.expires, caller.origin)
+        return MachineCaller(
+            caller.local and self.level != "locked",
+            caller.expires,
+            caller.origin,
+            caller.target_person,
+            caller.target_project,
+            caller.target_issuer,
+        )
 
     def forward(self, request: web.Request) -> dict[str, str]:
         caller = request.get(CALLER_KEY)
         if caller is None:
             return {}
+        return self.forward_context(
+            caller, request.method, request.rel_url.path_qs, credential_verifier(request)
+        )
+
+    def forward_context(
+        self, caller: MachineCaller, method: str, target: str, verifier: str
+    ) -> dict[str, str]:
+        """Carry already admitted ingress facts over an owned private proxy seam."""
         payload = json.dumps(
             {
                 "format": "dinkster.machine-caller/1",
-                "method": request.method,
-                "target": request.rel_url.path_qs,
-                "credentials": credential_verifier(request),
+                "method": method,
+                "target": target,
+                "credentials": verifier,
                 "local": caller.local,
                 "expires": min(caller.expires, time.time() + _LIFETIME),
                 "origin": caller.origin,
+                **(
+                    {
+                        "targetPerson": caller.target_person,
+                        "targetProject": caller.target_project,
+                        "targetIssuer": caller.target_issuer,
+                    }
+                    if caller.target_person is not None
+                    else {}
+                ),
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -121,19 +149,34 @@ def verify_caller(request: web.Request, key: bytes, header: str) -> MachineCalle
     record = cast("dict[str, object]", value)
     expires = record.get("expires")
     local = record.get("local")
+    fields = {"format", "method", "target", "credentials", "local", "expires", "origin"}
+    restrictions = {"targetPerson", "targetProject", "targetIssuer"}
     if (
-        set(record) != {"format", "method", "target", "credentials", "local", "expires", "origin"}
+        set(record) not in (fields, fields | restrictions)
         or record["format"] != "dinkster.machine-caller/1"
         or record["method"] != request.method
         or record["target"] != request.rel_url.path_qs
         or record["credentials"] != credential_verifier(request)
         or type(local) is not bool
         or (record["origin"] is not None and not isinstance(record["origin"], str))
+        or any(
+            record.get(name) is not None and not isinstance(record[name], str)
+            for name in ("targetPerson", "targetProject", "targetIssuer")
+        )
+        or ((record.get("targetPerson") is None) != (record.get("targetProject") is None))
+        or (record.get("targetIssuer") is not None and record.get("targetPerson") is None)
         or type(expires) not in (int, float)
         or not time.time() < cast(float, expires) <= time.time() + _LIFETIME
     ):
         raise ValueError("invalid or expired machine caller")
-    return MachineCaller(local, cast(float, expires), record["origin"])
+    return MachineCaller(
+        local,
+        cast(float, expires),
+        record["origin"],
+        cast("str | None", record.get("targetPerson")),
+        cast("str | None", record.get("targetProject")),
+        cast("str | None", record.get("targetIssuer")),
+    )
 
 
 def require_software_authority(request: web.Request) -> None:
@@ -152,10 +195,11 @@ def install_machine_authority(app: web.Application, authority: MachineAuthority)
         request: web.Request,
         handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
     ) -> web.StreamResponse:
-        if request.path.startswith("/api/packs/install/"):
+        if request.path.startswith("/api/packs/install/") or CALLER_HEADER in request.headers:
             try:
                 request[CALLER_KEY] = authority.resolve(request)
-                require_software_authority(request)
+                if request.path.startswith("/api/packs/install/"):
+                    require_software_authority(request)
             except ValueError:
                 return EndpointError(
                     403, "invalid-machine-caller", "Invalid machine caller."
@@ -177,7 +221,9 @@ def install_machine_receiver(app: web.Application, public_key: str | None) -> No
         request: web.Request,
         handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
     ) -> web.StreamResponse:
-        if key is not None and request.path.startswith("/api/packs/install/"):
+        if key is not None and (
+            request.path.startswith("/api/packs/install/") or CALLER_HEADER in request.headers
+        ):
             headers = request.headers.getall(CALLER_HEADER, [])
             try:
                 if len(headers) != 1:
@@ -189,4 +235,5 @@ def install_machine_receiver(app: web.Application, public_key: str | None) -> No
                 ).response()
         return await handler(request)
 
-    app.middlewares.append(receive)
+    # Request-bound restrictions must be verified before normal authentication.
+    app.middlewares.insert(0, receive)

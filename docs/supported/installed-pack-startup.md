@@ -326,8 +326,16 @@
   still require the serving engine to establish current authority. Sign out is
   unavailable while no account handler is reachable; it is never queued or
   acknowledged as successful after clearing only a browser binding.
-  A separate installation is built stopped; the applied response does not yet
-  supply a public reconnect target.
+  A separate installation is built stopped. An explicit reconnect request bound
+  to its completed preparation starts that exact sibling and returns a same-origin
+  target base path. Status polling never starts it; retrying reconnect adopts the
+  same target without another Apply. The target authenticates the initiating person
+  and identity issuer independently under its normal account and project rules.
+  Installation success grants no editing access and never substitutes an unsigned
+  operator for a signed-in person. When necessary, finish normal sign-in at that
+  target and resume without reinstalling. Its browser cookie stays scoped to the
+  target path, and opening it does not change Home's shared engine selection or
+  disconnect unrelated editors. Target sign-out or expiry ends its editing access.
   Native/WSL bridge requests refuse.
   Remote, agent and delegated callers cannot use these routes. Authenticated
   loopback callers require a nondelegated human with settings-write authority.

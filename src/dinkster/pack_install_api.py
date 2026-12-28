@@ -137,5 +137,12 @@ def add_pack_install_routes(
             ),
         )
 
-    app[INSTALL_KEY] = InstallControls(handle_prepare, handle_status, handle_cancel, handle_apply)
+    async def handle_reconnect(request: web.Request, body: PreparationBody) -> web.Response:
+        raise EndpointError(
+            503, "installation-manager-unavailable", "Reconnect through the managed browser entry."
+        )
+
+    app[INSTALL_KEY] = InstallControls(
+        handle_prepare, handle_status, handle_cancel, handle_apply, handle_reconnect
+    )
     install_routes(app, install_routes_group, guard=authority_guard)
