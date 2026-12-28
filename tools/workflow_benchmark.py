@@ -318,8 +318,6 @@ def server_command(
         str(args.reference_root),
         "--execution-python",
         str(args.server_python),
-        "--aimdo",
-        "auto",
         *["--comfy-arg=" + value for value in common],
     ], copied
 

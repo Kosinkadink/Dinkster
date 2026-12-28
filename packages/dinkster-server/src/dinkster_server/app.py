@@ -1432,7 +1432,6 @@ class ServerState:
             {
                 "memory-budgets": default_budgets,
                 "memory-headroom": 256 * MEBIBYTE,
-                "aimdo-policy": "auto",
                 "dtype-policy": {
                     "diffusion": "auto",
                     "textEncoder": "auto",
@@ -4591,7 +4590,7 @@ def _accelerator_policy_payload(
         }
     return {
         "physicalHeadroomBytes": policy.physical_headroom_bytes,
-        "aimdoConfiguredPolicy": state.settings.aimdo_policy,
+        "aimdoConfiguredPolicy": "auto",
         "aimdoPoliciesByWorker": (
             dict(state.applied_aimdo_policies()) if state.applied_aimdo_policies is not None else {}
         ),
