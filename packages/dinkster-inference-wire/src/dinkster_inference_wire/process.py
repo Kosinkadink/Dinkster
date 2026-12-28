@@ -54,6 +54,19 @@ def inference_nodes(nodes: tuple[type[Node], ...]) -> tuple[type[Node], ...]:
     return nodes
 
 
+def _capture_worker_call(fn: Any) -> Any:
+    """Capture at submission, then restore the persistent worker even on failure."""
+    torch = importlib.import_module("torch")
+    inference = torch.is_inference_mode_enabled()
+    grad = torch.is_grad_enabled()
+
+    def run(*args: Any, **kwargs: Any) -> Any:
+        with torch.inference_mode(inference), torch.set_grad_enabled(grad):
+            return fn(*args, **kwargs)
+
+    return run
+
+
 def initialize_inference_process() -> None:
     """Select device policy before the runtime's first device probe.
 
@@ -79,6 +92,7 @@ def initialize_inference_process() -> None:
                 "The inference runtime requires comfy-aimdo; install a working "
                 "comfy-aimdo package before starting inference."
             ) from exc
+        cast("Any", management).capture_worker_call = _capture_worker_call
         if cli_args.args.cpu or not management.is_nvidia():
             return
         memory = cast("Any", importlib.import_module("dinkster_inference.memory_management"))
