@@ -220,6 +220,7 @@ from filelock import FileLock
 from yarl import URL
 
 from .desktop_update import DesktopUpdate
+from .environment_runtime import engine_connection, require_dedicated_start, stop_owned_engine
 from .environment_state import dinkster_home, shared_library, write_document
 from .home_context import (
     WslContext,
@@ -692,7 +693,13 @@ async def start_managed_engine(
     from .environment_runtime import engine_status
     from .environment_state import EnvironmentError
 
+    dedicated = bool(os.environ.get("DINKSTER_HOME_RUN_ROOT"))
+    if dedicated and (not owner or installation_context(target.root) is not None):
+        raise EnvironmentError("Home setup requires a local Home launch.")
+
     def address() -> str | None:
+        if dedicated:
+            return engine_connection(target.root, target.engine, owner=owner)["url"]
         for row in engine_status(target.root):
             if row["name"] == target.engine and row["state"] in {"starting", "ready"}:
                 return cast(str, row["url"])
@@ -701,6 +708,9 @@ async def start_managed_engine(
     adopted_starting = False
     while True:
         assignments = await asyncio.to_thread(engine_status, target.root)
+        if dedicated:
+            # The launch CLI must claim the assignment itself under the runtime lock.
+            break
         current = next((row for row in assignments if row["name"] == target.engine), None)
         if current is not None and current["state"] == "ready":
             url = cast("str", current["url"])
@@ -818,7 +828,11 @@ class Home:
             if start is start_managed_engine
             else start
         )
-        self._stop = stop
+        self._stop: Callable[[OpenTarget], bool | None] = (
+            (lambda target: stop_owned_engine(target.root, target.engine, self.home_id))
+            if os.environ.get("DINKSTER_HOME_RUN_ROOT")
+            else stop
+        )
         self._stopped = stopped
         self._watch_interval = watch_interval
         self._task: asyncio.Task[None] | None = None
@@ -933,8 +947,10 @@ class Home:
             known = await asyncio.to_thread(self._installations)
             await self._replace(OpenTarget(self._default_installation(known), "main"))
             return
-        if installation_context(target.root) is not None or await asyncio.to_thread(
-            (target.root / "pack-sandbox.json").exists
+        if (
+            os.environ.get("DINKSTER_HOME_RUN_ROOT")
+            or installation_context(target.root) is not None
+            or await asyncio.to_thread((target.root / "pack-sandbox.json").exists)
         ):
             await self.stop_open()
             await self._replace(target)
@@ -1061,11 +1077,10 @@ class Home:
             failed: dict[OpenTarget, str] = {}
             for target in self.opened:
                 try:
-                    await asyncio.to_thread(self._stop, target)
+                    if await asyncio.to_thread(self._stop, target) is not False:
+                        stopped.append(target)
                 except Exception as error:  # noqa: BLE001 - each failure is reported to the caller
                     failed[target] = str(error) or type(error).__name__
-                else:
-                    stopped.append(target)
             return stopped, failed
 
     async def close(self) -> None:
@@ -1100,6 +1115,11 @@ class Home:
             await self._replace_locked(target)
 
     async def _replace_locked(self, target: OpenTarget) -> None:
+        if os.environ.get("DINKSTER_HOME_RUN_ROOT"):
+            try:
+                await asyncio.to_thread(require_dedicated_start, target.root, target.engine)
+            except (OSError, ValueError) as error:
+                raise EndpointError(409, "home-engine-unavailable", str(error)) from error
         job = self.setup.active_job
         if (
             job is not None
@@ -1166,7 +1186,13 @@ class Home:
                         )
                     await asyncio.wait((starting,), timeout=self._watch_interval)
                 url = starting.result()
-                if (context := installation_context(target.root)) is not None:
+                if os.environ.get("DINKSTER_HOME_RUN_ROOT"):
+                    connection = await asyncio.to_thread(
+                        engine_connection, target.root, target.engine, owner=self.home_id
+                    )
+                    expected_instance = connection["instance"]
+                    url = connection["url"]
+                elif (context := installation_context(target.root)) is not None:
                     connection = cast(
                         "dict[str, str]",
                         await asyncio.to_thread(
