@@ -310,7 +310,10 @@
   expanded archive sizes and cold-cache copy costs rather than compressed download
   sizes or a fixed reserve. Apply rechecks available destination space under the
   writer locks before consuming confirmation or creating the sibling. A refusal
-  leaves the reviewed source and project selection unchanged. This admission is
+  leaves the reviewed source and project selection unchanged. An insufficient-space
+  refusal retains the same confirmation for retry within its original lifetime;
+  cancellation still invalidates it. Failures after admission remain single-use.
+  This admission is
   not a disk reservation; concurrent writes can still cause a rolled-back failure.
   Apply requires that preparation, its single-use confirmation and the reviewed
   scope: every project on the installation, or only this project in a separate
@@ -340,6 +343,11 @@
   asset reads its editor needs under existing permissions. Records, history, jobs
   and events stay project-specific; unrelated projects, private local bindings,
   unrecorded inventory and machine-wide administration refuse through this path.
+  Each retained target holds an independent server-owned Run selection. Its status
+  identifies the opened installation, and its authenticated environment supplies
+  the current Run destination. Project, identity and permission rechecks still
+  apply. Retiring that target invalidates its queued runs without retiring Home's
+  ordinary selection or another retained target.
   Native/WSL bridge requests refuse.
   Remote, agent and delegated callers cannot use these routes. Authenticated
   loopback callers require a nondelegated human with settings-write authority.

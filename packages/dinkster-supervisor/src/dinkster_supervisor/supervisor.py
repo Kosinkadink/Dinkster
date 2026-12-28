@@ -745,6 +745,8 @@ async def _proxy_pack_target(request: web.Request) -> web.StreamResponse:
     # Browsers send a longer-path cookie before the source's root cookie.
     # aiohttp otherwise chooses the last duplicate, which would cross sessions.
     headers = request.headers.copy()
+    for name in ("X-Dinkster-Home", "X-Dinkster-Selection"):
+        headers.popall(name, None)
     cookies: list[str] = []
     account_seen = False
     for value in request.headers.getall("Cookie", []):
@@ -772,6 +774,11 @@ async def _proxy_pack_target(request: web.Request) -> web.StreamResponse:
         result = await resolver(request, body)
         url = cast(str, result["url"])
         link = EngineLink(state="ready", base_url=url)
+        if canonical == STATUS_PATH:
+            status = link.status_wire()
+            status["instance"] = result["instance"]
+            status.update(cast("dict[str, object]", result["selection"]))
+            return web.json_response(status, headers={"Cache-Control": "no-store"})
         return await _proxy_to_engine(
             target_request,
             origin=url,

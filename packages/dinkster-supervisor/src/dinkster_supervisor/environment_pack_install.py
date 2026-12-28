@@ -90,7 +90,8 @@ def _require_pack_space(destination: Path, needed: int) -> None:
         raise EnvironmentError("cannot determine pack installation destination space")
     if free < needed:
         raise EnvironmentError(
-            f"insufficient-space: pack installation needs {needed} free bytes; {free} available"
+            f"insufficient-space: pack installation needs {needed} free bytes; {free} available",
+            reason={"code": "pack-space-refused"},
         )
 
 
