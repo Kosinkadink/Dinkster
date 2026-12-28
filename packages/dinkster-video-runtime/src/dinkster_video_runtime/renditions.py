@@ -254,6 +254,7 @@ def _picture(
             if pixels.dtype == "uint8" and pixels.shape[-1] == 3
             else Image.open(io.BytesIO(render_image_png(pixels)))
         ) as image:
+            del selected, pixels
             image.thumbnail((FRAME_EDGE, FRAME_EDGE), Image.Resampling.LANCZOS)
             output = io.BytesIO()
             image.save(output, "PNG")

@@ -513,6 +513,14 @@ def _frame(array: np.ndarray, depth: int) -> Any:
 
     alpha = array.shape[-1] == 4
     if depth <= 8 and array.dtype == np.uint8:
+        # A cropped RGB view still has packed rows. Lend their original stride
+        # to the inspection scaler instead of copying the entire crop via bytes.
+        if (
+            inspection_video_threads.get() is not None
+            and array.strides[0] > 0
+            and array.strides[1:] == (array.shape[-1], 1)
+        ):
+            return av.VideoFrame.from_numpy_buffer(array, format="rgba" if alpha else "rgb24")
         return av.VideoFrame.from_ndarray(
             np.ascontiguousarray(array), format="rgba" if alpha else "rgb24"
         )
@@ -749,6 +757,9 @@ def _decoded_video(container: Any, stream: Any) -> Iterator[Any]:
     import av
 
     threads = _video_thread_count()
+    # Extra frame threads retain additional decoder pictures during thumbnailing.
+    if inspection_video_threads.get() is not None and stream.width * stream.height >= 3840 * 2160:
+        threads = 1
     stream.codec_context.thread_count = threads
     if container.format.name == "mpegts":
         yield from transport_frames(container, stream)
