@@ -17,7 +17,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     env:
-      CUDA_VISIBLE_DEVICES: ""
+      CUDA_VISIBLE_DEVICES: "-1"
       DINKSTER_ACCELERATOR: cpu
     steps:
       - uses: actions/checkout@v5

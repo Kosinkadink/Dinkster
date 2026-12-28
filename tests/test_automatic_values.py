@@ -5,6 +5,7 @@ that cannot be worked out gives the field's default without blocking the run."""
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 import wave
 from collections.abc import Mapping, Sequence
@@ -2127,7 +2128,7 @@ def test_a_queued_run_asks_the_packs_lookup_and_records_its_answer(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "-1" if os.name == "nt" else "")
     monkeypatch.setattr(dinkster.compose, "LOOKUP_TIME_LIMIT", 1.0)
 
     async def scenario() -> None:

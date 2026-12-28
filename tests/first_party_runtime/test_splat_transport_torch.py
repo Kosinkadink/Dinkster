@@ -160,7 +160,7 @@ def test_splat_crosses_ordinary_hosts_without_model_or_reference_execution(
             manifests.append(manifest)
         composer = ServingComposer(
             worker_env={
-                "CUDA_VISIBLE_DEVICES": "",
+                "CUDA_VISIBLE_DEVICES": "-1" if os.name == "nt" else "",
                 "DINKSTER_ACCELERATOR": "cpu",
                 "PYTHONPATH": os.pathsep.join((str(tmp_path), str(Path(__file__).parent))),
             }

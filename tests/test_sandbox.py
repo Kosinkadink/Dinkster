@@ -1228,7 +1228,10 @@ assert not Path({str(library / "records.sqlite")!r}).exists()
                     SandboxPolicy(protected_roots=(str(generation),)) if sandbox else None
                 ),
                 sandbox_gpu_grants=("gpu-only",) if granted else (),
-                worker_env={"CUDA_VISIBLE_DEVICES": "", "DINKSTER_ACCELERATOR": "cpu"},
+                worker_env={
+                    "CUDA_VISIBLE_DEVICES": "-1" if os.name == "nt" else "",
+                    "DINKSTER_ACCELERATOR": "cpu",
+                },
             )
             try:
                 if sandbox:
@@ -1297,7 +1300,10 @@ assert not Path({str(library / "records.sqlite")!r}).exists()
             async def refuse_unrelated_path() -> None:
                 composer = ServingComposer(
                     sandbox_policy=SandboxPolicy(protected_roots=(str(generation),)),
-                    worker_env={"CUDA_VISIBLE_DEVICES": "", "DINKSTER_ACCELERATOR": "cpu"},
+                    worker_env={
+                        "CUDA_VISIBLE_DEVICES": "-1" if os.name == "nt" else "",
+                        "DINKSTER_ACCELERATOR": "cpu",
+                    },
                 )
                 try:
                     with pytest.raises(

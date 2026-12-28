@@ -100,6 +100,22 @@ jobs:
       - uses: ./.github/actions/prepare-contributor-generation
         with:
           python: ${{ matrix.os == 'linux' && matrix.python-version || '' }}
+      - name: Verify the Windows CPU Torch child
+        if: matrix.os == 'windows'
+        shell: bash
+        run: |
+          python scripts/develop.py run -- python - <<'PY'
+          import os
+          import sys
+          import torch
+
+          devices = torch.cuda.device_count()
+          available = torch.cuda.is_available()
+          print(f"CPU child: {sys.executable}, torch {torch.__version__}, CUDA devices {devices}, available {available}", flush=True)
+          assert os.environ['CUDA_VISIBLE_DEVICES'] == '-1'
+          assert os.environ['DINKSTER_ACCELERATOR'] == 'cpu'
+          assert devices == 0 and not available, 'Windows CPU generation must hide CUDA devices'
+          PY
       - name: Verify the Linux CPU runtime
         if: matrix.os == 'linux'
         shell: bash
@@ -235,6 +251,9 @@ jobs:
       matrix:
         # Case-split expensive environment modules without adding jobs.
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    env:
+      CUDA_VISIBLE_DEVICES: "-1"
+      DINKSTER_ACCELERATOR: cpu
     steps:
       - uses: actions/checkout@v5
         with:

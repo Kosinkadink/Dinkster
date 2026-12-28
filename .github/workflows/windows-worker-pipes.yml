@@ -32,7 +32,7 @@ jobs:
       matrix:
         python: ["3.12", "3.14.10"]
     env:
-      CUDA_VISIBLE_DEVICES: ""
+      CUDA_VISIBLE_DEVICES: "-1"
       DINKSTER_ACCELERATOR: cpu
     steps:
       - uses: actions/checkout@v5

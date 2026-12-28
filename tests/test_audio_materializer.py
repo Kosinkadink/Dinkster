@@ -163,7 +163,7 @@ def test_ordinary_manifest_materializes_audio_twice_in_both_hosts(
     async def scenario() -> None:
         composer = ServingComposer(
             worker_env={
-                "CUDA_VISIBLE_DEVICES": "",
+                "CUDA_VISIBLE_DEVICES": "-1" if os.name == "nt" else "",
                 "DINKSTER_ACCELERATOR": "cpu",
                 "PYTHONPATH": os.pathsep.join((str(Path(__file__).parent), str(tmp_path))),
             }

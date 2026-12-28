@@ -14,7 +14,11 @@ runs:
       run: |
         arguments=()
         variant=linux-cpu
-        if [ "$RUNNER_OS" = Windows ]; then variant=win-cpu; fi
+        if [ "$RUNNER_OS" = Windows ]; then
+          variant=win-cpu
+          export CUDA_VISIBLE_DEVICES=-1 DINKSTER_ACCELERATOR=cpu
+          printf 'CUDA_VISIBLE_DEVICES=-1\nDINKSTER_ACCELERATOR=cpu\n' >> "$GITHUB_ENV"
+        fi
         if [ -n "$GENERATION_PYTHON" ]; then
           arguments+=(--python "$(uv python find --managed-python "$GENERATION_PYTHON")")
         fi
