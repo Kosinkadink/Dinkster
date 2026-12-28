@@ -16,8 +16,21 @@
 - The initial catalog provides `dinkster.remote.nanobanana.image` for image
   generation and editing and `dinkster.remote.seedance.video` for Seedance 2.5
   text-to-video and first-frame image-to-video.
+- The personal paid-run host reuses the latest successful available Nano Banana
+  3, Kling 4.5 and Seedance 2.6 output when its effective inputs are unchanged.
+  Reuse stays within the same engine session, account, payer, project and node.
+  Node-level `generatePolicy: "everyRun"` requests fresh generation; omission
+  means When inputs change. This graph field is not a provider input or pricing
+  selector. Explicit retries generate again, and concurrent paid misses never
+  coalesce. Legacy and other nodes keep their existing behavior. Reuse still
+  requires current admission and consent, but sends no paid generation request.
 - `GET /api/nodes/estimate?nodeType=...&schemaVersion=1&resolution=...` reads
   an advisory per-generation retail estimate for an installed remote node.
+  Video estimates accept optional integer `duration` in seconds: 3-45 for
+  Kling 4.5 and 4-30 for Seedance 2.6. A supplied duration is echoed in
+  `settings.duration`; omission preserves resolution-only settings. The video
+  schemas default to five seconds. Admission pins duration with resolution and
+  refuses selectors that require execution before they can be approved.
   Each read checks the selected gateway environment and fetches current data
   without forwarding credentials, prompts, assets or jobs. The response uses
   `amountUc` as a decimal string (100,000,000 uc per dollar), or `null` with

@@ -34,7 +34,7 @@ from dinkster_schema import (
 from dinkster_server.journal import JournalStore
 from dinkster_server.partner_runs import partner_call_plan
 from dinkster_server.queue import Job, JobQueue
-from dinkster_values import CORE_STRING, TypeRegistry, register_core_types
+from dinkster_values import CORE_INT, CORE_STRING, TypeRegistry, register_core_types
 from dinkster_workers import InProcessWorker
 
 from dinkster.account import AccountError
@@ -109,6 +109,11 @@ def test_paid_generation_admission_pins_resolution_and_refuses_executed_selector
         version=1,
         body=(
             Input("resolution", text, default=default_resolution, required=False),
+            *(
+                (Input("duration", TypeExpr.concrete(CORE_INT), default=5, required=False),)
+                if node_type.endswith(".video")
+                else ()
+            ),
             Output("video", text),
         ),
         io_bound=True,
@@ -116,7 +121,10 @@ def test_paid_generation_admission_pins_resolution_and_refuses_executed_selector
     )
     source = NodeSchema("test.resolution", body=(Output("value", text),))
     schemas = {schema.node_type: schema, source.node_type: source}
-    graph = Graph({"video": GraphNode(schema.node_type, {"resolution": selected_resolution})})
+    duration = {"duration": 7} if node_type.endswith(".video") else {}
+    graph = Graph(
+        {"video": GraphNode(schema.node_type, {"resolution": selected_resolution, **duration})}
+    )
     plan = partner_call_plan(graph, ["video"], schemas)
     assert plan == {
         "calls": [
@@ -125,7 +133,7 @@ def test_paid_generation_admission_pins_resolution_and_refuses_executed_selector
                 "path": "video",
                 "nodeType": schema.node_type,
                 "schemaVersion": 1,
-                "inputs": {"resolution": selected_resolution},
+                "inputs": {"resolution": selected_resolution, **duration},
                 "providedInputs": {},
                 "maxInvocations": 1,
             }
@@ -134,7 +142,8 @@ def test_paid_generation_admission_pins_resolution_and_refuses_executed_selector
     }
     default = partner_call_plan(Graph({"video": GraphNode(schema.node_type)}), ["video"], schemas)
     assert cast(list[dict[str, object]], default["calls"])[0]["inputs"] == {
-        "resolution": default_resolution
+        "resolution": default_resolution,
+        **({"duration": 5} if duration else {}),
     }
     graph = Graph(
         {
@@ -148,6 +157,20 @@ def test_paid_generation_admission_pins_resolution_and_refuses_executed_selector
             {"code": "partner-executed-selector", "nodeId": "video", "inputId": "resolution"}
         ],
     }
+    if duration:
+        duration_source = NodeSchema(
+            "test.duration", body=(Output("value", TypeExpr.concrete(CORE_INT)),)
+        )
+        schemas[duration_source.node_type] = duration_source
+        graph = Graph(
+            {
+                "duration": GraphNode(duration_source.node_type),
+                "video": GraphNode(schema.node_type, {"duration": Link("duration", "value")}),
+            }
+        )
+        assert partner_call_plan(graph, ["video"], schemas)["problems"] == [
+            {"code": "partner-executed-selector", "nodeId": "video", "inputId": "duration"}
+        ]
     unknown = NodeSchema("dinkster.remote.unknown", body=(Output("value", text),))
     assert partner_call_plan(
         Graph({"other": GraphNode(unknown.node_type)}), ["other"], {unknown.node_type: unknown}

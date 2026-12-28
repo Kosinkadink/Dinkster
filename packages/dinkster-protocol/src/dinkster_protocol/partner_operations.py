@@ -11,6 +11,13 @@ PARTNER_CHUNK_BYTES = 1024 * 1024
 PARTNER_DOCUMENT_BYTES = 256 * 1024
 PARTNER_MEDIA_BYTES = 64 * 1024 * 1024
 PARTNER_OPERATIONS = frozenset({"submit", "poll", "cancel", "upload", "read"})
+PARTNER_GENERATION_NODES = frozenset(
+    {
+        "dinkster.remote.nanobanana3.image",
+        "dinkster.remote.kling45.video",
+        "dinkster.remote.seedance26.video",
+    }
+)
 
 
 class PartnerOperation(Protocol):

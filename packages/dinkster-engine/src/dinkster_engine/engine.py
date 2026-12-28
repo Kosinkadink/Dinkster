@@ -102,7 +102,7 @@ from dinkster_protocol import (
     resolve_attention_runtime_status,
     use_transient_cache_writes,
 )
-from dinkster_protocol.partner_operations import PartnerOperation
+from dinkster_protocol.partner_operations import PARTNER_GENERATION_NODES, PartnerOperation
 from dinkster_protocol.run_control import InvocationLease
 from dinkster_schema import (
     ColorWidget,
@@ -330,6 +330,8 @@ class ExecutionRuntime:
         default=None, compare=False, repr=False
     )
     """Engine-owned factory binding partner operations to the actual invocation."""
+    partner_generation_scope: str | None = None
+    """Host-authenticated session/account/project partition for successful generation reuse."""
     extension_snapshot: ExtensionSnapshot = ExtensionSnapshot()
     sampler_registry_snapshot: SamplerRegistrySnapshot = SamplerRegistrySnapshot()
     graph_compiler_registry: GraphCompilerRegistrySnapshot = GraphCompilerRegistrySnapshot()
@@ -511,6 +513,7 @@ def output_summary(
 # Cache-miss explanation memory: one record per runtime node id (iteration
 # ids included). Bounds the dev-mode bookkeeping, not any cache.
 _KEY_MEMORY_CAP = 4096
+_GENERATION_MEMORY_CAP = 4096
 
 
 class _ProducedReferences:
@@ -677,9 +680,10 @@ class Engine:
         self._lane_in_use: dict[str, int] = {}  # observability for resource_status()
         # Single-flight: cache key -> future of that computation's outputs.
         # Shared across runs, so two workflows needing the same computation
-        # execute it once. Non-idempotent nodes have unique keys, so they are
-        # never coalesced - by construction, not special-casing.
+        # execute it once. Paid generation reuses only completed results and
+        # never enters this map; other non-idempotent nodes have unique keys.
         self._inflight: dict[str, asyncio.Future[CachedResult]] = {}
+        self._generation_keys: OrderedDict[str, str] = OrderedDict()
         # Resource pins (DESIGN 3.10): every resource-referencing envelope a run
         # routes is pinned for the run's lifetime, so a ram-lane release in
         # another process can see references that live only in this run's
@@ -1376,6 +1380,7 @@ class Engine:
         input_types: Mapping[str, TypeExpr] | None = None,
         preserve_image_precision: bool = False,
         image_storage_float16: bool = False,
+        generation_identity: str | None = None,
     ) -> str:
         runtime = self._runtime()
         # Unpublished direct results must not satisfy a server's publication contract.
@@ -1482,7 +1487,9 @@ class Engine:
                 parts.extend(
                     default_encode(dict(child.meta.entries)) for child in iter_value_tree(value)
                 )
-        if not schema.idempotent:
+        if generation_identity is not None:
+            parts.extend((b"partner-generation", generation_identity.encode("utf-8")))
+        elif not schema.idempotent:
             # Never cacheable: a unique component makes every key distinct.
             parts.append(uuid.uuid4().bytes)
         return stable_hash(parts)
@@ -2281,6 +2288,9 @@ class Engine:
             or any(atom in ("IMAGE", "MASK") for atom in atoms)
             for output in schema.outputs
         )
+        generation_scope = self._runtime().partner_generation_scope
+        generation = generation_scope is not None and node.node_type in PARTNER_GENERATION_NODES
+        generation_identity = json.dumps((generation_scope, label)) if generation else None
         key = self._cache_key(
             schema,
             signatures[node_id],
@@ -2291,6 +2301,7 @@ class Engine:
             input_types,
             preserve_image_precision,
             image_storage_float16,
+            generation_identity,
         )
         previous_components = (
             self._remember_key_components(
@@ -2314,7 +2325,7 @@ class Engine:
         if use_cache and (note_use := self._run_cache_use.get(run_id)) is not None:
             note_use(label, key)
 
-        while use_cache and (inflight := self._inflight.get(key)) is not None:
+        while use_cache and not generation and (inflight := self._inflight.get(key)) is not None:
             try:
                 # shield: cancelling THIS run must not cancel the owner's
                 # computation, which other runs may be waiting on.
@@ -2387,10 +2398,22 @@ class Engine:
             return
 
         future: asyncio.Future[CachedResult] = asyncio.get_running_loop().create_future()
-        if use_cache:
+        if use_cache and not generation:
             self._inflight[key] = future
         try:
-            hit = await self._cache.get(key) if use_cache else None
+            hit = (
+                await self._cache.get(key)
+                if use_cache
+                and not (
+                    generation_identity is not None
+                    and (
+                        node.generate_policy == "everyRun"
+                        or self._run_attempts[run_id] > 1
+                        or self._generation_keys.get(generation_identity) != key
+                    )
+                )
+                else None
+            )
             cache_layer: str | None = None
             if hit is not None:
                 take_hit_layer = getattr(self._cache, "take_hit_layer", None)
@@ -2408,8 +2431,10 @@ class Engine:
                 # Recompute the union so a later narrow request cannot replace
                 # an already-made output with an unmade one in the cache.
                 needed_outputs = tuple(sorted(set(needed_outputs) | set(hit)))
-            if hit is not None and not self._cache_hit_valid(
-                schema, hit, output_types, needed_outputs
+            if hit is not None and (
+                not self._cache_hit_valid(schema, hit, output_types, needed_outputs)
+                or generation
+                and (not hit or any(is_absent(value) for value in hit.values()))
             ):
                 entry_problem = "invalid-entry"
                 hit = None
@@ -2785,6 +2810,17 @@ class Engine:
             if use_cache:
                 with use_transient_cache_writes(transient_cache):
                     await self._cache.put(key, entry)
+                if (
+                    generation_identity is not None
+                    and entry
+                    and not any(is_absent(value) for value in entry.values())
+                ):
+                    # Only the latest successful inputs can reuse a generation;
+                    # changing away and back must not resurrect an older draw.
+                    self._generation_keys[generation_identity] = key
+                    self._generation_keys.move_to_end(generation_identity)
+                    while len(self._generation_keys) > _GENERATION_MEMORY_CAP:
+                        self._generation_keys.popitem(last=False)
             future.set_result(entry)
             self._emit_media_diagnostics(run_id, label, schema, inputs, produced[node_id])
             self._emit_curve_histograms(run_id, label, schema, inputs, selection)

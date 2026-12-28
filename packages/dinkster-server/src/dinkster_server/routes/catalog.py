@@ -45,6 +45,7 @@ class EstimateQuery:
     node_type: str
     schema_version: int
     resolution: str
+    duration: int | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -56,6 +57,13 @@ class EstimateQuery:
             or not self.resolution.isalnum()
         ):
             raise ValueError("Choose a remote node version and resolution.")
+        if self.duration is not None:
+            minimum, maximum = {
+                "dinkster.remote.kling45.video": (3, 45),
+                "dinkster.remote.seedance26.video": (4, 30),
+            }.get(self.node_type, (1, 0))
+            if not minimum <= self.duration <= maximum:
+                raise ValueError("Choose a supported integer video duration.")
 
 
 async def _estimate_document(response: ClientResponse) -> dict[str, object]:
@@ -79,10 +87,19 @@ async def _estimate_document(response: ClientResponse) -> dict[str, object]:
 async def estimate(request: web.Request, *, query: EstimateQuery) -> web.Response:
     """Read advisory retail data without crossing execution or credential boundaries."""
     headers = {"Cache-Control": "no-store"}
+    settings: dict[str, object] = {"resolution": query.resolution}
+    params = {
+        "nodeType": query.node_type,
+        "schemaVersion": str(query.schema_version),
+        "resolution": query.resolution,
+    }
+    if query.duration is not None:
+        settings["duration"] = query.duration
+        params["duration"] = str(query.duration)
     selection: dict[str, object] = {
         "nodeType": query.node_type,
         "schemaVersion": query.schema_version,
-        "settings": {"resolution": query.resolution},
+        "settings": settings,
     }
 
     def unavailable(reason: str) -> web.Response:
@@ -113,11 +130,7 @@ async def estimate(request: web.Request, *, query: EstimateQuery) -> web.Respons
                     return unavailable("environment_mismatch")
             async with client.get(
                 f"{base}/v1/node-estimates",
-                params={
-                    "nodeType": query.node_type,
-                    "schemaVersion": str(query.schema_version),
-                    "resolution": query.resolution,
-                },
+                params=params,
                 allow_redirects=False,
             ) as response:
                 if response.status != 200:

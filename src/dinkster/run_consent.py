@@ -371,6 +371,8 @@ class EngineRunConsent:
                 )
             record.job = job
             record.fingerprint = job.fingerprint
+            if job.execution is not None:
+                job.execution = replace(job.execution, partner_generation_scope=record.token_digest)
             self._jobs[str(UUID(job.run_id))] = record
             self._tickets[record.ticket] = record
             return {"ticket": record.ticket, "identityOrigin": self.services.identity_base}

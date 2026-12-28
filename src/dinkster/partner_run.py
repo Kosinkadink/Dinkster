@@ -10,7 +10,7 @@ from asyncio import sleep
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar
 from cryptography.hazmat.primitives import serialization
@@ -57,6 +57,7 @@ class PartnerRuns:
         self.acknowledge = acknowledge
         self._runs: dict[str, _PartnerRun] = {}
         self._preparing: set[str] = set()
+        self._generation_session = uuid4().hex
 
     async def prepare_run(self, job: Job, link: Mapping[str, object] | None) -> None:
         from dinkster_server.partner_runs import partner_call_plan
@@ -139,7 +140,32 @@ class PartnerRuns:
                     await run._check(run._token)
                     await self.pending_actions.confirm(job, run._binding)
                     run.require_live()
-            job.execution = replace(job.execution, partner_operation=run.bind)
+            payer = run._binding.get("payer_id") if run._binding is not None else None
+            generation_scope = (
+                hashlib.sha256(
+                    json.dumps(
+                        [
+                            self._generation_session,
+                            job.execution.partner_generation_scope,
+                            self.services.identity_base,
+                            job.authority_id,
+                            run.project_id,
+                            job.project,
+                            job.project_uid,
+                            job.scope,
+                            payer,
+                        ],
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                ).hexdigest()
+                if isinstance(payer, str) and payer and job.execution.partner_generation_scope
+                else None
+            )
+            job.execution = replace(
+                job.execution,
+                partner_operation=run.bind,
+                partner_generation_scope=generation_scope,
+            )
         except BaseException:
             self._preparing.discard(job.run_id)
             await self.finish_run(job.run_id)

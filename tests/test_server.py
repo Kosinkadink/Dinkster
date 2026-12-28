@@ -305,12 +305,20 @@ async def make_client() -> TestClient:
     return client
 
 
-def test_remote_estimates_refresh_without_schema_or_execution_changes() -> None:
+@pytest.mark.parametrize(
+    "node_type",
+    [
+        "dinkster.remote.image.generate",
+        "dinkster.remote.kling45.video",
+        "dinkster.remote.seedance26.video",
+    ],
+)
+def test_remote_estimates_refresh_without_schema_or_execution_changes(node_type: str) -> None:
     async def scenario() -> None:
-        node_type = "dinkster.remote.image.generate"
         rates: dict[str, object] = {"1K": "123456", "4K": "987654"}
         environment = "qa"
         requests: list[str] = []
+        wrong_duration = False
 
         async def gateway(request: web.Request) -> web.Response:
             requests.append(request.path)
@@ -324,8 +332,13 @@ def test_remote_estimates_refresh_without_schema_or_execution_changes() -> None:
                 "nodeType": node_type,
                 "schemaVersion": "1",
                 "resolution": request.query["resolution"],
+                **({"duration": request.query["duration"]} if "duration" in request.query else {}),
             }
             amount = rates[request.query["resolution"]]
+            settings: dict[str, object] = {"resolution": request.query["resolution"]}
+            if "duration" in request.query:
+                settings["duration"] = 5 if wrong_duration else int(request.query["duration"])
+                amount = "172839" if request.query["duration"] == "7" else "246810"
             if amount == "outage":
                 return web.Response(status=503)
             if amount == "redirect":
@@ -334,7 +347,7 @@ def test_remote_estimates_refresh_without_schema_or_execution_changes() -> None:
                 {
                     "nodeType": node_type,
                     "schemaVersion": 1,
-                    "settings": {"resolution": request.query["resolution"]},
+                    "settings": settings,
                     "amountUc": amount,
                     "unavailableReason": "rate_unavailable" if amount is None else None,
                 }
@@ -366,6 +379,30 @@ def test_remote_estimates_refresh_without_schema_or_execution_changes() -> None:
                 query["resolution"] = "4K"
                 assert (await read())["amountUc"] == "987654"
                 query["resolution"] = "1K"
+                if node_type.endswith(".video"):
+                    minimum, maximum = (3, 45) if "kling45" in node_type else (4, 30)
+                    for duration, expected in (
+                        ("7", "172839"),
+                        ("8", "246810"),
+                        (str(minimum), "246810"),
+                        (str(maximum), "246810"),
+                    ):
+                        query["duration"] = duration
+                        value = await read()
+                        assert value["amountUc"] == expected
+                        assert value["settings"] == {"resolution": "1K", "duration": int(duration)}
+                    wrong_duration = True
+                    assert (await read())["amountUc"] is None
+                    wrong_duration = False
+                    count = len(requests)
+                    for duration in (str(minimum - 1), str(maximum + 1), "3.5", "true"):
+                        response = await client.get(
+                            "/api/nodes/estimate", params={**query, "duration": duration}
+                        )
+                        assert response.status == 400
+                    assert len(requests) == count
+                    del query["duration"]
+                    assert (await read())["settings"] == {"resolution": "1K"}
                 for invalid in (None, "outage", "redirect", -1, True, "NaN", "-1", "1.5"):
                     rates["1K"] = invalid
                     value = await read()
