@@ -4592,7 +4592,87 @@ def test_library_pause_status_cli_wait_and_disconnected_write_messages(
             assert moved_cli.stdout == ""
 
 
-def test_start_managed_engine_adopts_starting_engine(tmp_path: Path) -> None:
+def test_dedicated_home_loses_start_race_without_claiming_the_winner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_supervisor.environment_runtime import engine_status, stop_engine
+    from test_environment_runtime import free_port, make_generation
+
+    root = (tmp_path / "installation").resolve()
+    make_generation(root)
+    settings = root / "environment.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "format": "dinkster.project/1",
+                "channel": "nightly",
+                "variant": "linux-cpu",
+                "port": free_port(),
+                "mirrors": [],
+                "libraryRoot": str(tmp_path / "library"),
+            }
+        )
+    )
+    (tmp_path / "home").mkdir()
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
+    ordinary = dict(os.environ)
+    monkeypatch.setenv("DINKSTER_HOME_RUN_ROOT", str(root))
+    launch = asyncio.create_subprocess_exec
+    record = root / "runtime/1/main.json"
+
+    async def scenario() -> None:
+        winner = b""
+
+        async def race(*command, **kwargs):
+            nonlocal winner
+            # Start the ordinary CLI after Home saw no assignment, before its CLI takes the lock.
+            if "dinkster_supervisor.environment" in command and not winner:
+                process = await launch(*command, env=ordinary, stdout=asyncio.subprocess.PIPE)
+                stdout, _ = await process.communicate()
+                assert process.returncode == 0, stdout
+                winner = record.read_bytes()
+            return await launch(*command, **kwargs)
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", race)
+        target = {"root": str(root), "engine": "main"}
+        for case in ("race", "ready", "clean"):
+            home = Home(installations=lambda: frozenset({root}), watch_interval=0.05)
+            async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
+                if case == "clean":
+                    await asyncio.to_thread(stop_engine, root, "main")
+                response = await client.post("/supervisor/engine", json=target)
+                if case == "ready":
+                    assert response.status == 409
+                    assert "open" not in await (await client.get("/supervisor/status")).json()
+                else:
+                    assert response.status == 200
+                    async with asyncio.timeout(60):
+                        while (status := await (await client.get("/supervisor/status")).json())[
+                            "state"
+                        ] == "starting":
+                            await asyncio.sleep(0.05)
+                    assert status["state"] == ("failed" if case == "race" else "ready"), status
+                    if case == "clean":
+                        assert status["open"] == target and status["selectionEpoch"] == 1
+                    else:
+                        assert not home.link.base_url
+                shutdown = await (await client.post("/supervisor/shutdown")).json()
+                assert shutdown["stopped"] == ([target] if case == "clean" else [])
+                rows = await asyncio.to_thread(engine_status, root)
+                if case == "clean":
+                    assert rows[0]["state"] == "stopped"
+                else:
+                    assert record.read_bytes() == winner and rows[0]["state"] == "ready"
+
+    try:
+        run_scenario(scenario())
+    finally:
+        stop_engine(root, "main")
+
+
+def test_start_managed_engine_adopts_starting_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import os
 
     import dinkster_supervisor.home as home_module
@@ -4649,6 +4729,15 @@ def test_start_managed_engine_adopts_starting_engine(tmp_path: Path) -> None:
                 ),
                 encoding="utf-8",
             )
+            with monkeypatch.context() as dedicated:
+                dedicated.setenv("DINKSTER_HOME_RUN_ROOT", str(root))
+                empty = Home(installations=lambda: frozenset({root}))
+                async with TestClient(TestServer(create_home_app(empty, frontend=None))) as client:
+                    response = await client.post("/supervisor/engine", json={"root": str(root)})
+                    assert response.status == 409
+                    assert (await (await client.post("/supervisor/shutdown")).json())[
+                        "stopped"
+                    ] == []
             home = Home(
                 installations=lambda: frozenset({root}),
                 start=home_module.start_managed_engine,
