@@ -10,12 +10,13 @@ import shutil
 import subprocess
 import tempfile
 import time
+import zipfile
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
-from dinkster_store import object_path
+from dinkster_store import object_path, pack_archive_path
 from dinkster_store.primitives import read_bytes, read_text
 
 from .environment_constraints import (
@@ -48,7 +49,7 @@ from .environment_state import (
     write_document,
     writer_lock,
 )
-from .environment_stores import register_project, registry_path, setup_registration
+from .environment_stores import register_project, registry_path, setup_registration, volume
 from .environment_transactions import (
     activate,
     begin_activation,
@@ -79,6 +80,18 @@ def _project_inputs(root: Path) -> dict[str, str | None]:
             raise EnvironmentError("pack installation refuses linked environment metadata")
         inputs[name] = content_digest(path) if path.exists() else None
     return inputs
+
+
+def _require_pack_space(destination: Path, needed: int) -> None:
+    from .home_sources import destination_space
+
+    free = destination_space(str(destination))["freeBytes"]
+    if not isinstance(free, int):
+        raise EnvironmentError("cannot determine pack installation destination space")
+    if free < needed:
+        raise EnvironmentError(
+            f"insufficient-space: pack installation needs {needed} free bytes; {free} available"
+        )
 
 
 def current_software(
@@ -773,6 +786,55 @@ print(Lockfile.of(entries).record_json())
                     "projects changed during planning; request a new pack review"
                 )
             preparation_progress("retaining-review")
+            # Budget retained inputs plus a fresh target and cold extraction caches.
+            # Archives supply expanded sizes; compressed download bytes alone are unsafe.
+            engine_wheels: list[Path] = []
+            for wheel in cast(
+                "list[dict[str, object]]", read_document(engine / "installed-wheels.json")["wheels"]
+            ):
+                path = object_path(store / "wheels", "sha256:" + cast(str, wheel["sha256"])) / cast(
+                    str, wheel["filename"]
+                )
+                engine_wheels.append(path if path.is_file() else store / "wheels" / path.name)
+            source_archives = [
+                pack_archive_path(artifacts, cast(str, row["artifactDigest"]))
+                for row in cast("list[dict[str, object]]", read_document(catalog)["packs"])
+            ]
+            expanded: dict[Path, int] = {}
+            for path in [*engine_wheels, *wheels.rglob("*.whl"), *source_archives]:
+                with zipfile.ZipFile(path) as archive:
+                    expanded[path] = sum(row.file_size for row in archive.infolist())
+            # Each dependency lock can install its own copy. Do not assume uv cache
+            # reuse, hardlink support or copy-on-write when admitting available space.
+            dependency_bytes = sum(
+                expanded[wheels / cast(str, wheel["sha256"]) / cast(str, wheel["filename"])]
+                for lock in all_locks.values()
+                for package in cast("list[dict[str, object]]", lock["packages"])
+                for wheel in cast("list[dict[str, object]]", package["wheels"])
+                if (wheels / cast(str, wheel["sha256"]) / cast(str, wheel["filename"])) in expanded
+            )
+            retained_bytes = (
+                sum(
+                    path.stat().st_size
+                    for directory in (artifacts, wheels, lock_root)
+                    for path in directory.rglob("*")
+                    if path.is_file()
+                )
+                + catalog.stat().st_size
+            )
+            installation_bytes = (
+                size
+                + sum(expanded.values())
+                + sum(expanded[path] for path in engine_wheels)
+                + sum(expanded[path] for path in source_archives)
+                + dependency_bytes
+                + retained_bytes
+            )
+            target = destination if destination is not None else root
+            same_volume = volume(output) == volume(target)
+            _require_pack_space(target, installation_bytes + (retained_bytes if same_volume else 0))
+            if not same_volume:
+                _require_pack_space(output, retained_bytes)
             output.mkdir()
             try:
                 shutil.copyfile(catalog, output / "dinkster.lock")
@@ -806,6 +868,7 @@ print(Lockfile.of(entries).record_json())
                     "dependencyLocks": all_locks,
                     "preflight": preflight,
                     "ownEnvironmentBytes": size,
+                    "installationSpaceBytes": installation_bytes,
                     "files": {
                         path.relative_to(output).as_posix(): content_digest(path)
                         for path in sorted(output.rglob("*"))
@@ -964,6 +1027,10 @@ def apply_pack_install(
             fork_settings["variant"] = generation.variant
             if fork_settings != fork["settings"]:
                 raise EnvironmentError("fork configuration changed; request a new pack review")
+        _require_pack_space(
+            Path(cast("str", fork["destination"])) if fork is not None else root,
+            cast("int", record["installationSpaceBytes"]),
+        )
         for wheel in (inputs / "wheels").rglob("*.whl"):
             identity = content_digest(wheel)
             destination = object_path(store / "wheels", identity) / wheel.name

@@ -1943,6 +1943,36 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
                 for name in ("current", "environment.json", "environment-id", "store")
             }
             if pack_route == "project-fork":
+                from dinkster_supervisor.environment_pack_install import apply_pack_install
+
+                needed = planned["packPlan"]["installationSpaceBytes"]
+                assert needed > planned["packPlan"]["ownEnvironmentBytes"]
+                with monkeypatch.context() as space:
+                    refused_review = tmp_path / "space-refused-review"
+                    space.setattr(
+                        "dinkster_supervisor.home_sources.destination_space",
+                        lambda _: {"freeBytes": 0},
+                    )
+                    code, refused = _run(
+                        root,
+                        "packs-plan",
+                        "healthy@1.0.0",
+                        "--output",
+                        str(refused_review),
+                        *project_arguments,
+                    )
+                    assert code == 1 and "insufficient-space" in refused["error"], refused
+                    assert not refused_review.exists()
+                    space.setattr(
+                        "dinkster_supervisor.home_sources.destination_space",
+                        lambda _: {"freeBytes": needed - 1},
+                    )
+                    with pytest.raises(EnvironmentError, match="insufficient-space"):
+                        apply_pack_install(root, review, planned["approval"], scope="only-project")
+                assert not fork_destination.exists()
+                assert not (review / "consumed").exists()
+                assert history(root) == source_history
+                assert {name: (root / name).read_bytes() for name in protected} == protected
                 saved_plan = (review / "plan.json").read_bytes()
                 substituted = json.loads(saved_plan)
                 substituted["fork"]["destination"] = str(tmp_path / "substituted-environment")
@@ -1961,6 +1991,10 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
                 (review / "plan.json").write_bytes(saved_plan)
                 with monkeypatch.context() as fault:
                     fault.setenv("DINKSTER_TEST_FAIL_PACK", "healthy")
+                    fault.setattr(
+                        "dinkster_supervisor.home_sources.destination_space",
+                        lambda _: {"freeBytes": needed},
+                    )
                     code, refused = _run(
                         root,
                         "packs-apply",

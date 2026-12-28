@@ -306,13 +306,21 @@
   browser supplies no destination or new filesystem grant. Review and cancellation
   do not create that sibling. A collision or unwritable parent refuses installation
   without overwriting, redirecting or falling back to a shared install.
+  Review checks free space for retained inputs and a fresh installation, using
+  expanded archive sizes and cold-cache copy costs rather than compressed download
+  sizes or a fixed reserve. Apply rechecks available destination space under the
+  writer locks before consuming confirmation or creating the sibling. A refusal
+  leaves the reviewed source and project selection unchanged. This admission is
+  not a disk reservation; concurrent writes can still cause a rolled-back failure.
   Apply requires that preparation, its single-use confirmation and the reviewed
   scope: every project on the installation, or only this project in a separate
   installation at the retained destination. Home runs the existing managed
   plan/apply transaction; no terminal handoff or engine-owned installer is used.
-  Status and cancellation remain bound to the same installation and person
-  across engine replacement.
-  Reconnect and refresh after application. Native/WSL bridge requests refuse.
+  Status and cancellation remain bound to the same installation and person.
+  Home retains the job across engine replacement, but the public job routes
+  still require a serving source engine. A separate installation is built stopped;
+  the applied response does not yet supply a public reconnect target.
+  Native/WSL bridge requests refuse.
   Remote, agent and delegated callers cannot use these routes. Authenticated
   loopback callers require a nondelegated human with settings-write authority.
   Home or the managed supervisor classifies the caller at the first public entry.
