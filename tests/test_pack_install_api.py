@@ -9,14 +9,17 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from unittest.mock import Mock
 
+import aiohttp
 import pytest
 from aiohttp import web
-from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
+from aiohttp.test_utils import TestClient, TestServer
 from dinkster_registry import InstallError, Lockfile
 from dinkster_server import PathRedactor, create_app
-from dinkster_server.auth import PRINCIPAL_KEY, Principal, StaticBearerAuthenticator
+from dinkster_server.auth import Principal, StaticBearerAuthenticator
+from dinkster_store.machine_authority import CALLER_HEADER, SUPERVISOR_KEY_ENV, MachineAuthority
+from dinkster_supervisor import EngineLink, create_supervisor_app
+from dinkster_supervisor.home import Home, OpenTarget, create_home_app
 
 import dinkster.pack_install_api as routes
 import dinkster.pack_preparation as preparation_state
@@ -25,9 +28,35 @@ from dinkster.installer import Installer, lock_local_pack
 from tests.async_scenarios import run_scenario
 
 
+@pytest.fixture
+def managed_authority(monkeypatch: pytest.MonkeyPatch) -> MachineAuthority:
+    authority = MachineAuthority()
+    monkeypatch.setenv(SUPERVISOR_KEY_ENV, authority.public_key)
+    return authority
+
+
+async def managed_client(
+    server: TestServer, authority: MachineAuthority, *, headers: dict[str, str] | None = None
+) -> TestClient:
+    await server.start_server()
+    link = EngineLink(state="ready", base_url=str(server.make_url("")).rstrip("/"))
+    app = create_supervisor_app(link, machine_authority=authority)
+
+    async def close_engine(_: web.Application) -> None:
+        await server.close()
+
+    app.on_cleanup.append(close_engine)
+    client = TestClient(TestServer(app), headers=headers or {})
+    await client.start_server()
+    return client
+
+
 @pytest.mark.parametrize("authenticated", [False, True])
 def test_managed_preview_and_terminal_commands_never_apply(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, authenticated: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    authenticated: bool,
+    managed_authority: MachineAuthority,
 ) -> None:
     project = tmp_path / "project with ' quotes"
     project.mkdir()
@@ -63,10 +92,11 @@ def test_managed_preview_and_terminal_commands_never_apply(
             authenticator=StaticBearerAuthenticator(principals) if authenticated else None,
         )
         routes.add_pack_install_routes(app, project, redactor=PathRedactor())
-        client = TestClient(
-            TestServer(app), headers={"Authorization": "Bearer operator"} if authenticated else {}
+        client = await managed_client(
+            TestServer(app),
+            managed_authority,
+            headers={"Authorization": "Bearer operator"} if authenticated else {},
         )
-        await client.start_server()
         try:
             selection = {"packs": [{"pack": "demo", "version": "1.0.0"}]}
             if authenticated:
@@ -173,7 +203,10 @@ def test_managed_preview_and_terminal_commands_never_apply(
 
 @pytest.mark.parametrize("outcome", ["ready", "cancelled", "stalled", "expired", "failed"])
 def test_preparation_status_outlives_metadata_deadline_without_resurrecting_cancelled_review(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+    managed_authority: MachineAuthority,
 ) -> None:
     from dinkster_supervisor.environment_progress import preparation_progress
 
@@ -207,8 +240,9 @@ def test_preparation_status_outlives_metadata_deadline_without_resurrecting_canc
             ),
         )
         routes.add_pack_install_routes(app, tmp_path, redactor=PathRedactor())
-        client = TestClient(TestServer(app), headers={"Authorization": "Bearer operator"})
-        await client.start_server()
+        client = await managed_client(
+            TestServer(app), managed_authority, headers={"Authorization": "Bearer operator"}
+        )
         try:
             selection = {"packs": [{"pack": "demo", "version": "1.0.0"}]}
             response = await client.post("/api/packs/install/prepare", json=selection)
@@ -270,7 +304,7 @@ def test_preparation_status_outlives_metadata_deadline_without_resurrecting_canc
 
 
 def test_shutdown_keeps_preview_scratch_alive_until_worker_finishes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed_authority: MachineAuthority
 ) -> None:
     started, finish = threading.Event(), threading.Event()
     scratch: list[Path] = []
@@ -298,8 +332,7 @@ def test_shutdown_keeps_preview_scratch_alive_until_worker_finishes(
         app.on_cleanup.insert(0, begin_cleanup)
         server = TestServer(app)
         await server.start_server(shutdown_timeout=0.001)
-        client = TestClient(server)
-        await client.start_server()
+        client = await managed_client(server, managed_authority)
         selection = {"packs": [{"pack": "demo", "version": "1.0.0"}]}
         response = await client.post("/api/packs/install/prepare", json=selection)
         assert response.status == 202
@@ -320,32 +353,89 @@ def test_shutdown_keeps_preview_scratch_alive_until_worker_finishes(
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("peer", ["127.0.0.1", "203.0.113.12", "::ffff:203.0.113.12"])
-def test_pack_install_refuses_forwarded_transport_even_with_operator_authority(
-    tmp_path: Path, peer: str
+def test_pack_install_uses_first_ingress_authority_without_replacing_agent_ownership(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed_authority: MachineAuthority
 ) -> None:
     async def scenario() -> None:
         composer = ServingComposer()
         composition = composer.composition
-        app = create_app(composition.make_engine, composition.schemas)
+        app = create_app(
+            composition.make_engine,
+            composition.schemas,
+            allow_origins=["*"],
+            authenticator=StaticBearerAuthenticator(
+                {
+                    "owner": Principal("owner", grants={"local": frozenset({"settings:write"})}),
+                    "agent": Principal(
+                        "agent:owner",
+                        grants={"local": frozenset({"settings:write"})},
+                        kind="agent",
+                        owner_id="owner",
+                        operates=True,
+                    ),
+                }
+            ),
+        )
         routes.add_pack_install_routes(app, tmp_path, redactor=PathRedactor())
-        transport = Mock()
-        transport.get_extra_info.return_value = (peer, 12345)
+        home = Home(installations=lambda: frozenset({tmp_path}))
+        home.target = OpenTarget(tmp_path, "main")
+        path = "/api/packs/install/apply"
         try:
-            for action in ("prepare", "apply"):
-                request = make_mocked_request(
-                    "POST",
-                    f"/api/packs/install/{action}",
-                    app=app,
-                    transport=transport,
-                    headers={"X-Forwarded-For": "127.0.0.1"},
-                )
-                request[PRINCIPAL_KEY] = Principal(
-                    "operator", local=True, grants={"local": frozenset({"settings:write"})}
-                )
-                resolved = await app.router.resolve(request)
-                response = await resolved.handler(request)
-                assert response.status == 403
+            async with TestServer(app) as engine:
+                link = EngineLink(state="ready", base_url=str(engine.make_url("")).rstrip("/"))
+                supervisor = create_supervisor_app(link, machine_authority=managed_authority)
+                async with TestServer(supervisor) as managed:
+                    target = str(managed.make_url("")).rstrip("/")
+                    home.link.state, home.link.base_url = "ready", target
+
+                    def connection(
+                        root: Path, name: str, *, entry_public_key: str
+                    ) -> dict[str, str]:
+                        assert (root, name) == (tmp_path, "main")
+                        managed_authority.bind_entry(entry_public_key)
+                        return {"url": target, "instance": "test-instance"}
+
+                    # Registry discovery is outside this HTTP contract. Production
+                    # binds through the identity-checked OS lifecycle directory.
+                    monkeypatch.setattr("dinkster_supervisor.home.engine_connection", connection)
+                    async with (
+                        TestServer(create_home_app(home, frontend=None)) as entry,
+                        aiohttp.ClientSession(headers={"Authorization": "Bearer owner"}) as client,
+                    ):
+                        for base in (target, str(entry.make_url("")).rstrip("/")):
+                            response = await client.post(
+                                base + path, json={"confirmation": "unused"}
+                            )
+                            assert response.status == 409, await response.text()
+                            assert (await response.json())["error"] == "managed-generation-required"
+                            for headers in (
+                                {"Forwarded": "for=203.0.113.10"},
+                                {"X-Forwarded-For": "203.0.113.10"},
+                                {CALLER_HEADER: "forged"},
+                                {"Authorization": "Bearer agent"},
+                            ):
+                                refused = await client.post(
+                                    base + path, json={"confirmation": "unused"}, headers=headers
+                                )
+                                assert refused.status == 403
+                            managed_authority.level = "locked"
+                            refused = await client.post(
+                                base + path, json={"confirmation": "unused"}
+                            )
+                            assert refused.status == 403
+                            managed_authority.level = "this-computer-only"
+                        # A loopback socket to the child carries no authority itself.
+                        refused = await client.post(
+                            engine.make_url(path), json={"confirmation": "unused"}
+                        )
+                        assert refused.status == 403
+            with monkeypatch.context() as isolated:
+                isolated.delenv(SUPERVISOR_KEY_ENV)
+                standalone = create_app(composition.make_engine, composition.schemas)
+                routes.add_pack_install_routes(standalone, tmp_path, redactor=PathRedactor())
+            async with TestClient(TestServer(standalone)) as child:
+                refused = await child.post(path, json={"confirmation": "unused"})
+                assert refused.status == 403
         finally:
             await composer.close()
 

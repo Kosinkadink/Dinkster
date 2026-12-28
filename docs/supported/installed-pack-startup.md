@@ -305,9 +305,12 @@
   it never installs or activates packs. HTTP application is Desktop-gateway-owned.
   Remote, agent and delegated callers cannot use these routes. Authenticated
   loopback callers require a nondelegated human with settings-write authority.
-  Home and the managed supervisor check the caller before forwarding installation
-  requests to a loopback engine. These requests require loopback page and target
-  addresses and refuse forwarded headers and cross-site browser requests.
+  Home or the managed supervisor classifies the caller at the first public entry.
+  Private hops carry that signed, request-bound decision without treating their
+  loopback connection as the browser's location. Home binds its public key through
+  the identity-checked OS lifecycle directory; the supervisor gives its engine
+  only the public verification key. Locked denies even local installation access.
+  Unsigned requests to an engine child have no managed installation authority.
 - Pack review preparation can continue beyond a metadata request deadline.
   Starting a preparation acknowledges the selection immediately; separate status
   requests report actual checked-file and preparation-stage progress, then the

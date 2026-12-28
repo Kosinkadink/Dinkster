@@ -444,8 +444,7 @@ def test_proxy_is_transparent_when_ready() -> None:
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("listener_kind", ("supervisor", "home"))
-def test_pack_install_preserves_locality_before_proxying(listener_kind: str) -> None:
+def test_pack_install_preserves_locality_before_proxying() -> None:
     # A datagram connect selects an interface without sending a packet.
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
         try:
@@ -465,12 +464,7 @@ def test_pack_install_preserves_locality_before_proxying(listener_kind: str) -> 
         upstream.router.add_post("/api/packs/install/prepare", install)
         async with TestServer(upstream) as engine:
             target = str(engine.make_url("")).rstrip("/")
-            if listener_kind == "home":
-                home = Home(installations=frozenset)
-                home.link.state, home.link.base_url = "ready", target
-                app = create_home_app(home, frontend=None)
-            else:
-                app = create_supervisor_app(EngineLink(state="ready", base_url=target))
+            app = create_supervisor_app(EngineLink(state="ready", base_url=target))
             async with TestServer(app, host="0.0.0.0") as server:
                 local = f"http://127.0.0.1:{server.port}"
                 path = "/api/packs/install/prepare"

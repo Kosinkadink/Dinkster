@@ -13,7 +13,7 @@ from aiohttp.web_response import ContentCoding
 
 
 def local_browser_request(request: web.Request) -> bool:
-    """Admit a local page at every hop before a proxy can hide its socket peer."""
+    """Classify the original public entry; private hops use its signed decision."""
     peer = request.transport.get_extra_info("peername") if request.transport else None
     try:
         if (
