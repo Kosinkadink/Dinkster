@@ -54,6 +54,22 @@ def _convert(frame: Any, image_format: str, time_base: object) -> np.ndarray:
     import av
     import numpy as np
 
+    if image_format == "png-gray":
+        # PNG gray and alpha are full-range samples. Swscale's gray-to-float
+        # conversion bit-shifts byte samples, so white becomes less than one.
+        components = frame.format.components
+        bits = components[0].bits
+        dtype = np.dtype("u1" if bits == 8 else ">u2" if frame.format.is_big_endian else "<u2")
+        plane = frame.planes[0]
+        samples = np.ndarray(
+            (frame.height, frame.width, len(components)),
+            dtype=dtype,
+            buffer=plane,
+            strides=(plane.line_size, dtype.itemsize * len(components), dtype.itemsize),
+        )
+        gray = samples[..., :1]
+        channels = (gray, gray, gray, samples[..., 1:]) if len(components) == 2 else (gray,) * 3
+        return np.concatenate(channels, axis=-1).astype(np.float32) / (2**bits - 1)
     if frame.format.name in {
         "gbrpf16le",
         "gbrpf16be",
@@ -242,7 +258,10 @@ def _iter_components(
             "pal8",
         }
         image_format = (
-            "rgba"
+            "png-gray"
+            if stream.codec_context.name == "png"
+            and frame.format.name in {"gray", "gray16le", "gray16be", "ya8", "ya16le", "ya16be"}
+            else "rgba"
             if alpha and byte_format
             else "rgb24"
             if byte_format
