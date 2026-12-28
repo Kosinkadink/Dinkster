@@ -100,6 +100,19 @@ project output. Home checks the startup grant against live settings and project
 membership before submission and again before dispatch. Restart the engine
 after changing the writable grant.
 
+With `DINKSTER_SERVICES=qa` and `DINKSTER_ACCOUNT_MACHINE_CLIENT_ID` set, the
+main loopback Home accepts same-origin `POST /api/account/home-setup`. Open
+the dedicated installation's main engine first. Its setup window requires a
+fresh machine sign-in without gateway permission. The session is in memory,
+separate from the editor. It cannot read workflow documents, files or jobs.
+
+Enable and enroll Home, allow one project, then review a saved revision's node
+types, ordered targets and sole output folder ID. The setup window requests
+the challenge itself. Approval expires on a relay reconnect or a selection
+change. Share only with an existing QA teammate. Signing out closes setup;
+use unshare to remove a teammate, withdraw-run to stop project access or
+revoke to disable Home. The latter two work locally without Identity.
+
 After enrollment, sign in as the enrolled owner on the selected installation.
 Use `dinkster remote-access` with these commands on Home:
 

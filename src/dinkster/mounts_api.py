@@ -323,7 +323,7 @@ class MountService:
     def invalidate_mounts_cache(self) -> None:
         self._mounts_list_cache.clear()
 
-    def home_output_guard(self) -> Callable[[str], bool]:
+    def home_output_guard(self) -> Callable[[str], str | None]:
         # Pack workers inherit the engine's write grants, not the project's folder list.
         def writable() -> tuple[MountDef | None, ...]:
             return tuple(
@@ -334,19 +334,21 @@ class MountService:
 
         startup = writable()
 
-        def allowed(project: str) -> bool:
+        def allowed(project: str) -> str | None:
             try:
                 grants = self.projects.grants
                 current = tuple(m for m in grants.mounts if m.mode == "readwrite")
                 if len(current) != 1 or current != startup or writable() != startup:
-                    return False
+                    return None
                 output = current[0].id
-                return (
+                if (
                     self.projects.output(project, grants.output_mount, sync=False) == output
                     and self.project_context(project, refresh=False).output_mount == output
-                )
+                ):
+                    return output
             except (MountsError, LibraryError, OSError, ValueError):
-                return False
+                return None
+            return None
 
         return allowed
 

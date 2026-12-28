@@ -69,7 +69,7 @@ class InstalledHome:
     selection_epoch: int
     target: OpenTarget
     enrollment: HomeEnrollment
-    output_allowed: Callable[[str], bool]
+    output_allowed: Callable[[str], str | None]
 
     async def installations(self) -> frozenset[Path]:
         return frozenset({self.target.root})

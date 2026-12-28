@@ -36,6 +36,7 @@ from .sign_in_page import sign_in_page
 from .storelock import hold_lock
 
 _SCOPE = "openid profile email projects:gateway offline_access"
+_SETUP_SCOPE = "openid offline_access machines:manage"
 _LOCAL_CONFIRM = "dinkster-machine-local-confirm"
 
 
@@ -127,9 +128,14 @@ class AccountSession:
         *,
         home: Path | None = None,
         install_root: Path | None = None,
+        home_setup: bool = False,
     ) -> None:
         if not services.identity_base or not services.gateway_base:
             raise AccountError("Account sign-in requires identity and gateway addresses")
+        if home_setup and (services.environment != "qa" or not services.machine_client_id):
+            raise AccountError("Home setup requires a QA machine client")
+        # The dedicated operator must sign in again after every engine restart.
+        self.setup_session: dict[str, object] | None = {} if home_setup else None
         self.services = services
         self.install_root = (install_root or default_project()).expanduser().resolve()
         root = home or Path(os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster"))
@@ -224,6 +230,8 @@ class AccountSession:
         return key
 
     def _read(self) -> dict[str, object]:
+        if self.setup_session is not None:
+            return self.setup_session.copy()
         try:
             value = json.loads(read_text(self.state_path, encoding="utf-8"))
         except (OSError, ValueError):
@@ -233,6 +241,9 @@ class AccountSession:
         return cast("dict[str, object]", value)
 
     def _save(self, state: Mapping[str, object]) -> None:
+        if self.setup_session is not None:
+            self.setup_session = dict(state)
+            return
         _private_write(self.state_path, json.dumps(state, separators=(",", ":")))
 
     def _oauth(self, state: dict[str, object]) -> str:
@@ -256,12 +267,19 @@ class AccountSession:
             # A lost reply may already have rotated the refresh family. Never replay it.
             self.token_path.unlink(missing_ok=True)
             self._clear_run_tokens()
-            self.state_path.unlink(missing_ok=True)
+            if self.setup_session is not None:
+                self.setup_session.clear()
+            else:
+                self.state_path.unlink(missing_ok=True)
             raise
         return _text(state, "access_token")
 
     def _accept_oauth(self, state: dict[str, object], result: Mapping[str, object]) -> None:
-        if not {"projects:gateway", "offline_access"}.issubset(_text(result, "scope").split()):
+        scopes = set(_text(result, "scope").split())
+        if self.setup_session is not None:
+            if scopes != set(_SETUP_SCOPE.split()):
+                raise AccountError("Unexpected Home setup permissions")
+        elif not {"projects:gateway", "offline_access"}.issubset(scopes):
             raise AccountError("Identity consent lacks projects:gateway or offline_access")
         state.update(
             access_token=_text(result, "access_token"),
@@ -299,6 +317,8 @@ class AccountSession:
         record: str | None = None,
         share: UUID | None = None,
         job: UUID | None = None,
+        expected_session: str | None = None,
+        expected_selection: tuple[str, int] | None = None,
     ) -> dict[str, object]:
         """Use one native QA sign-in throughout selection, admission or result lookup."""
         from .development_home_runs import relay_origin
@@ -309,6 +329,8 @@ class AccountSession:
         with hold_lock(self.lock_path, timeout=20):
             state = self._read()
             session = _text(state, "session_id")
+            if expected_session is not None and session != expected_session:
+                raise AccountError("Account changed")
             token = self._oauth(state)
 
         def request(path: str, data: dict | None = None, *, method: str | None = None) -> dict:
@@ -329,6 +351,8 @@ class AccountSession:
         if not isinstance(offer, dict) or not offer.get("runHandle"):
             raise AccountError("No runnable saved workflow selected on this Home")
         project, uid = _text(offer, "project"), _text(offer, "uid")
+        if expected_selection is not None and (uid, offer.get("revision")) != expected_selection:
+            raise AccountError("Saved workflow changed")
         installation = _text(offer, "handle")
         if operation == "selected":
             return {
@@ -819,7 +843,11 @@ class AccountSession:
                     "response_type": "code",
                     "client_id": client_id,
                     "redirect_uri": redirect,
-                    "scope": _SCOPE + " machines:manage" if machine_client else _SCOPE,
+                    "scope": _SETUP_SCOPE
+                    if self.setup_session is not None
+                    else _SCOPE + " machines:manage"
+                    if machine_client
+                    else _SCOPE,
                     "state": state_value,
                     "nonce": secrets.token_urlsafe(32),
                     "code_challenge": challenge.decode(),
@@ -1116,7 +1144,10 @@ class AccountSession:
                 pass
             self.token_path.unlink(missing_ok=True)
             self._clear_run_tokens()
-            self.state_path.unlink(missing_ok=True)
+            if self.setup_session is not None:
+                self.setup_session.clear()
+            else:
+                self.state_path.unlink(missing_ok=True)
 
 
 def main(argv: list[str] | None = None) -> int:

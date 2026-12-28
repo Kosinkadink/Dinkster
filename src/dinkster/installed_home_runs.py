@@ -31,7 +31,10 @@ class InstalledRuns:
         self.root = root.resolve(strict=True)
         self.identity = relay_origin(identity)
         self.library = library
-        self.output_allowed: Callable[[str], bool] = lambda _: False
+        self.output_allowed: Callable[[str], str | None] = lambda _: None
+        self.pending: tuple[str, str] | None = None
+        self.approved: dict[str, object] | None = None
+        self.discovery = asyncio.Event()
         self.relay: DevelopmentHomeRuns | None = None
         self.enrollment = HomeEnrollment(dinkster_home(), RemoteAccessConsent(dinkster_home()))
         self.acl = self.root / "remote-run.toml"
@@ -66,6 +69,9 @@ class InstalledRuns:
                 pass
             finally:
                 self.relay = None
+                self.pending = None
+                self.approved = None
+                self.discovery.set()
             await asyncio.sleep(1)
 
     async def _connect(self, app: web.Application, record: dict[str, str]) -> None:
@@ -118,6 +124,7 @@ class InstalledRuns:
                 if pending != grant:
                     pending = grant
                     challenge = secrets.token_hex(32)
+                    self.pending = (grant, challenge)
                     atomic_write(
                         self.root / "remote-request.json",
                         json.dumps(
@@ -158,6 +165,20 @@ class InstalledRuns:
                             or type(choice.get("revision")) is not int
                             or choice.get("revision") != permit.revision
                             or choice.get("digest") != permit.digest
+                            or (
+                                "outputId" in choice
+                                and choice["outputId"] != self.output_allowed(permit.project)
+                            )
                         ):
                             raise ValueError("Saved workflow changed")
+                        self.pending = None
+                        self.approved = dict(
+                            project=permit.project,
+                            uid=permit.uid,
+                            record=saved,
+                            revision=permit.revision,
+                            outputId=self.output_allowed(permit.project),
+                        )
+            if grant:
+                self.discovery.set()
             await asyncio.sleep(0.25)

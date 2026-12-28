@@ -2945,7 +2945,15 @@ def _serve(
         from dinkster_store.http_endpoints import install_routes
 
         install_routes(app, standalone_folder_routes)
-        add_account_routes(app, account)
+        add_account_routes(app, account if installed_runs is None else None)
+        if (
+            installed_runs is not None
+            and services.environment == "qa"
+            and services.machine_client_id
+        ):
+            from .home_setup import add_home_setup
+
+            add_home_setup(app, installed_runs, services)
         add_security_routes(app, composer.security_status, security.store if security else None)
         _add_collaboration_routes(
             app,
