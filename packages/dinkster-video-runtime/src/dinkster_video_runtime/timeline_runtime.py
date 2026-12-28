@@ -265,12 +265,5 @@ class CPUKernels:
         )
         return overlay_rgba(image[None], coverage * opacity * rgba[3], rgba)[0]
 
-    def mix_audio(self, windows: list[Pixels], gains: list[Pixels]) -> Pixels:
-        if any(w.shape != windows[0].shape for w in windows):
-            raise TimelineError(
-                "audio_layout_mismatch", "$", "audio tracks must share a channel layout"
-            )
-        result = np.zeros_like(windows[0])
-        for window, gain in zip(windows, gains, strict=True):
-            result += window * gain
-        return result
+    def mix_audio(self, destination: Pixels, samples: Pixels, gain: Pixels) -> None:
+        destination += samples * gain

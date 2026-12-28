@@ -17,7 +17,6 @@ import contextlib
 import importlib
 import io
 import math
-import os
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
@@ -43,6 +42,7 @@ from .media_edits import (
     effective_media_facts,
     map_output_indices,
 )
+from .media_work import video_thread_count
 from .storage import BFLOAT16_FIELD, storage_array, storage_dtype
 
 __all__ = [
@@ -1064,7 +1064,7 @@ def edited_image_from_video(
     if rotation % 180:
         cur_w, cur_h = cur_h, cur_w
 
-    cur_indices: list[int] | None = None
+    cur_indices: list[int] | range | None = None
     cur_count = total_frames
     translated_edits: list[dict[str, object]] = []
 
@@ -1125,7 +1125,7 @@ def edited_image_from_video(
             )
             if selected_t is None:
                 raise ValueError("trimmed VIDEO requires known duration")
-            base_indices = cur_indices if cur_indices is not None else list(range(cur_count))
+            base_indices = cur_indices if cur_indices is not None else range(cur_count)
             start_idx = max(0, min(len(base_indices), math.ceil(start_t * rate)))
             end_idx = max(
                 start_idx, min(len(base_indices), math.ceil((start_t + selected_t) * rate))
@@ -1137,11 +1137,17 @@ def edited_image_from_video(
             if rate is None:
                 raise ValueError("frame-selected VIDEO requires known fps")
             selected, rate, _, _ = frame_window(cur_count, rate, mapping(edit["frames"], "frames"))
-            base_indices = cur_indices if cur_indices is not None else list(range(cur_count))
-            cur_indices = [base_indices[i] for i in selected]
+            base_indices = cur_indices if cur_indices is not None else range(cur_count)
+            if isinstance(selected, range) and isinstance(base_indices, range):
+                cur_indices = base_indices[selected.start : selected.stop : selected.step]
+            else:
+                mapped: list[int] = [base_indices[i] for i in selected]
+                cur_indices = mapped
             cur_count = len(cur_indices)
             cur_duration = Fraction(cur_count) / rate
 
+    if cur_indices is not None and len(cur_indices) > MEDIA_MAX_BATCH:
+        raise ValueError("source_indices exceeds MEDIA_MAX_BATCH")
     has_alpha = bool(probe.get("alpha", False))
     channel = "rgba" if has_alpha else "rgb"
     src = VideoFileSource(
@@ -1344,7 +1350,8 @@ def _decode_video_frames_by_index(
             handle = handle_cm.enter_context(open_video_source(cast(Any, source.source)))
             container = handle_cm.enter_context(open_video_container(handle))
             stream = container.streams.video[0]
-            stream.codec_context.thread_count = min(max(2, os.cpu_count() or 4), 16)
+            threads = video_thread_count(stream.width * stream.height)
+            stream.codec_context.thread_count = threads
             if (
                 stream.codec_context.codec.canonical_name == "vp9"
                 and stream.metadata.get("alpha_mode") == "1"
@@ -1352,7 +1359,7 @@ def _decode_video_frames_by_index(
 
                 def _vp9_iter(cont: Any, st: Any) -> Iterator[Any]:
                     dec = av.CodecContext.create("libvpx-vp9", "r")
-                    dec.thread_count = min(max(2, os.cpu_count() or 4), 16)
+                    dec.thread_count = threads
                     dec.extradata = st.codec_context.extradata
                     for pkt in cont.demux(st):
                         if pkt.dts is not None:
@@ -2036,6 +2043,12 @@ def materialize_media(
     if not isinstance(value, EditedMedia):
         from .storage import image_input
 
+        raw = cast(Any, value) if hasattr(value, "shape") else storage_array(value)
+        total_bytes = math.prod(raw.shape) * (4 if normalize else int(raw.itemsize))
+        if total_bytes > max_bytes:
+            raise ValueError(
+                f"materialized media ({total_bytes} bytes) exceeds limit ({max_bytes} bytes)"
+            )
         if normalize:
             result = np.asarray(image_input(value))
             if writable and (not result.flags.writeable or result is value):
@@ -2043,7 +2056,7 @@ def materialize_media(
             return copy_media_semantics(value, result) if result is not value else result
         arr = storage_array(value)
         if writable:
-            arr = np.ascontiguousarray(arr).copy()
+            arr = arr.copy(order="C")
         return copy_media_semantics(value, arr)
 
     if value.batch_size is None:

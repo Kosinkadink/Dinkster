@@ -814,6 +814,12 @@ def test_limits_and_bounds_reject_invalid_descriptions_before_allocation() -> No
     # Deliberate whole-batch materialization cap rejects oversized request before allocating.
     with pytest.raises(ValueError, match="exceeds limit"):
         materialize_media(base, max_bytes=100)
+    packed = pixels.astype(np.uint8)
+    with pytest.raises(ValueError, match="exceeds limit"):
+        materialize_media(packed, max_bytes=packed.nbytes)
+    np.testing.assert_array_equal(
+        materialize_media(packed, normalize=False, max_bytes=packed.nbytes), packed
+    )
 
 
 def test_pyav_vs_torch_resize_kernels_stay_distinct() -> None:

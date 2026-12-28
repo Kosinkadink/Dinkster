@@ -18,6 +18,7 @@ from dinkster_values import (
     coerce_video,
     edit_video,
 )
+from dinkster_values.media_work import check_media_work
 from dinkster_values.video_document import (
     TimelineError,
     document,
@@ -70,7 +71,7 @@ class TimelineKernels(Protocol):
 
     def curve(self, value: Mapping[str, Any], position: float) -> float: ...
 
-    def mix_audio(self, windows: list[Pixels], gains: list[Pixels]) -> Pixels: ...
+    def mix_audio(self, destination: Pixels, samples: Pixels, gain: Pixels) -> None: ...
 
 
 def scalar(value: Any, time: Fraction, kernels: TimelineKernels) -> float:
@@ -343,7 +344,8 @@ class _FrameReader:
             raise TimelineError("unsupported_time_effect", "$", "reverse requires seekable frames")
         self.last_time = time
         while self.following is not None and self.following[0] <= time:
-            self.current, self.following = self.following, next(self.iterator, None)
+            self.current = self.following
+            self.following = next(self.iterator, None)
         if self.current is None:
             raise TimelineError("source_range_unavailable", "$", "no frame at source time")
         return self.current[1]
@@ -359,6 +361,45 @@ def _gain(placement: Placement, time: Fraction) -> float:
             progress = min(1.0, max(0.0, float((time - a) / (b - a))))
             gain *= progress if incoming else 1.0 - progress
     return gain
+
+
+def _strip_rows(
+    obj: dict[str, Any], visual: list[Placement], rate: Fraction, indices: range
+) -> int:
+    """Sweep sampled half-open intervals before opening any source."""
+    width, height = obj["settings"]["width"], obj["settings"]["height"]
+    events: list[tuple[int, int, int, int]] = []
+    depth = 0
+    for p in visual:
+        first = max(indices.start, math.ceil(p.start * rate))
+        stop = min(indices.stop, math.ceil(p.end * rate))
+        if first >= stop:
+            continue
+        # Stills keep one RGBA frame. Video holds current, lookahead and
+        # potentially the original premultiplied frame in the source iterator.
+        video = int(source_for(obj, p.item, p.path)["type"] == VIDEO_TYPE)
+        effect = int(bool(extension(p.item).get("effects")))
+        planes = 4 * (1 + 2 * video + effect)
+        events.extend(((first, planes, effect, video), (stop, -planes, -effect, -video)))
+        depth = max(depth, p.path.count(".children"))
+    live = effects = videos = peak = 0
+    for _, delta, effect, video in sorted(events):
+        live += delta
+        effects += effect
+        videos += video
+        # One source advances at a time. Draw text also holds the old effect,
+        # coverage, alpha, numerator and RGB intermediates until replacement.
+        scratch = 24 if effects else 8 if videos else 4
+        peak = max(peak, live + scratch)
+    # RGB output plus retained readers. Tree recursion holds one RGBA
+    # accumulator per ancestor; reserve 32 float planes for dissolve, blend,
+    # source-over and their return values in the innermost strip.
+    row = width * 4
+    available = TIMELINE_ACTIVE_FRAME_LIMIT_BYTES - row * height * (3 + peak)
+    rows = available // (row * (4 * depth + 32))
+    if rows < 1:
+        raise TimelineError("document_limit", "tracks", "active frame budget exceeds 512 MiB")
+    return min(rows, 128)
 
 
 def _compose_tree(
@@ -393,6 +434,7 @@ def _compose_tree(
         result = kernels.composite(
             result, frame, ext.get("blend", "normal"), scalar(ext.get("opacity", 1), time, kernels)
         )
+        del frame
     return result
 
 
@@ -410,14 +452,14 @@ def iter_timeline_frames(
     visual = [p for p in placements if not p.tracks or p.tracks[-1]["kind"] == "Video"]
     readers: dict[str, tuple[_FrameReader, ExitStack]] = {}
     stop = total if end is None else min(total, end)
+    indices = range(math.ceil(start * rate), math.ceil(stop * rate))
+    if not indices:
+        return
+    rows = _strip_rows(obj, visual, rate, indices)
     try:
-        for index in range(math.ceil(start * rate), math.ceil(stop * rate)):
+        for index in indices:
             time = Fraction(index) / rate
             active = [p for p in visual if p.start <= time < p.end]
-            if width * height * 4 * 4 * (4 * len(active) + 22) > TIMELINE_ACTIVE_FRAME_LIMIT_BYTES:
-                raise TimelineError(
-                    "document_limit", "tracks", "active frame budget exceeds 512 MiB"
-                )
             active_paths = {p.path for p in active}
             for path in list(readers):
                 if path not in active_paths:
@@ -480,17 +522,27 @@ def iter_timeline_frames(
                         parameters(effect["parameters"], time - placement.clip_origin, kernels),
                     )
                 surfaces[placement.path] = placement, frame
+                del frame
             stack = obj["timeline"]["tracks"]
-            composed = _compose_tree(stack, "tracks", surfaces, time, kernels, (height, width, 4))
-            if composed is not None:
-                ext = extension(stack)
-                image = kernels.composite(
-                    image,
-                    composed,
-                    ext.get("blend", "normal"),
-                    scalar(ext.get("opacity", 1), time, kernels),
+            ext = extension(stack)
+            for y in range(0, height, rows):
+                check_media_work()
+                strip = image[y : y + rows]
+                tiles = {key: (p, pixels[y : y + rows]) for key, (p, pixels) in surfaces.items()}
+                composed = _compose_tree(
+                    stack, "tracks", tiles, time, kernels, (len(strip), width, 4)
                 )
+                if composed is not None:
+                    strip[:] = kernels.composite(
+                        strip,
+                        composed,
+                        ext.get("blend", "normal"),
+                        scalar(ext.get("opacity", 1), time, kernels),
+                    )
+                del tiles, composed, strip
+            del surfaces
             yield time, image
+            del image
     finally:
         for _, resources in readers.values():
             resources.close()
@@ -516,9 +568,7 @@ def iter_timeline_audio(
     for first in range(first_sample, last_sample, window):
         count = min(window, last_sample - first)
         time = Fraction(first, rate)
-        windows: list[Pixels] = []
-        gains: list[Pixels] = []
-        allocated = 0
+        output: Pixels | None = None
         for placement in audio:
             left = max(first, math.ceil(placement.start * rate))
             right = min(first + count, math.ceil(placement.end * rate))
@@ -537,36 +587,37 @@ def iter_timeline_audio(
                 raise TimelineError(
                     "audio_layout_mismatch", placement.path, "expected [C,T] window"
                 )
-            allocated += (samples.shape[0] + 1) * count * 4
-            if allocated > TIMELINE_AUDIO_WINDOW_LIMIT_BYTES:
+            # Keep only the output, one input, its weighted samples and gain.
+            if (3 * samples.shape[0] + 1) * count * 4 > TIMELINE_AUDIO_WINDOW_LIMIT_BYTES:
                 raise TimelineError("document_limit", "$", "active audio windows exceed 128 MiB")
-            padded = np.zeros((samples.shape[0], count), dtype=np.float32)
-            padded[:, left - first : right - first] = samples
-            gain = np.zeros((1, count), dtype=np.float32)
-            for index in range(left, right):
-                position = Fraction(index, rate)
-                level = _gain(placement, position)
-                for track in placement.tracks:
-                    mix = extension(track).get("audio_mix", {})
-                    level *= scalar(mix.get("gain", 1), position - placement.clip_origin, kernels)
-                gain[0, index - first] = level
-            windows.append(padded)
-            gains.append(gain)
-        if windows:
             if channels is None:
-                channels = int(windows[0].shape[0])
+                channels = int(samples.shape[0])
                 for leading in range(first_sample, first, window):
                     yield (
                         Fraction(leading, rate),
                         np.zeros((channels, min(window, first - leading)), np.float32),
                     )
-            elif channels != windows[0].shape[0]:
+            elif channels != samples.shape[0]:
                 raise TimelineError(
                     "audio_layout_mismatch", "$", "channel count changes across clips"
                 )
-            yield time, kernels.mix_audio(windows, gains)
-        elif channels is not None:
-            yield time, np.zeros((channels, count), np.float32)
+            if output is None:
+                output = np.zeros((channels, count), np.float32)
+            levels = [extension(t).get("audio_mix", {}).get("gain", 1) for t in placement.tracks]
+            varying = (
+                placement.fade_in or placement.fade_out or any(isinstance(v, dict) for v in levels)
+            )
+            gain = np.empty((1, right - left if varying else 1), np.float32)
+            for index in range(gain.shape[1]):
+                position = Fraction(left + index, rate)
+                level = _gain(placement, position)
+                for value_gain in levels:
+                    level *= scalar(value_gain, position - placement.clip_origin, kernels)
+                gain[0, index] = level
+            kernels.mix_audio(output[:, left - first : right - first], samples, gain)
+            del samples, gain
+        if channels is not None:
+            yield time, output if output is not None else np.zeros((channels, count), np.float32)
 
 
 def diagnostics(value: object) -> list[dict[str, str]]:
