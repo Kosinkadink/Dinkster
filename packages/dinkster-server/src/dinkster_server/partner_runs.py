@@ -327,6 +327,12 @@ def partner_call_plan(
                 else:
                     inputs[port] = value
             provided: dict[str, bool] = {}
+            if (
+                node.node_type == "dinkster.remote.nanobanana3.image"
+                and schema.input("mask") is not None
+                and isinstance(node.inputs.get("mask"), Link)
+            ):
+                provided["mask"] = True
             if node.node_type == "dinkster.remote.seedance.video":
                 for port in _MEDIA:
                     if schema.input(port) is not None:

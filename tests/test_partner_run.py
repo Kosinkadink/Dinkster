@@ -109,6 +109,7 @@ def test_paid_generation_admission_pins_resolution_and_refuses_executed_selector
         version=1,
         body=(
             Input("resolution", text, default=default_resolution, required=False),
+            Input("mask", TypeExpr.asset_of(TypeExpr.concrete("MASK")), required=False),
             *(
                 (Input("duration", TypeExpr.concrete(CORE_INT), default=5, required=False),)
                 if node_type.endswith(".video")
@@ -145,6 +146,29 @@ def test_paid_generation_admission_pins_resolution_and_refuses_executed_selector
         "resolution": default_resolution,
         **({"duration": 5} if duration else {}),
     }
+    masked = Graph(
+        {
+            "mask": GraphNode(source.node_type),
+            "video": GraphNode(
+                schema.node_type,
+                {"resolution": selected_resolution, "mask": Link("mask", "value")},
+            ),
+        }
+    )
+    masked_call = cast(
+        list[dict[str, object]], partner_call_plan(masked, ["video"], schemas)["calls"]
+    )[0]
+    assert masked_call["providedInputs"] == (
+        {"mask": True} if node_type == "dinkster.remote.nanobanana3.image" else {}
+    )
+    assert cast(dict[str, object], masked_call["inputs"])["resolution"] == selected_resolution
+    unmasked = Graph({"video": GraphNode(schema.node_type, {"resolution": selected_resolution})})
+    assert (
+        cast(list[dict[str, object]], partner_call_plan(unmasked, ["video"], schemas)["calls"])[0][
+            "providedInputs"
+        ]
+        == {}
+    )
     graph = Graph(
         {
             "resolution": GraphNode(source.node_type),
