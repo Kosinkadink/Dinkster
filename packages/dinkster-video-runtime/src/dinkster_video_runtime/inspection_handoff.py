@@ -99,6 +99,8 @@ class InspectionSnapshot:
                     obj = cast(Callable[[memoryview], object], obj.decoder)(view)
             obj = prepare_components(obj, self.buffers, check)
             metadata = video_meta(obj)
+            effective = cast(Mapping[str, int], metadata["effective"])
+            self.frame_pixels = effective["width"] * effective["height"]
             # Encoding joins chunks and then a complete payload. Reserve space
             # for those copies before invoking any component encoder.
             cost = cast(Mapping[str, int], metadata["cost"])
@@ -157,8 +159,15 @@ class InspectionSnapshot:
                     visit(value.shards)
                 elif isinstance(value, Mapping):
                     row = cast(Mapping[str, object], value)
-                    if "source" in row and isinstance(row.get("probe"), Mapping):
-                        pending.append((row["source"], cast(Mapping[str, object], row["probe"])))
+                    if isinstance(row.get("probe"), Mapping):
+                        facts = cast(Mapping[str, object], row["probe"])
+                        # A downscaled edit still decodes its source. Audio
+                        # probes in the same tree have no picture dimensions.
+                        width, height = facts.get("width"), facts.get("height")
+                        if isinstance(width, int) and isinstance(height, int):
+                            self.frame_pixels = max(self.frame_pixels, width * height)
+                        if "source" in row:
+                            pending.append((row["source"], facts))
                     if isinstance(value, TimelineVideo) and value.factory is not None:
                         for ref in cast(list[Mapping[str, object]], metadata["asset_refs"]):
                             visit(value.factory(ref))
