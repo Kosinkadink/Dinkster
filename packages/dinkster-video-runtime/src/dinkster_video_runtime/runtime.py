@@ -66,6 +66,7 @@ from ._temporal import (
     _measure_clip_span,  # pyright: ignore[reportPrivateUsage]
     deferred_frame_converter,
     deferred_frame_pixels,
+    extract_pcm,
     has_temporal_edits,
     temporal_audio_count,
     temporal_audio_frames,
@@ -1122,22 +1123,9 @@ def _extract_audio(
             continue
         shift = Fraction(0)
         if "timeline_value" in value:
-            import numpy as np
-            from dinkster_values.limits import VIDEO_AUDIO_COMPONENT_LIMIT_BYTES
-
-            chunks: list[np.ndarray] = []
-            size = 0
-            with closing(_audio_frames([segment], 0)) as frames:
-                for _, frame in frames:
-                    samples = frame.to_ndarray()
-                    size += samples.nbytes
-                    if size > VIDEO_AUDIO_COMPONENT_LIMIT_BYTES:
-                        raise ValueError("timeline audio exceeds the 256 MiB component limit")
-                    chunks.append(samples)
-            if chunks:
-                selected.append(
-                    {"waveform": np.concatenate(chunks, axis=1)[None], "sample_rate": 48000}
-                )
+            pcm = extract_pcm(_audio_frames([segment], 0))
+            if pcm is not None:
+                selected.append(pcm)
             continue
         elif "components" in value:
             audio = mapping(value["components"], "components")["audio"]
