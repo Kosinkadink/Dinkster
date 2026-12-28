@@ -723,7 +723,9 @@ async def proxy_to_engine(request: web.Request, *, origin: str | None = None) ->
 async def _proxy_pack_target(request: web.Request) -> web.StreamResponse:
     preparation, separator, suffix = request.path[len(TARGET_PREFIX) :].partition("/")
     path = "/" + suffix
-    target_url = URL(path).with_query(request.rel_url.query)
+    # An encoded slash belongs to its route parameter, not to the route itself.
+    raw_suffix = request.rel_url.raw_path[len(TARGET_PREFIX) :].partition("/")[2]
+    target_url = URL("/" + raw_suffix).with_query(request.rel_url.query)
     canonical = target_url.path
     if (
         not preparation

@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from dataclasses import replace
 from pathlib import Path
+from urllib.parse import quote
 
 import aiohttp
 import pytest
@@ -261,10 +262,11 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
                         records[project] = await response.json()
                 state = app[STATE_KEY]
                 state.queue.pause()
+                client_id = "dinkster-editor:/api/packs/install/targets/reviewed"
                 jobs = {}
                 for project in ("film", "sibling"):
                     job = state.queue.submit(
-                        "editor", project, Graph(nodes={}), (), project=project
+                        client_id, project, Graph(nodes={}), (), project=project
                     )
                     jobs[project] = job
                     document = record_from_job(
@@ -343,7 +345,7 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
                         ] == [jobs["film"].run_id]
                         for project, expected in (("film", 200), ("sibling", 404)):
                             for suffix in (
-                                "/api/jobs/editor/" + project,
+                                "/api/jobs/" + quote(client_id, safe="") + "/" + project,
                                 "/api/jobs/by-ref/" + jobs[project].run_id,
                                 "/api/history/" + jobs[project].run_id + "?scope=local",
                             ):
@@ -427,7 +429,7 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
                             for project in ("sibling", "film"):
                                 state.hub.publish(
                                     {"type": "job_state", "jobRef": jobs[project].run_id},
-                                    client_id="editor",
+                                    client_id=client_id,
                                     droppable=False,
                                 )
                             event = await socket.receive_json(timeout=5)
