@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import cast
 
-from aiohttp import web
+from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, DummyCookieJar, web
 from dinkster_library import LibraryError
 from dinkster_schema import combo_choices_json_bytes
 from dinkster_store.http_endpoints import EndpointError, Routes
@@ -23,8 +23,10 @@ from ..run_consent import RUN_CONSENT_KEY
 routes = Routes("catalog")
 template_routes = Routes("catalog")
 choice_routes = Routes("catalog", error_headers={"Cache-Control": "no-store"})
+estimate_routes = Routes("catalog", error_headers={"Cache-Control": "no-store"})
 standalone_folder_routes = Routes("standaloneFolders")
 LAZY_CHOICE_TIMEOUT_SECONDS = 4.0
+ESTIMATE_SERVICES_KEY: web.AppKey[tuple[str, str]] = web.AppKey("estimate_services")
 
 
 @standalone_folder_routes.get("/supervisor/folders/places", audience={"frontend"}, capability=None)
@@ -36,6 +38,112 @@ async def places(_request: web.Request) -> web.Response:
 @dataclass(frozen=True)
 class NodesQuery:
     project: str | None = None
+
+
+@dataclass(frozen=True)
+class EstimateQuery:
+    node_type: str
+    schema_version: int
+    resolution: str
+
+    def __post_init__(self) -> None:
+        if (
+            not self.node_type.startswith("dinkster.remote.")
+            or len(self.node_type) > 256
+            or self.schema_version < 1
+            or not 1 <= len(self.resolution) <= 32
+            or not self.resolution.isascii()
+            or not self.resolution.isalnum()
+        ):
+            raise ValueError("Choose a remote node version and resolution.")
+
+
+async def _estimate_document(response: ClientResponse) -> dict[str, object]:
+    try:
+        await response.content.readexactly(65537)
+    except asyncio.IncompleteReadError as error:
+        value: object = json.loads(error.partial)
+        if isinstance(value, dict):
+            return cast("dict[str, object]", value)
+        raise ValueError("Estimate response must be an object.") from error
+    raise ValueError("Estimate response exceeds 64 KiB.")
+
+
+@estimate_routes.get(
+    "/api/nodes/estimate",
+    audience={"frontend", "operator"},
+    capability=None,
+    query=EstimateQuery,
+    strict=True,
+)
+async def estimate(request: web.Request, *, query: EstimateQuery) -> web.Response:
+    """Read advisory retail data without crossing execution or credential boundaries."""
+    headers = {"Cache-Control": "no-store"}
+    selection: dict[str, object] = {
+        "nodeType": query.node_type,
+        "schemaVersion": query.schema_version,
+        "settings": {"resolution": query.resolution},
+    }
+
+    def unavailable(reason: str) -> web.Response:
+        return web.json_response(
+            {**selection, "amountUc": None, "unavailableReason": reason}, headers=headers
+        )
+
+    schema = request.app[STATE_KEY].schemas.get(query.node_type)
+    if schema is None or schema.version != query.schema_version:
+        return unavailable("node_unavailable")
+    services = request.app.get(ESTIMATE_SERVICES_KEY)
+    if services is None:
+        return unavailable("service_unavailable")
+    base, environment = services
+    try:
+        # A dedicated anonymous session cannot inherit browser/project credentials,
+        # cookies, proxy credentials or a redirect to another service origin.
+        async with ClientSession(
+            timeout=ClientTimeout(total=4), cookie_jar=DummyCookieJar(), trust_env=False
+        ) as client:
+            async with client.get(
+                f"{base}/.well-known/dinkster-environment", allow_redirects=False
+            ) as response:
+                if response.status != 200:
+                    return unavailable("service_unavailable")
+                actual = await _estimate_document(response)
+                if actual.get("environment") != environment:
+                    return unavailable("environment_mismatch")
+            async with client.get(
+                f"{base}/v1/node-estimates",
+                params={
+                    "nodeType": query.node_type,
+                    "schemaVersion": str(query.schema_version),
+                    "resolution": query.resolution,
+                },
+                allow_redirects=False,
+            ) as response:
+                if response.status != 200:
+                    return unavailable("estimate_unavailable")
+                value = await _estimate_document(response)
+    except (ClientError, TimeoutError, ValueError):
+        return unavailable("estimate_unavailable")
+    if any(value.get(key) != item for key, item in selection.items()):
+        return unavailable("estimate_unavailable")
+    amount = value.get("amountUc")
+    reason = value.get("unavailableReason")
+    if amount is None:
+        return unavailable(
+            "rate_unavailable" if reason == "rate_unavailable" else "route_unavailable"
+        )
+    if (
+        not isinstance(amount, str)
+        or not 1 <= len(amount) <= 30
+        or not amount.isascii()
+        or not amount.isdecimal()
+        or reason is not None
+    ):
+        return unavailable("estimate_unavailable")
+    return web.json_response(
+        {**selection, "amountUc": amount, "unavailableReason": None}, headers=headers
+    )
 
 
 @routes.get("/api/nodes", audience={"frontend", "operator"}, capability=None, query=NodesQuery)

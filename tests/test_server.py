@@ -305,6 +305,98 @@ async def make_client() -> TestClient:
     return client
 
 
+def test_remote_estimates_refresh_without_schema_or_execution_changes() -> None:
+    async def scenario() -> None:
+        node_type = "dinkster.remote.image.generate"
+        rates: dict[str, object] = {"1K": "123456", "4K": "987654"}
+        environment = "qa"
+        requests: list[str] = []
+
+        async def gateway(request: web.Request) -> web.Response:
+            requests.append(request.path)
+            assert request.method == "GET" and not await request.read()
+            assert "Authorization" not in request.headers and "Cookie" not in request.headers
+            if request.path == "/.well-known/dinkster-environment":
+                assert not request.query
+                return web.json_response({"environment": environment})
+            assert request.path == "/v1/node-estimates"
+            assert dict(request.query) == {
+                "nodeType": node_type,
+                "schemaVersion": "1",
+                "resolution": request.query["resolution"],
+            }
+            amount = rates[request.query["resolution"]]
+            if amount == "outage":
+                return web.Response(status=503)
+            if amount == "redirect":
+                raise web.HTTPFound("/must-not-follow")
+            return web.json_response(
+                {
+                    "nodeType": node_type,
+                    "schemaVersion": 1,
+                    "settings": {"resolution": request.query["resolution"]},
+                    "amountUc": amount,
+                    "unavailableReason": "rate_unavailable" if amount is None else None,
+                }
+            )
+
+        upstream = web.Application()
+        upstream.router.add_route("*", "/{path:.*}", gateway)
+        async with TestServer(upstream) as service:
+            services = {"gatewayBase": str(service.make_url("")).rstrip("/"), "environment": "qa"}
+            schemas = {node_type: replace(SCHEMAS["test.echo"], node_type=node_type)}
+            async with TestClient(
+                TestServer(create_app(make_engine, schemas, services=services))
+            ) as client:
+                before = await client.get("/api/nodes")
+                before_body, before_etag = await before.read(), before.headers["ETag"]
+                query = {"nodeType": node_type, "schemaVersion": "1", "resolution": "1K"}
+
+                async def read() -> dict[str, object]:
+                    response = await client.get(
+                        "/api/nodes/estimate", params=query, headers={"Cookie": "private=fixture"}
+                    )
+                    assert response.status == 200
+                    assert response.headers["Cache-Control"] == "no-store"
+                    return await response.json()
+
+                assert (await read())["amountUc"] == "123456"
+                rates["1K"] = "345678"
+                assert (await read())["amountUc"] == "345678"
+                query["resolution"] = "4K"
+                assert (await read())["amountUc"] == "987654"
+                query["resolution"] = "1K"
+                for invalid in (None, "outage", "redirect", -1, True, "NaN", "-1", "1.5"):
+                    rates["1K"] = invalid
+                    value = await read()
+                    assert value["amountUc"] is None and value["unavailableReason"]
+                count = len(requests)
+                for extra in ("prompt", "assets", "credentials", "payer", "environment"):
+                    response = await client.get(
+                        "/api/nodes/estimate", params={**query, extra: "private"}
+                    )
+                    assert response.status == 400
+                    assert response.headers["Cache-Control"] == "no-store"
+                assert len(requests) == count
+                environment = "production"
+                value = await read()
+                assert value["amountUc"] is None
+                assert value["unavailableReason"] == "environment_mismatch"
+                after = await client.get("/api/nodes")
+                assert await after.read() == before_body and after.headers["ETag"] == before_etag
+            async with TestClient(
+                TestServer(
+                    create_app(make_engine, schemas, services=services, runtime_offline=True)
+                )
+            ) as offline:
+                count = len(requests)
+                response = await offline.get("/api/nodes/estimate", params=query)
+                assert (await response.json())["amountUc"] is None
+                assert len(requests) == count
+
+    run_scenario(scenario())
+
+
 class StubAuthenticator:
     def __init__(self, principal: Principal) -> None:
         self.principal = principal
