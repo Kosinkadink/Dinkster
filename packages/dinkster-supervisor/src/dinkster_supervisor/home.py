@@ -243,6 +243,7 @@ from .home_frontend import (
     prune_frontend_archive,
     touch_frontend_build,
 )
+from .home_pack_jobs import PackJobs
 from .home_remote_access import RemoteAccessConsent
 from .home_setup import (
     SETUP_KEY,
@@ -853,6 +854,7 @@ class Home:
             moved=self._moved,
             removed=self._removed,
         )
+        self.pack_jobs = PackJobs(self.setup, self.machine_authority.public_key)
 
     async def _removed(self, root: Path) -> None:
         async with self._changing:
@@ -910,7 +912,12 @@ class Home:
     async def _retire_readers(self) -> None:
         await asyncio.to_thread(self.readers.retire)
 
-    async def _prepare_setup(self) -> None:
+    async def _prepare_setup(self, operation: str) -> None:
+        if operation == "packs-apply":
+            # Keep the initiating proxy alive to acknowledge the accepted job.
+            # The transaction closes engine clients when it replaces the engine.
+            await self._retire_readers()
+            return
         # The setup transaction starts and health-checks its engine before Home opens it.
         for callback in self._on_change:
             await callback()
@@ -1072,6 +1079,7 @@ class Home:
         async with self._changing:
             self.selection_epoch += 1
             await self._cancel()
+            await self.pack_jobs.close()
             self._set(state="stopped", base_url="")
             for callback in self._on_change:
                 await callback()
@@ -1090,6 +1098,7 @@ class Home:
             await self.desktop_update.release("aborted")
         await self.setup.close()
         await self._cancel()
+        await self.pack_jobs.close()
         await asyncio.to_thread(self.readers.close)
 
     def bind_selection(self) -> int | None:
@@ -1188,6 +1197,11 @@ class Home:
                         )
                     await asyncio.wait((starting,), timeout=self._watch_interval)
                 url = starting.result()
+                if installation_context(target.root) is None:
+                    # Older and unmanaged children may still serve, without
+                    # receiving authority to use the installation manager.
+                    with contextlib.suppress(OSError, ValueError):
+                        await self.pack_jobs.bind(target.root, target.engine)
                 if os.environ.get("DINKSTER_HOME_RUN_ROOT"):
                     connection = await asyncio.to_thread(
                         engine_connection, target.root, target.engine, owner=self.home_id
@@ -1615,12 +1629,7 @@ async def _route(request: web.Request) -> web.StreamResponse:
                 503, "installation-manager-unavailable", "A local managed installation is required."
             ).response()
         try:
-            connection = await asyncio.to_thread(
-                engine_connection,
-                target.root,
-                target.engine,
-                entry_public_key=home.machine_authority.public_key,
-            )
+            connection = await home.pack_jobs.bind(target.root, target.engine)
         except (OSError, ValueError):
             return EndpointError(
                 503, "installation-manager-unavailable", "The managed entry is unavailable."

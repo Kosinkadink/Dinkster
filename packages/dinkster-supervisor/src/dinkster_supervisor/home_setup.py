@@ -285,7 +285,7 @@ class SetupJobs:
         self,
         completed: Callable[[Path], Awaitable[None]],
         *,
-        prepare: Callable[[], Awaitable[None]] | None = None,
+        prepare: Callable[[str], Awaitable[None]] | None = None,
         installations: Callable[[], frozenset[Path]] | None = None,
         updated: Callable[[Path], Awaitable[None]] | None = None,
         moving: Callable[[Path], Awaitable[None]] | None = None,
@@ -814,7 +814,7 @@ class SetupJobs:
         }
         try:
             if operation not in {"check", "cleanup", "packs-plan"} and self._prepare is not None:
-                await self._prepare()
+                await self._prepare(operation)
             # Only setup allocates a listener; maintenance preserves assignments.
             context = installation_context(root)
             if operation == "packs-plan":

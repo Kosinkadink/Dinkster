@@ -101,6 +101,7 @@ from uuid import uuid4
 import aiohttp
 from aiohttp import WSMsgType, web
 from aiohttp.web_log import AccessLogger
+from dinkster_shared_routes.pack_jobs import MANAGER_PATH_ENV, PackJobManager
 from dinkster_store.http_endpoints import (
     ENDPOINTS_KEY,
     EndpointError,
@@ -426,6 +427,7 @@ class EngineProcess:
         startup_timeout: float = 600.0,
         process_family: ProcessFamily | None = None,
         bound_endpoint: bool = False,
+        manager_path: Path | None = None,
     ) -> None:
         self.command = list(command)
         self.link = link
@@ -440,6 +442,7 @@ class EngineProcess:
         self.bound_endpoint = bound_endpoint
         self.frontend_listener_origins: tuple[str, ...] = ()
         self.machine_authority = MachineAuthority()
+        self.manager_path = manager_path
         self._endpoint_directory: tempfile.TemporaryDirectory[str] | None = None
         self._endpoint_file: Path | None = None
 
@@ -472,10 +475,14 @@ class EngineProcess:
             self.link.base_url = f"http://{self.host}:{port}"
             command = [*self.command, "--host", self.host, "--port", str(port)]
         log.info("starting engine: %s", " ".join(command))
+        environment = dict(os.environ)
+        environment.pop(MANAGER_PATH_ENV, None)
+        if self.manager_path is not None:
+            environment[MANAGER_PATH_ENV] = str(self.manager_path)
         self._process = await asyncio.create_subprocess_exec(
             *command,
             env={
-                **os.environ,
+                **environment,
                 # The engine admits these only when it actually serves a frontend.
                 "DINKSTER_FRONTEND_LISTENER_ORIGINS": json.dumps(self.frontend_listener_origins),
                 SUPERVISOR_KEY_ENV: self.machine_authority.public_key,
@@ -1123,7 +1130,7 @@ def main() -> None:
         command = [sys.executable, "-m", "dinkster.serve"]
 
     from .environment_listener import PublicListener, read_runtime_offline
-    from .environment_state import EnvironmentError
+    from .environment_state import EnvironmentError, write_document
     from .security.origins import listener_origins
 
     shutdown_token = None
@@ -1162,6 +1169,7 @@ def main() -> None:
         startup_timeout=args.startup_timeout,
         process_family=family,
         bound_endpoint=args.engine_bound_endpoint,
+        manager_path=args.process_state / "pack-manager.json" if args.process_state else None,
     )
 
     async def serve() -> None:
@@ -1215,7 +1223,7 @@ def main() -> None:
 
         try:
             if args.activation_journal is not None:
-                from .environment_state import Journal, write_document
+                from .environment_state import Journal
 
                 assert args.environment_root is not None
                 journal = Journal.read(args.activation_journal)
@@ -1305,12 +1313,21 @@ def main() -> None:
                     maintain_generations(args.environment_root, stopped)
                 )
             if args.process_state is not None:
+
+                def bind_manager(manager: PackJobManager) -> None:
+                    assert engine.manager_path is not None
+                    write_document(
+                        engine.manager_path,
+                        {"url": manager.url, "authorization": manager.authorization},
+                    )
+
                 bindings = asyncio.create_task(
                     serve_entry_bindings(
                         args.process_state,
                         args.instance,
                         stopped,
                         engine.machine_authority.bind_entry,
+                        manager=bind_manager,
                     )
                 )
             await stopped.wait()
@@ -1331,6 +1348,8 @@ def main() -> None:
                         for bound in listeners:
                             bound.close()
             if args.process_state is not None:
+                assert engine.manager_path is not None
+                engine.manager_path.unlink(missing_ok=True)
                 complete_process(args.process_state, args.instance, descendants=family.proven)
 
     with family:

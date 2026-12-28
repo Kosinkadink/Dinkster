@@ -295,14 +295,18 @@
   acquisition share a snapshot within each operation; the next operation reads
   current publication state.
   Unknown index schemas refuse with an instruction to update Dinkster.
-- Managed snapshot hosts can opt into local human pack previews with
+- Managed snapshot hosts can opt into local human browser pack installation with
   `python -m dinkster.serve --generation /absolute/environment/builds/N --allow-pack-install`
   or the inherited `DINKSTER_ALLOW_PACK_INSTALL=1` setting. Without opt-in the
-  routes do not exist. Exact selections produce a review and copyable commands
-  for that project. Run the plan command, inspect its output, then run the apply
-  command before its 15-minute approval expires. Reconnect and refresh after
-  application. HTTP apply always refuses with `registry.managed-generation-required`;
-  it never installs or activates packs. HTTP application is Desktop-gateway-owned.
+  routes do not exist. Home must open the native managed installation to bind
+  its private installation manager. Prepare requires exact pack versions, an
+  explicit project and its observed revision. It retains a review for 15 minutes.
+  Apply requires that preparation, its single-use confirmation and the reviewed
+  scope: every project on the installation, or only this project in a separate
+  absolute destination. Home runs the existing managed plan/apply transaction;
+  no terminal handoff or engine-owned installer is used. Status and cancellation
+  remain bound to the same installation and person across engine replacement.
+  Reconnect and refresh after application. Native/WSL bridge requests refuse.
   Remote, agent and delegated callers cannot use these routes. Authenticated
   loopback callers require a nondelegated human with settings-write authority.
   Home or the managed supervisor classifies the caller at the first public entry.
@@ -314,11 +318,10 @@
 - Pack review preparation can continue beyond a metadata request deadline.
   Starting a preparation acknowledges the selection immediately; separate status
   requests report actual checked-file and preparation-stage progress, then the
-  complete review. Cancellation prevents a late review from becoming usable and
-  never installs software. A preparation with no observed progress for 120 seconds
-  reports a stall; preparation expires after 30 minutes overall. A stalled or
-  cancelled worker can finish its current uninterruptible child in the background;
-  another preparation remains blocked until its scratch cleanup finishes.
+  complete review. Closing the browser or engine does not cancel Home's job.
+  Explicit cancellation invalidates a ready review or cooperatively stops work
+  before the final activation switch, rolling back an unactivated candidate.
+  Another job remains blocked until subprocess and scratch cleanup finish.
 - The default install selection contains all 35 ComfyUI-origin first-party
   packs plus the remote pack. Checkout serving verifies their locked sources
   and isolates every selected pack. The engine carries no draft node packs.

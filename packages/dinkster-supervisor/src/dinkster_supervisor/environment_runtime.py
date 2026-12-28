@@ -28,6 +28,7 @@ from urllib.request import (
     UnknownHandler,
 )
 
+from dinkster_shared_routes.pack_jobs import PackJobManager
 from dinkster_store.primitives import open_read, read_text
 
 from .environment_listener import PublicListener, read_response_compression, read_runtime_offline
@@ -865,7 +866,12 @@ def engine_provenance(root: Path, name: str) -> dict[str, object] | None:
 
 
 def engine_connection(
-    root: Path, name: str, *, owner: str | None = None, entry_public_key: str | None = None
+    root: Path,
+    name: str,
+    *,
+    owner: str | None = None,
+    entry_public_key: str | None = None,
+    manager: PackJobManager | None = None,
 ) -> dict[str, str]:
     """The verified supervisor endpoint and public instance identity, never its shutdown token."""
     _validate_name(name)
@@ -881,7 +887,7 @@ def engine_connection(
     if entry_public_key is not None:
         instance = cast("str", inspected["instance"])
         directory = _process_directory(_runtime_path(root, name, cast("int", generation)), instance)
-        bind_process_entry(directory, instance, entry_public_key)
+        bind_process_entry(directory, instance, entry_public_key, manager=manager)
     return {key: cast("str", inspected[key]) for key in ("url", "instance")}
 
 

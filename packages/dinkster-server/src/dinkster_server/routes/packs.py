@@ -35,10 +35,15 @@ class PackSelection:
 @dataclass(frozen=True)
 class PrepareBody:
     packs: list[PackSelection]
+    project: str
+    revision: int
+    destination: str | None = None
 
     def __post_init__(self) -> None:
         if not 1 <= len(self.packs) <= 64:
             raise ValueError("packs must contain 1 to 64 exact selections")
+        if not self.project or self.revision < 1:
+            raise ValueError("Supply an explicit project and its observed revision")
 
 
 @dataclass(frozen=True)
@@ -48,11 +53,15 @@ class PreparationBody:
 
 @dataclass(frozen=True)
 class ApplyBody:
+    preparation: str
     confirmation: str
+    scope: str
 
     def __post_init__(self) -> None:
-        if not self.confirmation.isascii():
-            raise ValueError("confirmation must be an ASCII string")
+        if not self.preparation or not self.confirmation or not self.confirmation.isascii():
+            raise ValueError("Supply the preparation and its reviewed confirmation")
+        if self.scope not in {"every-project", "only-project"}:
+            raise ValueError("Confirm the reviewed project scope")
 
 
 @dataclass(frozen=True)

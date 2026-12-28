@@ -28,6 +28,7 @@ def _catalog() -> str:
     from dinkster_collab.routes import routes as collab_routes
     from dinkster_server.auth import PERMISSION_CATEGORIES
     from dinkster_server.routes import ENGINE_ROUTES, LOCAL_UPLOAD_ROUTES
+    from dinkster_shared_routes.pack_jobs import routes as pack_manager_routes
     from dinkster_store.http_endpoints import catalog
     from dinkster_supervisor.routes import HOME_LIBRARY_ROUTES, SUPERVISOR_ROUTES
 
@@ -36,6 +37,7 @@ def _catalog() -> str:
             "engine": (*ENGINE_ROUTES, collab_routes),
             "supervisor": SUPERVISOR_ROUTES,
             "local-upload": LOCAL_UPLOAD_ROUTES,
+            "pack-manager": (pack_manager_routes,),
         },
         mirrors={"supervisor": HOME_LIBRARY_ROUTES},
     )
