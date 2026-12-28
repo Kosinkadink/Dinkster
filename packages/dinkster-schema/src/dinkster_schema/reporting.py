@@ -196,7 +196,9 @@ def capture_saved_artifacts() -> Generator[list[Mapping[str, object]]]:
             if not active:
                 raise RuntimeError("saved artifact invocation is closed")
             if len(claims) >= SAVED_ARTIFACT_CLAIM_LIMIT:
-                raise ValueError("saved artifact batch exceeds invocation limits")
+                raise ValueError(
+                    f"saved artifact count exceeds {SAVED_ARTIFACT_CLAIM_LIMIT} per invocation"
+                )
             claims.append(claim)
 
     token = _saved_artifact_sink.set(capture)
@@ -265,8 +267,10 @@ def publish_preview_artifact(data: bytes, *, name: str, media_type: str) -> None
     """
     if private_output_active():
         return
-    if type(data) is not bytes or not data or len(data) > SAVED_ARTIFACT_LIMIT_BYTES:
-        raise ValueError("preview artifact requires nonempty bounded encoded bytes")
+    if type(data) is not bytes or not data:
+        raise ValueError("preview artifact requires nonempty encoded bytes")
+    if len(data) > SAVED_ARTIFACT_LIMIT_BYTES:
+        raise ValueError(f"preview artifact exceeds {SAVED_ARTIFACT_LIMIT_BYTES} bytes")
     if (
         type(name) is not str
         or not name
@@ -295,8 +299,12 @@ def capture_preview_artifacts() -> Generator[list[EncodedPreviewArtifact]]:
         with lock:
             if not active:
                 raise RuntimeError("preview artifact invocation is closed")
-            if len(artifacts) >= 64 or size + len(artifact.data) > SAVED_ARTIFACT_LIMIT_BYTES:
-                raise ValueError("preview artifact batch exceeds invocation limits")
+            if len(artifacts) >= 64:
+                raise ValueError("preview artifact count exceeds 64 per invocation")
+            if size + len(artifact.data) > SAVED_ARTIFACT_LIMIT_BYTES:
+                raise ValueError(
+                    f"preview batch exceeds {SAVED_ARTIFACT_LIMIT_BYTES} bytes per invocation"
+                )
             artifacts.append(artifact)
             size += len(artifact.data)
 

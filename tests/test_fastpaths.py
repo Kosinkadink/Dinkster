@@ -63,6 +63,24 @@ def _make_sample_mp4() -> bytes:
     return buf.getvalue()
 
 
+def test_direct_save_never_publishes_after_encoder_overflow(tmp_path: Path) -> None:
+    writer = AssetWriter(_SimpleWriteAuthority(tmp_path))
+
+    def encode(stream: BinaryIO) -> tuple[str, str]:
+        stream.write(b"abcd")
+        stream.seek(1)
+        try:
+            stream.write(memoryview(b"1234").cast("I"))
+        except AssetError:
+            pass
+        assert stream.tell() == 1
+        return ".png", "image/png"
+
+    with pytest.raises(AssetError, match="4 bytes"):
+        writer.save_direct({"mount": "outputs", "prefix": "Clip"}, encode, limit=4)
+    assert not list(tmp_path.iterdir())
+
+
 def test_direct_save_reports_encoded_format_for_small_av1(tmp_path: Path) -> None:
     writer = AssetWriter(_SimpleWriteAuthority(tmp_path))
     video = video_from_source(_make_sample_mp4())
