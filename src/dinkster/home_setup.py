@@ -358,9 +358,14 @@ class _Setup:
         _check_project(runs.library, body.project, body.uid)
         row = cast(dict, runs.library.call("records.get", scope="local", id=body.record)["record"])
         output = runs.output_allowed(body.project)
+        if not output:
+            raise EndpointError(
+                409,
+                "home-output-required",
+                "Set one writable project output folder and restart the Home engine.",
+            )
         if (
-            not output
-            or row["revision"] != body.revision
+            row["revision"] != body.revision
             or row["mediaType"] != WORKFLOW_MEDIA_TYPE
             or row["project"] != body.project
             or row["id"] != body.record
