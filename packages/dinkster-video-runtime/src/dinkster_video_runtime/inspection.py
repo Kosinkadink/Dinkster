@@ -14,6 +14,8 @@ from contextvars import ContextVar
 from threading import Condition, Event, Lock, Timer
 from typing import Any, BinaryIO
 
+import psutil
+from dinkster_memory import system_memory_snapshot
 from dinkster_values.media_work import check_media_work, media_work
 from dinkster_values.registry import InvalidRenditionRequest, Rendition, RenditionUnavailable
 
@@ -22,12 +24,49 @@ from .inspection_handoff import InspectionSnapshot, InspectionTooLarge
 _BOOTSTRAP = """
 import os, resource, sys
 os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:2])
-resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))
+import av, numpy, PIL.Image, psutil
 from dinkster_video_runtime.inspection_worker import main
+# Charge private data separately from the unloaded pages in library mappings.
+# Set both hard limits before reading any input from the engine.
+budget = int(sys.argv.pop(1))
+baseline = psutil.Process().memory_info()
+for kind, limit in ((resource.RLIMIT_DATA, budget),
+                    (resource.RLIMIT_AS, budget + baseline.vms - baseline.rss)):
+    soft, _ = resource.getrlimit(kind)
+    if soft != resource.RLIM_INFINITY:
+        limit = min(limit, soft)
+    resource.setrlimit(kind, (limit, limit))
 main()
 """
 _RESPONSE_BYTES = 8 * 1024 * 1024
 _WORK_BYTES = 40 * 1024 * 1024
+
+
+def _decoder_budget(pixels: int, session: _Session | None) -> int:
+    try:
+        memory = system_memory_snapshot()
+    except RuntimeError as error:
+        raise RenditionUnavailable("cannot determine frame inspection memory") from error
+    # Available RAM already excludes the live decoder. Only its remaining
+    # growth has to fit, and a replacement reclaims these pages first.
+    resident = 0
+    if session is not None and session.process.poll() is None:
+        try:
+            info = psutil.Process(session.process.pid).memory_info()
+            resident = max(0, info.rss - info.shared)
+        except psutil.Error:
+            pass
+    # Leave most RAM for execution. Allow interpreter and transport overhead
+    # plus native references, conversion and PNG scratch. Under pressure try
+    # a smaller decode, but not below five packed RGBA surfaces.
+    budget = min(
+        memory.effective_total_bytes // 4,
+        resident + memory.effective_available_bytes // 2,
+        160 * 1024 * 1024 + 48 * pixels,
+    )
+    if budget < 128 * 1024 * 1024 + 20 * pixels:
+        raise RenditionUnavailable("insufficient memory for frame inspection")
+    return budget
 
 
 class _Credits:
@@ -78,13 +117,23 @@ class InspectionPNG(bytes):
 
 
 class _Session:
-    def __init__(self, snapshot: InspectionSnapshot, reservation: _Reservation) -> None:
+    def __init__(
+        self, snapshot: InspectionSnapshot, reservation: _Reservation, budget: int
+    ) -> None:
         self.snapshot = snapshot
+        self.budget = budget
         self.reservation = reservation
         self.stopping = Lock()
         self.sequence = 0
         self.process = subprocess.Popen(
-            [sys.executable, "-c", _BOOTSTRAP, snapshot.admission, *map(str, snapshot.descriptors)],
+            [
+                sys.executable,
+                "-c",
+                _BOOTSTRAP,
+                str(budget),
+                snapshot.admission,
+                *map(str, snapshot.descriptors),
+            ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             bufsize=0,
@@ -351,9 +400,11 @@ class FrameInspection:
                 raise RenditionUnavailable(str(error)) from error
             self._check()
             session = self.session
+            budget = _decoder_budget(snapshot.frame_pixels, session)
             if (
                 session is None
                 or session.snapshot.key != snapshot.key
+                or session.budget > budget
                 or session.process.poll() is not None
             ):
                 if session is not None:
@@ -363,7 +414,7 @@ class FrameInspection:
                         raise RenditionUnavailable("execution takes priority over frame inspection")
                     retained = work.split(len(snapshot.header) + len(snapshot.payload))
                     try:
-                        self.session = session = _Session(snapshot, retained)
+                        self.session = session = _Session(snapshot, retained, budget)
                     except BaseException:
                         retained.close()
                         raise

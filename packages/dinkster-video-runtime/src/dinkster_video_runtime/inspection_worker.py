@@ -78,14 +78,19 @@ def main() -> None:
             try:
                 render = render_source_frame if request["source"] else render_frame
                 result = render(value, request["parameters"], cursor=cursor)
-                picture_bytes = sum(
+                picture_bytes = [
                     int(frame.nbytes)
                     if hasattr(frame, "nbytes")
                     else sum(plane.buffer_size for plane in frame.planes)
                     for _, _, frame in cursor.recent
-                )
-                if picture_bytes > PICTURE_BYTES:
-                    raise RenditionUnavailable("inspection pictures exceed 64 MiB")
+                ]
+                # The cursor needs two pictures during timestamp selection.
+                # Afterwards keep forward continuation if the newest fits.
+                if sum(picture_bytes) > PICTURE_BYTES:
+                    if picture_bytes[-1] <= PICTURE_BYTES:
+                        del cursor.recent[:-1]
+                    else:
+                        cursor.close()
                 if len(result.data) > MESSAGE_BYTES:
                     raise RenditionUnavailable("inspection response exceeds 8 MiB")
                 admission.check()

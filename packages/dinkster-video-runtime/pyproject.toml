@@ -7,7 +7,9 @@ dependencies = [
     "av==18.1.1",
     "numpy>=1.26",
     "dinkster-values",
+    "dinkster-memory",
     "pillow>=10",
+    "psutil>=5.9",
     "dinkster-opentimelineio==0.19.0",
     "dinkster-image-document",
 ]
@@ -24,4 +26,5 @@ packages = ["src/dinkster_video_runtime", "preview/src/dinkster_video_preview"]
 
 [tool.uv.sources]
 dinkster-values = { workspace = true }
+dinkster-memory = { workspace = true }
 dinkster-image-document = { workspace = true }
