@@ -113,9 +113,10 @@ from dinkster_store.http_policy import install_cors as install_http_cors
 from dinkster_store.http_policy import (
     install_runtime_network_policy as install_runtime_network_policy,
 )
-from dinkster_store.http_policy import while_connected
+from dinkster_store.http_policy import local_browser_request, while_connected
 from dinkster_store.primitives import read_bytes
 from dinkster_values import ENGINE_EVENT_FRAME_LIMIT_BYTES
+from yarl import URL
 
 from .environment_process import complete_process, process_lifetime
 from .environment_state import dinkster_home, read_document
@@ -688,6 +689,18 @@ async def _proxy_to_engine(
     request: web.Request, *, origin: str | None = None
 ) -> web.StreamResponse:
     link = request.app[LINK_KEY]
+    if request.path.startswith("/api/packs/install/"):
+        target = _authority_hostname(URL(link.base_url).raw_authority)
+        try:
+            local_target = target == "localhost" or ipaddress.ip_address(target or "").is_loopback
+        except ValueError:
+            local_target = False
+        if not local_browser_request(request) or not local_target:
+            return EndpointError(
+                403,
+                "local-operator-required",
+                "Pack installation requires a local browser and a local engine.",
+            ).response()
     if link.state != "ready":
         return _not_ready(link)
     if request.method == "POST" and request.path == "/api/queue/update":

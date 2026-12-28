@@ -5,10 +5,45 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 from collections.abc import Awaitable, Callable
+from urllib.parse import urlsplit
 
 from aiohttp import web
 from aiohttp.abc import AbstractStreamWriter
 from aiohttp.web_response import ContentCoding
+
+
+def local_browser_request(request: web.Request) -> bool:
+    """Admit a local page at every hop before a proxy can hide its socket peer."""
+    peer = request.transport.get_extra_info("peername") if request.transport else None
+    try:
+        if (
+            not isinstance(peer, tuple)
+            or not peer
+            or not isinstance(peer[0], str)
+            or not ipaddress.ip_address(peer[0]).is_loopback
+        ):
+            return False
+        host = authority_hostname(request.host)
+        if host != "localhost" and not ipaddress.ip_address(host or "").is_loopback:
+            return False
+        origins = request.headers.getall("Origin", [])
+        if origins:
+            if len(origins) != 1:
+                return False
+            origin = urlsplit(origins[0])
+            if origin.scheme not in {"http", "https"} or origin.hostname is None:
+                return False
+            if (
+                origin.hostname != "localhost"
+                and not ipaddress.ip_address(origin.hostname).is_loopback
+            ):
+                return False
+    except ValueError:
+        return False
+    return request.headers.get("Sec-Fetch-Site", "same-origin") == "same-origin" and not any(
+        name.lower() == "forwarded" or name.lower().startswith("x-forwarded-")
+        for name in request.headers
+    )
 
 
 class FrontendFileResponse(web.FileResponse):

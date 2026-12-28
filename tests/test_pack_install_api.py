@@ -320,8 +320,8 @@ def test_shutdown_keeps_preview_scratch_alive_until_worker_finishes(
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("peer", ["203.0.113.12", "::ffff:203.0.113.12"])
-def test_pack_install_refuses_nonlocal_transport_even_with_operator_and_forwarded_headers(
+@pytest.mark.parametrize("peer", ["127.0.0.1", "203.0.113.12", "::ffff:203.0.113.12"])
+def test_pack_install_refuses_forwarded_transport_even_with_operator_authority(
     tmp_path: Path, peer: str
 ) -> None:
     async def scenario() -> None:
