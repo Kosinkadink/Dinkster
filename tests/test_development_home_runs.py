@@ -173,7 +173,9 @@ def test_home_setup_session_is_local_separate_and_lost_on_restart(tmp_path, monk
         link = EngineLink(state="ready")
         async with (
             TestServer(create_home_app(home, frontend=None)) as listener,
-            TestServer(create_supervisor_app(link, runtime_offline=True)) as supervisor,
+            TestServer(
+                create_supervisor_app(link, runtime_offline=True, validate_origins=True)
+            ) as supervisor,
             aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as client,
         ):
             home.link.base_url = str(supervisor.make_url("/")).rstrip("/")
@@ -196,7 +198,24 @@ def test_home_setup_session_is_local_separate_and_lost_on_restart(tmp_path, monk
                     add_home_setup(app, runs, services)
                     async with TestServer(app) as engine:
                         link.base_url = str(engine.make_url("/")).rstrip("/")
-                        assert not (await (await post("status")).json())["signedIn"]
+                        status = await post("status")
+                        assert status.status == 200, await status.text()
+                        assert not (await status.json())["signedIn"]
+                        assert (
+                            await post("status", **{"Sec-Fetch-Site": "same-origin"})
+                        ).status == 200
+                        rejected = await client.post(
+                            supervisor.make_url("/api/account/home-setup"),
+                            headers={"Origin": home.link.base_url, "Sec-Fetch-Site": "same-origin"},
+                            json={"operation": "status"},
+                        )
+                        assert rejected.status == 403
+                        assert (await rejected.json())["error"] == "origin-not-allowed"
+                        assert (
+                            await client.get(
+                                supervisor.make_url("/supervisor/status"), headers=headers
+                            )
+                        ).status == 403
                         assert (await post("projects")).status == 403
                         if restarted:
                             assert (await post("withdraw-run")).status == 200

@@ -118,6 +118,7 @@ from dinkster_store.primitives import read_bytes
 from dinkster_values import ENGINE_EVENT_FRAME_LIMIT_BYTES
 
 from .environment_process import complete_process, process_lifetime
+from .environment_state import dinkster_home, read_document
 from .process_family import ProcessFamily
 from .routes.supervisor import (
     RESTART_ENGINE_KEY,
@@ -940,7 +941,20 @@ def create_supervisor_app(
             handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
         ) -> web.StreamResponse:
             origins = request.headers.getall("Origin", [])
-            if origins and (
+            if (
+                request.method == "POST"
+                and request.path == "/api/account/home-setup"
+                and os.environ.get("DINKSTER_HOME_RUN_ROOT")
+            ):
+                # Home preserves its browser origin on this route. The engine
+                # also verifies the live Home, installation and selection.
+                try:
+                    home_url = read_document(dinkster_home() / "home.json").get("url")
+                except ValueError:
+                    home_url = None
+                if not is_loopback(request) or len(origins) != 1 or origins[0] != home_url:
+                    return web.json_response({"error": "origin-not-allowed"}, status=403)
+            elif origins and (
                 len(origins) != 1
                 or origins[0] not in {*app[CORS_KEY], f"{request.scheme}://{request.host}"}
             ):
@@ -1084,7 +1098,7 @@ def main() -> None:
         command = [sys.executable, "-m", "dinkster.serve"]
 
     from .environment_listener import PublicListener, read_runtime_offline
-    from .environment_state import EnvironmentError, read_document
+    from .environment_state import EnvironmentError
     from .security.origins import listener_origins
 
     shutdown_token = None
