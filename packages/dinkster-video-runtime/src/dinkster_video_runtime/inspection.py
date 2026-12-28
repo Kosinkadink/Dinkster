@@ -50,7 +50,7 @@ def _decoder_budget(pixels: int, session: _Session | None) -> int:
     # Available RAM already excludes the live decoder. Only its remaining
     # growth has to fit, and a replacement reclaims these pages first.
     resident = 0
-    if session is not None and session.process.poll() is None:
+    if sys.platform == "linux" and session is not None and session.process.poll() is None:
         try:
             info = psutil.Process(session.process.pid).memory_info()
             resident = max(0, info.rss - info.shared)
