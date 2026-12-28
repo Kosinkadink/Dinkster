@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import math
+import shutil
 import tempfile
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import closing
+from contextlib import ExitStack, closing
 from fractions import Fraction
 from typing import TYPE_CHECKING, Any, cast
 
@@ -21,7 +22,8 @@ from dinkster_values import (
     open_video_source,
     video_source,
 )
-from dinkster_values.limits import VIDEO_AUDIO_COMPONENT_LIMIT_BYTES
+from dinkster_values.limits import MEDIA_INLINE_LIMIT, VIDEO_VALUE_LIMIT_BYTES
+from dinkster_values.media_work import check_media_work, inspection_video_threads
 from dinkster_values.video_edits import (
     VIDEO_TEMPORAL_OPS,
     frame_window,
@@ -338,8 +340,6 @@ def temporal_frame_timing(
 
 def deferred_frame_spatial(value: Mapping[str, object]) -> list[Mapping[str, object]] | None:
     """Return ordered spatial edits when frame windows and trims preserve pictures."""
-    from .runtime import inspection_video_threads
-
     if "source" not in value:
         return None
     edits = _edits_list(value)
@@ -456,8 +456,6 @@ def _timed_frames(
         params = mapping(op_edit["frames"], "frames")
         indices, rate, _, _ = _decoded_frame_window(prefix, params)
         resampling = seconds(params.get("fps", 0), "fps") > 0
-        if len(indices) > MEDIA_MAX_BATCH:
-            raise ValueError(f"frames output exceeds allowed maximum {MEDIA_MAX_BATCH}")
 
         def _run_frames() -> Generator[tuple[Fraction, Fraction | None, np.ndarray]]:
             cursor = 0
@@ -542,11 +540,6 @@ def _timed_frames(
                         and (stop is None or total < stop)
                         and (total - start) % step == 0
                     ):
-                        if emitted >= MEDIA_MAX_BATCH:
-                            raise ValueError(
-                                "select_range output frame count exceeds "
-                                f"MEDIA_MAX_BATCH ({MEDIA_MAX_BATCH})"
-                            )
                         if timing == "preserve":
                             if first_pts is None:
                                 first_pts = t
@@ -812,10 +805,19 @@ def deferred_frame_converter(
     )
 
     scales = deferred_frame_spatial(value)
-    if scales is None:
+    if scales is None and (not browser_preview or "source" not in value):
         return None
     probe = mapping(value["probe"], "probe")
     depth = int(cast(int, probe["bit_depth"]) or 8)
+    if scales is None:
+        # A browser window only cuts time before its final downscale. Keep the
+        # decoder's planes through resizing instead of expanding each frame to RGB.
+        if probe["rotation"] or probe["alpha"] or depth != 8:
+            return None
+        edits = _edits_list(value)
+        if not edits or "scale" not in edits[-1] or any("trim" not in edit for edit in edits[:-1]):
+            return None
+        scales = edits[-1:]
     # Crop chains previously ran entirely in RGB. Keep that pixel contract,
     # including scales before the first crop, rather than scaling YUV first.
     rgb_pipeline = (
@@ -1100,9 +1102,9 @@ def temporal_audio_frames(
         clip_start, clip_end = _measure_clip_span(prefix)
 
         def _run_reverse_audio() -> Generator[tuple[Fraction, Any]]:
-            offsets: list[int] = []
             sample_rate: int | None = None
             layout_name: str | None = None
+            channels = 0
             total_bytes = 0
             with (
                 tempfile.TemporaryFile(mode="w+b") as spool,
@@ -1115,20 +1117,29 @@ def temporal_audio_frames(
                 ) as src,
             ):
                 for _, frame in src:
+                    check_media_work()
                     arr = np.asarray(frame.to_ndarray(), dtype=np.float32)
                     total_bytes += arr.nbytes
-                    if total_bytes > VIDEO_AUDIO_COMPONENT_LIMIT_BYTES:
-                        raise ValueError("reversed video audio exceeds the 256 MiB component limit")
-                    offsets.append(spool.tell())
-                    np.save(spool, arr, allow_pickle=False)
+                    if total_bytes > VIDEO_VALUE_LIMIT_BYTES:
+                        raise ValueError("reversed video audio exceeds the VIDEO spool limit")
+                    if sample_rate is not None and (
+                        sample_rate != frame.sample_rate or layout_name != frame.layout.name
+                    ):
+                        raise ValueError("reversed video audio changes rate or layout")
+                    channels = arr.shape[0]
+                    spool.write(arr.T.tobytes())
                     sample_rate = frame.sample_rate
                     layout_name = frame.layout.name
-                if not offsets or sample_rate is None or layout_name is None:
+                if not total_bytes or sample_rate is None or layout_name is None:
                     return
                 pos = 0
-                for offset in reversed(offsets):
-                    spool.seek(offset)
-                    chunk = np.ascontiguousarray(np.load(spool, allow_pickle=False)[:, ::-1])
+                while total_bytes:
+                    check_media_work()
+                    size = min(total_bytes, 1024 * channels * 4)
+                    total_bytes -= size
+                    spool.seek(total_bytes)
+                    block = np.frombuffer(spool.read(size), np.float32).reshape(-1, channels)
+                    chunk = np.ascontiguousarray(block[::-1].T)
                     out = av.AudioFrame.from_ndarray(chunk, format="fltp", layout=layout_name)
                     out.sample_rate = sample_rate
                     yield Fraction(pos, sample_rate), out
@@ -1157,32 +1168,56 @@ def temporal_audio_frames(
         return
 
 
-def temporal_extract_audio(value: Mapping[str, object], measured_end: Fraction) -> object:
-    """Extract edited AUDIO dict for disassemble_video on temporal VIDEO."""
+def extract_pcm(frames: Generator[tuple[Fraction, Any]]) -> dict[str, Any] | None:
+    """Stream planar PCM to contiguous backing storage for AUDIO window reads."""
     import numpy as np
 
+    with ExitStack() as stack, closing(frames):
+        planes: list[tempfile.SpooledTemporaryFile[bytes]] = []
+        size = rate = 0
+        for _, frame in frames:
+            check_media_work()
+            samples = np.asarray(frame.to_ndarray(), dtype=np.float32)
+            size += samples.nbytes
+            if size > VIDEO_VALUE_LIMIT_BYTES:
+                raise ValueError("extracted audio exceeds the VIDEO spool limit")
+            if not planes:
+                rate = frame.sample_rate
+                planes = [
+                    stack.enter_context(tempfile.SpooledTemporaryFile(max_size=MEDIA_INLINE_LIMIT))
+                    for _ in samples
+                ]
+            if rate != frame.sample_rate or len(planes) != len(samples):
+                raise ValueError("extracted audio changes rate or channel count")
+            for plane, channel in zip(planes, samples, strict=True):
+                plane.write(channel.tobytes())
+        if not size:
+            return None
+        # Append the remaining channels once so publication never needs a
+        # full-size contiguous copy. The mapping owns the file after close.
+        destination = planes[0]
+        for plane in planes[1:]:
+            plane.seek(0)
+            shutil.copyfileobj(plane, destination)
+            plane.close()
+        destination.seek(0)
+        if size <= MEDIA_INLINE_LIMIT:
+            pcm = np.frombuffer(destination.read(), np.float32).copy()
+        else:
+            pcm = np.memmap(destination, dtype=np.float32, mode="r+")
+        return {"waveform": pcm.reshape(1, len(planes), -1), "sample_rate": rate}
+
+
+def temporal_extract_audio(value: Mapping[str, object], measured_end: Fraction) -> object:
+    """Extract edited AUDIO dict for disassemble_video on temporal VIDEO."""
     from .runtime import _audio_count, _fit_audio  # pyright: ignore[reportPrivateUsage]
 
     if not _audio_count(value):
         return None
-    chunks: list[np.ndarray] = []
-    sample_rate: int | None = None
-    total_bytes = 0
     # Frame windows retain the selected audio span; encoding can pad its presentation tail.
     pad = "complete_audio" in value or has_temporal_edits(value, include_frames=False)
-    with closing(_fit_audio(temporal_audio_frames(value, 0), measured_end, pad=pad)) as src:
-        for _, frame in src:
-            arr = np.asarray(frame.to_ndarray(), dtype=np.float32)
-            total_bytes += arr.nbytes
-            if total_bytes > VIDEO_AUDIO_COMPONENT_LIMIT_BYTES:
-                raise ValueError("temporal video audio exceeds the 256 MiB component limit")
-            chunks.append(arr)
-            sample_rate = frame.sample_rate
-    if not chunks or sample_rate is None:
-        return None
-    return coerce_audio(
-        {"waveform": np.concatenate(chunks, axis=1)[None], "sample_rate": sample_rate}
-    )
+    pcm = extract_pcm(_fit_audio(temporal_audio_frames(value, 0), measured_end, pad=pad))
+    return coerce_audio(pcm) if pcm is not None else None
 
 
 __all__ = [

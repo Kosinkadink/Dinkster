@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -19,6 +20,18 @@ class MediaFeedback:
 
 
 media_feedback: ContextVar[MediaFeedback | None] = ContextVar("media_feedback", default=None)
+inspection_video_threads: ContextVar[int | None] = ContextVar(
+    "inspection_video_threads", default=None
+)
+
+
+def video_thread_count(pixels: int = 0) -> int:
+    # Inspection pays for each native thread stack and retained picture,
+    # including when a recorded IMAGE opens its own video decoder.
+    limit = inspection_video_threads.get()
+    if limit is not None:
+        return 1 if pixels >= 3840 * 2160 else limit
+    return min(max(2, os.cpu_count() or 4), 16)
 
 
 def check_media_work() -> None:

@@ -7,11 +7,9 @@ import io
 import itertools
 import logging
 import math
-import os
 import tempfile
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing
-from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import TYPE_CHECKING, Any, BinaryIO, cast
@@ -47,7 +45,11 @@ from dinkster_values.media_edits import (
     validate_flip,
     validate_rotate_90,
 )
-from dinkster_values.media_work import check_media_work
+from dinkster_values.media_work import (
+    check_media_work,
+    inspection_video_threads,
+    video_thread_count,
+)
 from dinkster_values.registry import InvalidRenditionRequest
 from dinkster_values.storage import image_input
 from dinkster_values.transport_stream import transport_frames
@@ -66,6 +68,7 @@ from ._temporal import (
     _measure_clip_span,  # pyright: ignore[reportPrivateUsage]
     deferred_frame_converter,
     deferred_frame_pixels,
+    extract_pcm,
     has_temporal_edits,
     temporal_audio_count,
     temporal_audio_frames,
@@ -318,6 +321,9 @@ def _plan(value: Mapping[str, object], *, audio: bool = False) -> list[_Segment]
             offset = Fraction(0)
             kept = []
             cursor = 0
+            # This path retains Fraction timestamps and a tuple of references.
+            if len(indices) * 128 > MEDIA_DEFAULT_WINDOW_BYTES:
+                raise ValueError("video sample timestamps exceed the window budget")
             for segment in segments:
                 duration = cast(Fraction, segment.duration)
                 selected_samples: list[Fraction] = []
@@ -623,18 +629,6 @@ def _transform(
     return np.ascontiguousarray(array)
 
 
-inspection_video_threads: ContextVar[int | None] = ContextVar(
-    "inspection_video_threads", default=None
-)
-
-
-def _video_thread_count() -> int:
-    inspection_limit = inspection_video_threads.get()
-    if inspection_limit is not None:
-        return inspection_limit
-    return min(max(2, os.cpu_count() or 4), 16)
-
-
 def _try_crop_planar_frame(frame: Any, box: tuple[int, int, int, int]) -> Any | None:
     """Slice true-planar VideoFrame planes directly without YUV->float32 RGB round-trips."""
     import av
@@ -756,10 +750,7 @@ class _FrameTransform:
 def _decoded_video(container: Any, stream: Any) -> Iterator[Any]:
     import av
 
-    threads = _video_thread_count()
-    # Extra frame threads retain additional decoder pictures during thumbnailing.
-    if inspection_video_threads.get() is not None and stream.width * stream.height >= 3840 * 2160:
-        threads = 1
+    threads = video_thread_count(stream.width * stream.height)
     stream.codec_context.thread_count = threads
     if container.format.name == "mpegts":
         yield from transport_frames(container, stream)
@@ -1040,7 +1031,7 @@ def _audio_frames(segments: list[_Segment], index: int) -> Generator[tuple[Fract
             with open_video_source(video_source(value)) as handle, av.open(handle) as opened:
                 container = cast(Any, opened)
                 stream = container.streams.audio[index]
-                stream.codec_context.thread_count = _video_thread_count()
+                stream.codec_context.thread_count = video_thread_count()
                 origin = cast(Fraction, mapping(value["probe"], "probe")["start_time"])
                 resampler = av.AudioResampler(
                     format="fltp", layout=stream.layout.name, rate=stream.rate
@@ -1122,22 +1113,9 @@ def _extract_audio(
             continue
         shift = Fraction(0)
         if "timeline_value" in value:
-            import numpy as np
-            from dinkster_values.limits import VIDEO_AUDIO_COMPONENT_LIMIT_BYTES
-
-            chunks: list[np.ndarray] = []
-            size = 0
-            with closing(_audio_frames([segment], 0)) as frames:
-                for _, frame in frames:
-                    samples = frame.to_ndarray()
-                    size += samples.nbytes
-                    if size > VIDEO_AUDIO_COMPONENT_LIMIT_BYTES:
-                        raise ValueError("timeline audio exceeds the 256 MiB component limit")
-                    chunks.append(samples)
-            if chunks:
-                selected.append(
-                    {"waveform": np.concatenate(chunks, axis=1)[None], "sample_rate": 48000}
-                )
+            pcm = extract_pcm(_audio_frames([segment], 0))
+            if pcm is not None:
+                selected.append(pcm)
             continue
         elif "components" in value:
             audio = mapping(value["components"], "components")["audio"]
@@ -1450,6 +1428,54 @@ def iter_video_audio(obj: object, index: int = 0) -> Generator[tuple[Fraction, A
         yield from frames
 
 
+class _ImageBatch:
+    """Fill an exact destination once; only uncertain lengths need a stack copy."""
+
+    def __init__(self, facts: Mapping[str, object]) -> None:
+        self.expected = (
+            cast(int, facts["frame_count"]) if facts["frame_count_kind"] == "header" else None
+        )
+        self.output: np.ndarray | None = None
+        self.pending: list[np.ndarray] = []
+        self.count = 0
+        self.size = 0
+
+    def append(self, frame: np.ndarray) -> None:
+        import numpy as np
+
+        if not self.count and self.expected:
+            if (self.expected + 1) * frame.nbytes > VIDEO_DECODE_WORKING_SET_LIMIT_BYTES:
+                raise ValueError("decoded video frames exceed the 512 MiB limit")
+            self.output = np.empty((self.expected, *frame.shape), dtype=frame.dtype)
+        self.size += frame.nbytes
+        if self.output is not None:
+            if (
+                self.count >= len(self.output)
+                or frame.shape != self.output.shape[1:]
+                or frame.dtype != self.output.dtype
+            ):
+                raise ValueError("decoded video frames do not match the recorded batch")
+            self.output[self.count] = frame
+        else:
+            if self.count >= MEDIA_MAX_BATCH:
+                raise ValueError("video image batch exceeds MEDIA_MAX_BATCH")
+            if 2 * self.size > VIDEO_DECODE_WORKING_SET_LIMIT_BYTES:
+                raise ValueError("decoded video frames exceed the 512 MiB limit")
+            self.pending.append(frame)
+        self.count += 1
+
+    def finish(self) -> np.ndarray:
+        import numpy as np
+
+        if not self.count:
+            raise ValueError("video selection contains no frames")
+        if self.output is not None:
+            return self.output[: self.count]
+        result = np.stack(self.pending)
+        self.pending.clear()
+        return result
+
+
 def disassemble_video(
     obj: object, *, images: bool = True, deferred: bool = False
 ) -> dict[str, object]:
@@ -1583,8 +1609,7 @@ def disassemble_video(
                     "bit_depth": probe["bit_depth"],
                     "color_space": probe["color_space"],
                 }
-        arrays: list[np.ndarray] = []
-        size = 0
+        batch = _ImageBatch(facts)
         measured_end = Fraction(0)
         with closing(temporal_timed_frames(value)) as frames:
             for timestamp, packet_duration, array in frames:
@@ -1592,20 +1617,14 @@ def disassemble_video(
                     1 / cast(Fraction, facts["fps"]) if facts["fps"] is not None else Fraction(0)
                 )
                 measured_end = max(measured_end, timestamp + frame_duration)
-                size += array.nbytes
-                # Keep the retained frames and their stacked copy within one budget.
-                if 2 * size > VIDEO_DECODE_WORKING_SET_LIMIT_BYTES:
-                    raise ValueError("decoded video frames exceed the 512 MiB limit")
-                arrays.append(array)
-        if not arrays:
-            raise ValueError("video selection contains no frames")
+                batch.append(array)
+        pixels = batch.finish()
         duration = measured_end
         rate = cast("Fraction | None", temporal_video_facts(value)["fps"])
         if rate is None:
             if duration <= 0:
                 raise ValueError("decoded VIDEO has no usable timing information")
-            rate = Fraction(len(arrays)) / duration
-        pixels = np.stack(arrays)
+            rate = Fraction(len(pixels)) / duration
         if "components" in value:
             pixels = copy_media_semantics(
                 mapping(value["components"], "components")["images"], pixels
@@ -1618,7 +1637,7 @@ def disassemble_video(
         return {
             "images": annotate_image(pixels, color=color),
             "audio": temporal_extract_audio(value, duration),
-            "frame_count": len(arrays),
+            "frame_count": len(pixels),
             "fps": float(rate),
             "duration": float(duration),
             "bit_depth": probe["bit_depth"],
@@ -1695,8 +1714,7 @@ def disassemble_video(
                     "bit_depth": probe["bit_depth"],
                     "color_space": probe["color_space"],
                 }
-    arrays: list[np.ndarray] = []
-    size = 0
+    batch = _ImageBatch(facts)
     measured_end = Fraction(0)
     for timestamp, array in _video_frames(plan):
         frame_duration = (
@@ -1709,12 +1727,8 @@ def disassemble_video(
         measured_end = max(measured_end, timestamp + frame_duration)
         if not isinstance(array, np.ndarray):
             array = _pixels(array, int(cast(int, probe["bit_depth"]) or 8), bool(probe["alpha"]))
-        size += array.nbytes
-        if 2 * size > VIDEO_DECODE_WORKING_SET_LIMIT_BYTES:
-            raise ValueError("decoded video frames exceed the 512 MiB limit")
-        arrays.append(cast(np.ndarray, array))
-    if not arrays:
-        raise ValueError("video selection contains no frames")
+        batch.append(cast(np.ndarray, array))
+    pixels = batch.finish()
     duration = cast("Fraction | None", facts["duration"])
     rate = cast("Fraction | None", facts["fps"])
     if duration is None:
@@ -1722,8 +1736,7 @@ def disassemble_video(
     if rate is None:
         if duration <= 0:
             raise ValueError("decoded VIDEO has no usable timing information")
-        rate = Fraction(len(arrays)) / duration
-    pixels = np.stack(arrays)
+        rate = Fraction(len(pixels)) / duration
     if "components" in value:
         pixels = copy_media_semantics(mapping(value["components"], "components")["images"], pixels)
     color = {"primaries": probe["primaries"], "transfer": probe["transfer"], "range": 2}
@@ -1736,7 +1749,7 @@ def disassemble_video(
             pixels, color=color, preserve_precision=probe["bit_depth"] is None
         ),
         "audio": _extract_audio(_plan(value, audio=True), duration, value.get("complete_audio")),
-        "frame_count": len(arrays),
+        "frame_count": len(pixels),
         "fps": float(rate),
         "duration": float(duration),
         "bit_depth": probe["bit_depth"],
@@ -2574,7 +2587,7 @@ def save_video_stream(
             video.width, video.height = facts["width"], facts["height"]
             video.pix_fmt = pixel_format
             if not source_components:
-                video.codec_context.thread_count = _video_thread_count()
+                video.codec_context.thread_count = video_thread_count()
                 video.codec_context.max_b_frames = 0
                 video.codec_context.time_base = Fraction(1, 1_000_000)
             for key, attr in zip(
@@ -2749,7 +2762,7 @@ def save_video_stream(
             )
             audio.layout = layout
             if not source_components:
-                audio.codec_context.thread_count = _video_thread_count()
+                audio.codec_context.thread_count = video_thread_count()
             streams.append(audio)
             iterators.append(itertools.chain([first], iterator))
             resamplers.append(

@@ -10,13 +10,14 @@ import sys
 from contextlib import closing
 from typing import BinaryIO
 
+from dinkster_values.media_work import inspection_video_threads
 from dinkster_values.registry import InvalidRenditionRequest, RenditionUnavailable
 from dinkster_values.video_codec import VIDEO_HEADER_LIMIT, inspection_probe_evidence
 
 from .inspection_buffers import SLICE_BYTES
 from .inspection_handoff import SNAPSHOT_BYTES, InspectionAdmission
 from .renditions import render_frame, render_source_frame
-from .runtime import VideoFrameCursor, inspection_video_threads
+from .runtime import VideoFrameCursor
 
 MESSAGE_BYTES = 8 * 1024 * 1024
 PICTURE_BYTES = 64 * 1024 * 1024

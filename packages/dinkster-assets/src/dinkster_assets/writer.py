@@ -76,11 +76,12 @@ class _BoundedWriteStream:
     def __init__(self, inner: BinaryIO, limit: int) -> None:
         self._inner = inner
         self._limit = limit
+        self.overflow = False
 
     def write(self, data: bytes | bytearray | memoryview) -> int:
-        pos = self._inner.tell()
-        if pos + len(data) > self._limit:
-            raise AssetError("save source exceeds limit")
+        if self.overflow or self._inner.tell() + memoryview(data).nbytes > self._limit:
+            self.overflow = True
+            raise AssetError(f"save source exceeds limit of {self._limit} bytes")
         return self._inner.write(data)
 
     def read(self, size: int = -1) -> bytes:
@@ -689,7 +690,12 @@ class AssetWriter:
         try:
             with tmp.open("w+b") as raw_handle:
                 bounded = _BoundedWriteStream(raw_handle, limit)
-                suffix, media_type = encoder(cast("BinaryIO", bounded))
+                try:
+                    suffix, media_type = encoder(cast("BinaryIO", bounded))
+                finally:
+                    # Codecs can consume the callback error or mask it while writing the trailer.
+                    if bounded.overflow:
+                        raise AssetError(f"save source exceeds limit of {limit} bytes")
                 if not _SUFFIX_RE.match(suffix):
                     raise AssetError(
                         f"save suffix must be a bare extension like '.png' or '_.png': {suffix!r}"
@@ -701,7 +707,7 @@ class AssetWriter:
                 verified_stat = os.fstat(raw_handle.fileno())
                 size = verified_stat.st_size
                 if size > limit:
-                    raise AssetError("save source exceeds limit")
+                    raise AssetError(f"save source exceeds limit of {limit} bytes")
                 raw_handle.seek(0)
                 guard = SecretOutputStream()
                 hasher = new_hasher()
@@ -934,7 +940,7 @@ class AssetWriter:
                 while chunk := source.read(8 * MEBIBYTE):
                     size += len(chunk)
                     if size > limit:
-                        raise AssetError("save source exceeds limit")
+                        raise AssetError(f"save source exceeds limit of {limit} bytes")
                     hasher.update(chunk)
                     if provider_hasher is not None:
                         provider_hasher.update(chunk)
