@@ -2468,6 +2468,15 @@ def test_temporal_video_composition_keeps_partial_last_interval_and_operation_or
     )
 
 
+def test_short_cut_of_a_stream_larger_than_an_image_batch() -> None:
+    pixels = np.zeros((65537, 2, 2, 3), dtype=np.float32)
+    pixels[1] = 1
+    selected = edit_video(assemble_video(pixels), {"select_range": {"stop": len(pixels)}})
+    window = edit_video(selected, {"frames": {}})
+    cut = edit_video(window, {"select_range": {"start": 1, "stop": 2}})
+    np.testing.assert_array_equal(disassemble_video(cut)["images"], pixels[1:2])
+
+
 @pytest.mark.parametrize("order", ["whole_clip", "each_frame"])
 @pytest.mark.parametrize("frame_count", [5, 6])
 def test_selection_after_repetition_preserves_the_final_frame_interval(

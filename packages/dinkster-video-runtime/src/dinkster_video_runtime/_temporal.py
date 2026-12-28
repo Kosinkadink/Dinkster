@@ -456,8 +456,6 @@ def _timed_frames(
         params = mapping(op_edit["frames"], "frames")
         indices, rate, _, _ = _decoded_frame_window(prefix, params)
         resampling = seconds(params.get("fps", 0), "fps") > 0
-        if len(indices) > MEDIA_MAX_BATCH:
-            raise ValueError(f"frames output exceeds allowed maximum {MEDIA_MAX_BATCH}")
 
         def _run_frames() -> Generator[tuple[Fraction, Fraction | None, np.ndarray]]:
             cursor = 0
@@ -542,11 +540,6 @@ def _timed_frames(
                         and (stop is None or total < stop)
                         and (total - start) % step == 0
                     ):
-                        if emitted >= MEDIA_MAX_BATCH:
-                            raise ValueError(
-                                "select_range output frame count exceeds "
-                                f"MEDIA_MAX_BATCH ({MEDIA_MAX_BATCH})"
-                            )
                         if timing == "preserve":
                             if first_pts is None:
                                 first_pts = t
