@@ -822,9 +822,7 @@ def engine_status(root: Path) -> tuple[dict[str, object], ...]:
     return tuple(rows)
 
 
-def engine_provenance(
-    root: Path, name: str, *, owner: str | None = None
-) -> dict[str, object] | None:
+def engine_provenance(root: Path, name: str) -> dict[str, object] | None:
     """The ready local runtime's verified identity, never an HTTP claim alone."""
     if _ENGINE_NAME.fullmatch(name) is None:
         return None
@@ -834,8 +832,6 @@ def engine_provenance(
     record = _load_record(root, name, generation)
     identity = read_environment_identity(root)
     if record is None or identity is None or record.get("environmentId") != identity:
-        return None
-    if owner is not None and record.get("homeOwner") != owner:
         return None
     inspected = _inspect(record)
     library = Path(library_root(root))
