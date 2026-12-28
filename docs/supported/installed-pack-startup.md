@@ -310,7 +310,10 @@
   expanded archive sizes and cold-cache copy costs rather than compressed download
   sizes or a fixed reserve. Apply rechecks available destination space under the
   writer locks before consuming confirmation or creating the sibling. A refusal
-  leaves the reviewed source and project selection unchanged. This admission is
+  leaves the reviewed source and project selection unchanged. An insufficient-space
+  refusal retains the same confirmation for retry within its original lifetime;
+  cancellation still invalidates it. Failures after admission remain single-use.
+  This admission is
   not a disk reservation; concurrent writes can still cause a rolled-back failure.
   Apply requires that preparation, its single-use confirmation and the reviewed
   scope: every project on the installation, or only this project in a separate

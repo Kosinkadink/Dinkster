@@ -236,7 +236,16 @@ class PackJobs:
                     await self._jobs.cancel(current)
                 elif body.action == "apply":
                     if current != preparation:
-                        raise EndpointError(409, "plan-consumed", "This approval was already used.")
+                        attempt = await self._jobs.get(current)
+                        error = attempt.get("error")
+                        if not (
+                            attempt["state"] == "failed"
+                            and isinstance(error, dict)
+                            and cast("dict[str, object]", error).get("code") == "pack-space-refused"
+                        ):
+                            raise EndpointError(
+                                409, "plan-consumed", "This approval was already used."
+                            )
                     reviewed = await self._jobs.get(preparation)
                     if reviewed["state"] != "completed":
                         raise EndpointError(

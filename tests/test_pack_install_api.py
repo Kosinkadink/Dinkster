@@ -25,6 +25,123 @@ from dinkster.installer import Installer, lock_local_pack
 from tests.async_scenarios import run_scenario
 
 
+def test_browser_pack_space_refusal_preserves_retry_but_not_consumed_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import time
+
+    from dinkster_supervisor import home_setup
+
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
+    authority = MachineAuthority()
+    monkeypatch.setenv(SUPERVISOR_KEY_ENV, authority.public_key)
+    manager_path = tmp_path / "manager.json"
+    entered, release = asyncio.Event(), asyncio.Event()
+    failure = "pack-space-refused"
+
+    async def command(root: Path, *arguments: str) -> dict[str, object]:
+        if arguments[0] == "packs-plan":
+            return {
+                "status": "planned",
+                "approval": "reviewed",
+                "packPlan": {"expires": time.time() + 300},
+                "plan": ["Install the reviewed pack"],
+            }
+        entered.set()
+        await release.wait()
+        raise home_setup.SetupRefused(failure, "Installation refused")
+
+    monkeypatch.setattr(home_setup, "environment_command", command)
+
+    async def scenario() -> None:
+        composer = ServingComposer()
+        app = create_app(composer.composition.make_engine, composer.composition.schemas)
+        routes.add_pack_install_routes(app, manager_path=manager_path, redactor=PathRedactor())
+        home = Home(installations=lambda: frozenset({tmp_path}))
+        try:
+            async with TestServer(app) as engine:
+                link = EngineLink(state="ready", base_url=str(engine.make_url("")).rstrip("/"))
+                async with TestServer(
+                    create_supervisor_app(link, machine_authority=authority)
+                ) as entry:
+
+                    def connection(root: Path, name: str, **values: object) -> dict[str, str]:
+                        manager = values.get("manager")
+                        if isinstance(manager, PackJobManager):
+                            write_document(
+                                manager_path,
+                                {
+                                    "url": manager.url,
+                                    "authorization": manager.authorization,
+                                },
+                            )
+                        return {"url": str(entry.make_url("")), "instance": "test-instance"}
+
+                    monkeypatch.setattr(
+                        "dinkster_supervisor.home_pack_jobs.engine_connection", connection
+                    )
+                    await home.pack_jobs.bind(tmp_path, "main")
+                    async with aiohttp.ClientSession() as client:
+                        base = str(entry.make_url("/api/packs/install"))
+
+                        async def settled(preparation: str) -> dict[str, object]:
+                            async with asyncio.timeout(5):
+                                while True:
+                                    response = await client.post(
+                                        base + "/preparation/status",
+                                        json={
+                                            "preparation": preparation,
+                                        },
+                                    )
+                                    assert response.status == 200, await response.text()
+                                    job = await response.json()
+                                    if job["state"] not in {"preparing", "applying"}:
+                                        return job
+                                    await asyncio.sleep(0)
+
+                        response = await client.post(
+                            base + "/prepare",
+                            json={
+                                "packs": [{"pack": "demo", "version": "1.0.0"}],
+                                "project": "film",
+                                "revision": 2,
+                                "scope": "every-project",
+                            },
+                        )
+                        assert response.status == 202, await response.text()
+                        preparation = (await response.json())["preparation"]
+                        assert (await settled(preparation))["state"] == "ready"
+                        approval = {
+                            "preparation": preparation,
+                            "confirmation": "reviewed",
+                            "scope": "every-project",
+                        }
+                        response = await client.post(base + "/apply", json=approval)
+                        assert response.status == 202, await response.text()
+                        await asyncio.wait_for(entered.wait(), 5)
+                        duplicate = await client.post(base + "/apply", json=approval)
+                        assert duplicate.status == 409
+                        release.set()
+                        assert (await settled(preparation))["state"] == "failed"
+                        # The locked space refusal permits retry with the same confirmation.
+                        nonlocal failure
+                        failure = "packs-apply-failed"
+                        retry = await client.post(base + "/apply", json=approval)
+                        assert retry.status == 202, await retry.text()
+                        assert (await settled(preparation))["state"] == "failed"
+                        # A later failure may have consumed inputs and must remain single-use.
+                        retry = await client.post(base + "/apply", json=approval)
+                        assert retry.status == 409
+                        assert (await retry.json())["error"] == "plan-consumed"
+        finally:
+            release.set()
+            await home.close()
+            await composer.close()
+
+    run_scenario(scenario())
+
+
 def test_pack_install_uses_first_ingress_authority_without_replacing_agent_ownership(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
