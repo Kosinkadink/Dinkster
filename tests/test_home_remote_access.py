@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from dinkster_supervisor.home import Home, OpenTarget, create_home_app, running_status
+from dinkster_supervisor.home import Home, OpenTarget, create_home_app, running_status, stop_running
 from dinkster_supervisor.home_remote_access import RemoteAccessConsent
 
 from tests.async_scenarios import run_scenario
@@ -172,8 +172,14 @@ def test_cli_uses_running_home_and_persists_across_process_restart(tmp_path: Pat
         pytest.fail(f"Home did not start: {output}")
 
     def stop(process: subprocess.Popen[str]) -> None:
-        process.terminate()
-        output, _ = process.communicate(timeout=20)
+        try:
+            reply = stop_running()
+            assert reply is not None and reply["status"] == "stopped", reply
+            output, _ = process.communicate(timeout=20)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
         assert process.returncode == 0, output
 
     process = launch()
