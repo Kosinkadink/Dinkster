@@ -4860,7 +4860,7 @@ def test_cpu_assignment_masks_inherited_gpu_selection(
     assert code == 0
     try:
         with urlopen(f"http://127.0.0.1:{port}/api/cuda", timeout=5) as response:  # noqa: S310
-            assert json.loads(response.read()) == {"cuda": ""}
+            assert json.loads(response.read()) == {"cuda": "-1" if sys.platform == "win32" else ""}
         assert started["status"] == "applied"
     finally:
         assert _run(tmp_path, "stop", "--yes")[0] == 0
