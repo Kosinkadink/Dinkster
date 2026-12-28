@@ -438,6 +438,39 @@ def _alpha_pixels(frame: Any) -> np.ndarray:
 def _pixels(frame: Any, depth: int, alpha: bool) -> np.ndarray:
     import numpy as np
 
+    if (
+        inspection_video_threads.get() is not None
+        and frame.format.is_planar
+        and frame.height > 128
+        and frame.height % 4 == 0
+    ):
+        from av.filter import Graph
+
+        # Crop views retain the decoder's chroma location. Include neighboring
+        # rows so the scaler sees the same samples across strip edges.
+        graph = Graph()
+        graph.threads = 1
+        source = graph.add_buffer(template=frame)
+        crop = graph.add("crop", "iw:80:0:clip(n*64-8,0,ih-80):exact=1")
+        source.link_to(crop)
+        crop.link_to(graph.add("buffersink"))
+        graph.configure()
+        result = None
+        for start in range(0, frame.height, 64):
+            top = min(max(0, start - 8), frame.height - 80)
+            graph.push(frame)
+            pixels = _packed_pixels(graph.pull(), depth, alpha)
+            if result is None:
+                result = np.empty((frame.height, frame.width, pixels.shape[2]), dtype=pixels.dtype)
+            result[start : start + 64] = pixels[start - top : start - top + 64]
+        if result is not None:
+            return result
+    return _packed_pixels(frame, depth, alpha)
+
+
+def _packed_pixels(frame: Any, depth: int, alpha: bool) -> np.ndarray:
+    import numpy as np
+
     packed = "rgba64le" if alpha else "rgb48le"
     if depth > 8 and frame.format.name == packed:
         return cast(np.ndarray, frame.to_ndarray())
@@ -1374,7 +1407,10 @@ class VideoFrameCursor:
                 frame = _FrameTransform(segment, depth).apply(frame)
             if not isinstance(frame, np.ndarray):
                 frame = _pixels(frame, depth, bool(probe["alpha"]))
-        return index, timestamp, image_input(cast(object, frame))
+        pixels = cast(object, frame)
+        if inspection_video_threads.get() is None:
+            pixels = image_input(pixels)
+        return index, timestamp, pixels
 
     def select(
         self, target: int | None, time: Fraction | None, offset: int = 0

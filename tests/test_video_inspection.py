@@ -225,6 +225,44 @@ def test_inspection_large_components_keep_pixels_without_copying_the_whole_video
         mapping.close()
 
 
+def test_inspection_uhd_edits_match_uncontained_preview(tmp_path):
+    import av
+
+    output = io.BytesIO()
+    with av.open(output, "w", format="mp4") as opened:
+        stream = opened.add_stream("libx264", rate=10)
+        stream.width, stream.height, stream.pix_fmt = 3840, 2160, "yuv420p"
+        stream.codec_context.thread_count = 2
+        for index in range(8):
+            frame = av.VideoFrame(3840, 2160, "yuv420p")
+            for plane, level in zip(frame.planes, (20 + 20 * index, 90, 140), strict=True):
+                rows = np.frombuffer(plane, dtype=np.uint8).reshape(plane.height, -1)
+                rows[:] = level + np.arange(plane.height)[:, None] % 43
+            opened.mux(stream.encode(frame))
+        opened.mux(stream.encode())
+    data = output.getvalue()
+    vault = AssetVault(tmp_path / "vault")
+    digest = digest_bytes(data)
+    with vault.writer(digest) as writer:
+        writer.write(data)
+        writer.commit()
+    value = video_from_source(AssetRef(digest, "clip.mp4", len(data), resolver=vault))
+    cropped = edit_video(value, {"crop": {"x": 42, "y": 0, "width": 3756, "height": 2160}})
+    scaled = edit_video(cropped, {"scale": {"width": 1280, "height": 736}})
+    trimmed = edit_video(value, {"trim": {"start_time": Fraction(1, 5)}})
+    with closing(FrameInspection()) as inspection:
+        for clip, start in ((scaled, 0), (trimmed, 1)):
+            edited = edit_video(clip, {"frames": {"start_frame": start, "frame_count": 4}})
+            result = inspection.inspect(edited, {"frame": "0s"})
+            assert result is not None and result.frame_time == 0
+            expected = render_frame(edited, {"frame": "0s"})
+            with (
+                Image.open(io.BytesIO(result.data)) as actual,
+                Image.open(io.BytesIO(expected.data)) as oracle,
+            ):
+                np.testing.assert_array_equal(np.asarray(actual), np.asarray(oracle))
+
+
 @pytest.mark.parametrize("scaled", [False, True])
 def test_inspection_full_size_png_keeps_room_after_decoding_history(tmp_path, scaled):
     import av
