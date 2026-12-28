@@ -1,0 +1,29 @@
+{
+  "channel": "rc",
+  "release": 1,
+  "tag": "desktop-v0.2.10-rc.1",
+  "sourceCommit": "c256e968e86d8a741f54851d94f6e2a0f0219e44",
+  "minimumDesktop": "0.2.9",
+  "notes": "Dinkster Desktop 0.2.10 release candidate 1.",
+  "previous": {
+    "tag": "desktop-v0.2.5-rc.2",
+    "release": 0
+  },
+  "prepare": {
+    "workflow": ".github/workflows/publish-desktop.yml",
+    "workflowCommit": "c256e968e86d8a741f54851d94f6e2a0f0219e44",
+    "runId": 52223439505,
+    "runAttempt": 1,
+    "jobId": 161495658660,
+    "artifactId": 18022665375,
+    "artifactSha256": "3ec299aa69ad807a7bcb9eacb56e6d8bfa7d85f0916341c5eb83d939500319c8",
+    "recordSha256": "d6eef57c32c437e513a2e7456210513c41426a5298139f66ea4d224673ec69e6"
+  },
+  "windowsSubject": "CN=Jedrzej Kosinski, O=Jedrzej Kosinski, L=Kansas City, S=mo, C=US",
+  "appleTeam": "A348SD7MWT",
+  "approvedArchives": {
+    "Dinkster-0.2.10-rc.1-Setup.exe": "82f1123caeaa4411c8ada3da2b435cb70692378148a7778044bc6ec6e4ebae7a",
+    "Dinkster-0.2.10-rc.1-linux-x86_64.AppImage": "299acfe66982706f9046aee3f6ae83c5877566666d12faa82bcfa9e7022f43c1",
+    "Dinkster-0.2.10-rc.1-macos-arm64.zip": "b2da00c8d7f50a13e65babcfbe3331b7085e1b8a176d0db8503e4641d68515d8"
+  }
+}
