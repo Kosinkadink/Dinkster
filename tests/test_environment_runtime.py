@@ -490,6 +490,8 @@ def test_managed_environment_identity_survives_restart_and_snapshot_change(tmp_p
             port = free_port()
             try:
                 start_engine(root, snapshot, name, port)
+                with urlopen(f"http://127.0.0.1:{port}/api/cuda", timeout=10) as response:
+                    assert json.load(response) == {"cuda": "-1" if sys.platform == "win32" else ""}
                 with urlopen(f"http://127.0.0.1:{port}/api/environment", timeout=10) as response:
                     reported = json.load(response)
                 if identity is None:
@@ -2136,6 +2138,10 @@ def test_start_status_idempotence_and_stop(
 
             patch.setattr("ssl._create_default_https_context", unavailable_tls)
             assert engine_status(tmp_path) == (row,)
+        with monkeypatch.context() as dedicated:
+            dedicated.setenv("DINKSTER_HOME_RUN_ROOT", str(tmp_path))
+            with pytest.raises(EnvironmentError):
+                start_engine(tmp_path, 1, "main", port, ("0", "GPU-aB12"))
         assert start_engine(tmp_path, 1, "main", port, ("0", "GPU-aB12")) == row
         with pytest.raises(EnvironmentError, match="stop it first"):
             start_engine(tmp_path, 1, "main", free_port())

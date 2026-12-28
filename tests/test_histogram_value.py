@@ -81,7 +81,7 @@ def test_histogram_crosses_distinct_isolated_workers_with_cached_replay(tmp_path
             cache_mode="layered",
             cache_dir=tmp_path / "cache",
             worker_env={
-                "CUDA_VISIBLE_DEVICES": "",
+                "CUDA_VISIBLE_DEVICES": "-1" if os.name == "nt" else "",
                 "DINKSTER_ACCELERATOR": "cpu",
                 "PYTHONPATH": os.pathsep.join((str(tmp_path), str(test_directory))),
             },

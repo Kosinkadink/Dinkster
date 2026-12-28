@@ -220,6 +220,7 @@ from filelock import FileLock
 from yarl import URL
 
 from .desktop_update import DesktopUpdate
+from .environment_runtime import engine_connection, require_dedicated_start, stop_owned_engine
 from .environment_state import dinkster_home, shared_library, write_document
 from .home_context import (
     WslContext,
@@ -227,6 +228,7 @@ from .home_context import (
     installation_context,
     resolve_installation_root,
 )
+from .home_enrollment import HomeEnrollment
 from .home_folders import folder_controls
 from .home_frontend import (
     FrontendSource,
@@ -240,6 +242,7 @@ from .home_frontend import (
     prune_frontend_archive,
     touch_frontend_build,
 )
+from .home_remote_access import RemoteAccessConsent
 from .home_setup import (
     SETUP_KEY,
     SetupJobs,
@@ -256,10 +259,15 @@ from .routes import HOME_LIBRARY_ROUTES
 from .routes.folders import FOLDER_CONTROLS_KEY
 from .routes.folders import routes as folder_routes
 from .routes.home import (
+    ENROLLMENT_KEY,
     HOME_CONTROLS_KEY,
+    WORKFLOW_READER_KEY,
     HomeControls,
     OpenEngineBody,
     ProjectInstallationBody,
+    RemoteAccessBody,
+    WorkflowReader,
+    development_routes,
 )
 from .routes.home import routes as home_routes
 from .routes.installations import (
@@ -685,7 +693,13 @@ async def start_managed_engine(
     from .environment_runtime import engine_status
     from .environment_state import EnvironmentError
 
+    dedicated = bool(os.environ.get("DINKSTER_HOME_RUN_ROOT"))
+    if dedicated and (not owner or installation_context(target.root) is not None):
+        raise EnvironmentError("Home setup requires a local Home launch.")
+
     def address() -> str | None:
+        if dedicated:
+            return engine_connection(target.root, target.engine, owner=owner)["url"]
         for row in engine_status(target.root):
             if row["name"] == target.engine and row["state"] in {"starting", "ready"}:
                 return cast(str, row["url"])
@@ -694,6 +708,9 @@ async def start_managed_engine(
     adopted_starting = False
     while True:
         assignments = await asyncio.to_thread(engine_status, target.root)
+        if dedicated:
+            # The launch CLI must claim the assignment itself under the runtime lock.
+            break
         current = next((row for row in assignments if row["name"] == target.engine), None)
         if current is not None and current["state"] == "ready":
             url = cast("str", current["url"])
@@ -794,6 +811,8 @@ class Home:
         self.link = EngineLink(state="stopped")
         self.home_id = uuid4().hex
         self.desktop_update = DesktopUpdate(self)
+        self.remote_access = RemoteAccessConsent(dinkster_home())
+        self.enrollment = HomeEnrollment(dinkster_home(), self.remote_access)
         self.updating = False
         self.selection_epoch = 0
         self.run_selection = contextlib.ExitStack()
@@ -809,7 +828,11 @@ class Home:
             if start is start_managed_engine
             else start
         )
-        self._stop = stop
+        self._stop: Callable[[OpenTarget], bool | None] = (
+            (lambda target: stop_owned_engine(target.root, target.engine, self.home_id))
+            if os.environ.get("DINKSTER_HOME_RUN_ROOT")
+            else stop
+        )
         self._stopped = stopped
         self._watch_interval = watch_interval
         self._task: asyncio.Task[None] | None = None
@@ -924,8 +947,10 @@ class Home:
             known = await asyncio.to_thread(self._installations)
             await self._replace(OpenTarget(self._default_installation(known), "main"))
             return
-        if installation_context(target.root) is not None or await asyncio.to_thread(
-            (target.root / "pack-sandbox.json").exists
+        if (
+            os.environ.get("DINKSTER_HOME_RUN_ROOT")
+            or installation_context(target.root) is not None
+            or await asyncio.to_thread((target.root / "pack-sandbox.json").exists)
         ):
             await self.stop_open()
             await self._replace(target)
@@ -1052,11 +1077,10 @@ class Home:
             failed: dict[OpenTarget, str] = {}
             for target in self.opened:
                 try:
-                    await asyncio.to_thread(self._stop, target)
+                    if await asyncio.to_thread(self._stop, target) is not False:
+                        stopped.append(target)
                 except Exception as error:  # noqa: BLE001 - each failure is reported to the caller
                     failed[target] = str(error) or type(error).__name__
-                else:
-                    stopped.append(target)
             return stopped, failed
 
     async def close(self) -> None:
@@ -1065,6 +1089,17 @@ class Home:
         await self.setup.close()
         await self._cancel()
         await asyncio.to_thread(self.readers.close)
+
+    def bind_selection(self) -> int | None:
+        if self.link.state != "ready":
+            return None
+        if self.bound_epoch != self.selection_epoch:
+            try:
+                self.run_selection.enter_context(hold_selection(self.home_id, self.selection_epoch))
+            except OSError:
+                return None
+            self.bound_epoch = self.selection_epoch
+        return self.bound_epoch
 
     async def _cancel(self) -> None:
         self.run_selection.close()
@@ -1080,6 +1115,11 @@ class Home:
             await self._replace_locked(target)
 
     async def _replace_locked(self, target: OpenTarget) -> None:
+        if os.environ.get("DINKSTER_HOME_RUN_ROOT"):
+            try:
+                await asyncio.to_thread(require_dedicated_start, target.root, target.engine)
+            except (OSError, ValueError) as error:
+                raise EndpointError(409, "home-engine-unavailable", str(error)) from error
         job = self.setup.active_job
         if (
             job is not None
@@ -1146,7 +1186,13 @@ class Home:
                         )
                     await asyncio.wait((starting,), timeout=self._watch_interval)
                 url = starting.result()
-                if (context := installation_context(target.root)) is not None:
+                if os.environ.get("DINKSTER_HOME_RUN_ROOT"):
+                    connection = await asyncio.to_thread(
+                        engine_connection, target.root, target.engine, owner=self.home_id
+                    )
+                    expected_instance = connection["instance"]
+                    url = connection["url"]
+                elif (context := installation_context(target.root)) is not None:
                     connection = cast(
                         "dict[str, str]",
                         await asyncio.to_thread(
@@ -1555,10 +1601,7 @@ async def _route(request: web.Request) -> web.StreamResponse:
         del headers["X-Dinkster-Execution"]
         request = request.clone(headers=headers)
     if request.path in {"/api/environment", "/api/project-runs", "/api/workflows/check"}:
-        if home.bound_epoch != home.selection_epoch and home.link.state == "ready":
-            with contextlib.suppress(OSError):
-                home.run_selection.enter_context(hold_selection(home.home_id, home.selection_epoch))
-                home.bound_epoch = home.selection_epoch
+        home.bind_selection()
         headers = request.headers.copy()
         headers["X-Dinkster-Home"] = home.home_id
         headers["X-Dinkster-Selection"] = str(home.selection_epoch)
@@ -1711,6 +1754,8 @@ async def _status(request: web.Request, project: str | None) -> dict[str, object
     status["role"] = "home"
     status["supervisor"] = {"pid": os.getpid()}
     status["homeId"] = home.home_id
+    if os.environ.get("DINKSTER_HOME_RUN_ROOT"):
+        status["selectionEpoch"] = home.bind_selection()
     status["execution"] = execution
     if home.target is not None:
         opened = home.target.wire()
@@ -2611,6 +2656,7 @@ def create_home_app(
     library: Path | None = None,
     exit: Callable[[], None] = lambda: None,
     open_folder: OpenFolder | None = None,
+    development_workflow: WorkflowReader | None = None,
 ) -> web.Application:
     """The process's web app for one of its addresses.
 
@@ -2658,6 +2704,13 @@ def create_home_app(
             or origins[0] not in {*app[CORS_KEY], f"{request.scheme}://{request.host}"}
         ):
             return web.json_response({"error": "origin-not-allowed"}, status=403)
+        if (
+            os.environ.get("DINKSTER_HOME_RUN_ROOT")
+            and (origins or "Sec-Fetch-Site" in request.headers)
+            and request.path.startswith(("/api/", "/supervisor/"))
+            and request.path != "/api/account/home-setup"
+        ):
+            return web.json_response({"error": "home-setup-only"}, status=403)
         update = home.desktop_update
         if request.method in {"GET", "HEAD", "OPTIONS"} or request.path.startswith(
             "/supervisor/desktop-update/"
@@ -2752,6 +2805,30 @@ def create_home_app(
     app.on_startup.append(manage_session)
     app.on_shutdown.append(close)
     app.on_cleanup.append(close_session)
+
+    async def enrollment_lifecycle(app: web.Application):
+        task = asyncio.create_task(home.enrollment.maintain())
+        try:
+            yield
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    app[ENROLLMENT_KEY] = home.enrollment
+    app.cleanup_ctx.append(enrollment_lifecycle)
+
+    async def remote_access(body: RemoteAccessBody | None) -> web.Response:
+        async with home.enrollment.lock:
+            choice = await asyncio.to_thread(
+                home.remote_access.read
+                if body is None
+                else lambda: home.remote_access.set_enabled(body.enabled)
+            )
+            if body is not None:
+                home.enrollment.wake.set()
+            return web.json_response({**choice.wire(), **home.enrollment.status()})
+
     app[STATUS_KEY] = _status
     app[RESTART_ENGINE_KEY] = _restart_engine
     app[HOME_CONTROLS_KEY] = HomeControls(
@@ -2767,6 +2844,7 @@ def create_home_app(
         open_project_folder=_open_project_folder,
         project_installation=_project_installation,
         provisional_nodes=_provisional_nodes,
+        remote_access=remote_access,
     )
     app[FOLDER_CONTROLS_KEY] = folder_controls()
     app[INSTALLATION_CONTROLS_KEY] = InstallationControls(
@@ -2802,6 +2880,9 @@ def create_home_app(
         setup_routes,
     ):
         install_routes(app, routes)
+    if development_workflow is not None:
+        app[WORKFLOW_READER_KEY] = development_workflow
+        install_routes(app, development_routes)
     app[PRINCIPALS_KEY] = _local_person
     app[PROJECT_CALL_KEY] = _library_project_call
     app[LIBRARY_LIST_KEY] = _library_list
@@ -2823,7 +2904,7 @@ def create_home_app(
     return app
 
 
-def _request(
+def request_home(
     url: str, body: dict[str, object] | None = None, *, timeout: float = 5
 ) -> dict[str, object] | None:
     from urllib.error import HTTPError, URLError
@@ -2856,7 +2937,7 @@ def ensure_running(
     import time
 
     url = f"http://127.0.0.1:{port}"
-    status = _request(url + STATUS_PATH)
+    status = request_home(url + STATUS_PATH)
     asked = (
         str(frontend_root.resolve())
         if frontend_root is not None
@@ -2891,7 +2972,7 @@ def ensure_running(
                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
             )
         deadline = time.monotonic() + 15
-        while (status := _request(url + STATUS_PATH)) is None and time.monotonic() < deadline:
+        while (status := request_home(url + STATUS_PATH)) is None and time.monotonic() < deadline:
             time.sleep(0.05)
     if status is None or status.get("role") != "home":
         raise RuntimeError(f"port {port} does not answer as the Dinkster home process")
@@ -2906,7 +2987,7 @@ def running_status() -> tuple[str, dict[str, object]] | None:
         url, pid = str(recorded["url"]), int(recorded["pid"])
     except (OSError, ValueError, KeyError, TypeError):
         return None
-    status = _request(url + STATUS_PATH)
+    status = request_home(url + STATUS_PATH)
     supervisor = status.get("supervisor") if status is not None else None
     if (
         status is None
@@ -2927,7 +3008,7 @@ def stop_running() -> dict[str, object] | None:
     if running is None:
         return None
     # Each engine may take its supervisor's whole stop timeout to stop.
-    return _request(running[0] + "/supervisor/shutdown", {}, timeout=300) or {
+    return request_home(running[0] + "/supervisor/shutdown", {}, timeout=300) or {
         "status": "error",
         "message": "the Dinkster home process did not answer",
     }
@@ -2941,7 +3022,7 @@ def stop_open_engine(root: Path, engine: str) -> dict[str, object] | None:
     running = running_status()
     if running is None or running[1].get("open") != {"root": str(root), "engine": engine}:
         return None
-    return _request(running[0] + "/supervisor/engine/stop", {}, timeout=300) or {
+    return request_home(running[0] + "/supervisor/engine/stop", {}, timeout=300) or {
         "error": "no-answer",
         "message": "the Dinkster home process did not answer",
     }
@@ -2949,7 +3030,7 @@ def stop_open_engine(root: Path, engine: str) -> dict[str, object] | None:
 
 def open_installation(url: str, root: Path, engine: str = "main") -> str | None:
     """Ask the running process to open an installation; return the refusal, if any."""
-    answer = _request(url + "/supervisor/engine", {"root": str(root), "engine": engine})
+    answer = request_home(url + "/supervisor/engine", {"root": str(root), "engine": engine})
     if answer is None:
         return "the Dinkster home process did not answer"
     return cast("str | None", answer.get("message")) if "error" in answer else None

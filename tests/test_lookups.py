@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from io import BytesIO
 from pathlib import Path
@@ -247,7 +248,7 @@ def test_lookup_route_keeps_actual_numeric_kind_separate_from_display() -> None:
 def test_dev_pack_lookups_through_the_route(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "-1" if os.name == "nt" else "")
     monkeypatch.setattr(dinkster.compose, "LOOKUP_TIME_LIMIT", 1.5)
 
     async def scenario() -> None:

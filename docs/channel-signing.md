@@ -5,6 +5,82 @@ mirror serving them. The private key belongs only to the channel publication
 steps in the Dinkster release workflows. Mirrors, Desktop, installers, the
 registry service and Git source checkouts never receive it.
 
+## Desktop offers
+
+`desktop-offers.yml` returns three `dinkster.desktop/1` envelopes to Desktop.
+It cannot publish a release. Only dispatch on protected Dinkster main, after
+review of the exact frozen build. No approval files means no signing.
+Desktop `desktop-vX.Y.Z` selects `stable`; `desktop-vX.Y.Z-rc.N` selects `rc`,
+independently of engine Nightly.
+
+Independently approve the
+exact installer names and hashes after native verification, including the
+timestamped Windows installer and installed app's matching full certificate
+Subject, and the notarized Mac app's team. The Windows receipt must preserve
+that Subject as `publisher`. Receipts are cross-checks, never approvals.
+
+Qualify all installers with the same immutable tools manifest and frontend
+wheel. Home and the editor must support protocol 1 restart coordination,
+including with the engine stopped. Verify library compatibility before
+selecting tools. Every receipt must contain both complete `frontend` and
+`tools` objects from the reviewed Desktop source. On Mac, `tools` is the
+original source pin. The notarized app archive digest covers the separately
+sealed tools manifest inside the app. Supply the approved objects independently
+of the read-only Desktop `release-assets` tree. Never execute its contents in the
+signing job. Only the three returned `desktop-{channel}-{platform}-{arch}.json`
+files belong alongside the verified installers in the corresponding release.
+
+### Reserve one issuance per reviewed build
+
+Append `.github/desktop-approvals/<channel>/<release>.json` on Dinkster main.
+The two directories count independently from 1, without gaps. Do not edit or
+delete reservations. Each file is one JSON object:
+
+- `channel`, `release` (integer), `tag`, `sourceCommit` (full Desktop SHA),
+  `minimumDesktop`, optional `maximumDesktopExclusive`, `notes`, `windowsSubject`,
+  `appleTeam` and `approvedArchives` (three installer names mapped to SHA256s).
+- `prepare`: the approved Desktop handoff pin with `workflow`
+  (`.github/workflows/publish-desktop.yml`), `workflowCommit` (Desktop main SHA),
+  `runId`, `runAttempt`, `jobId` (numeric `sign` job), `artifactId`,
+  `artifactSha256` (raw `desktop-release-assets` ZIP) and `recordSha256`
+  (canonical ten-file `prepare.json`). Dispatch from protected Desktop `main`
+  with the existing tag as `release_tag`, never from the tag. The dispatch SHA
+  and the tag must both match `sourceCommit`. Review the job and record independently.
+- `previous`: for the first issuance only, approve `{"tag":"desktop-v0.2.9","release":0}`
+  for Stable or `{"tag":"desktop-v0.2.5-rc.2","release":0}` for RC. The unsigned
+  baseline must still be current and the channel must have no published offers.
+  Thereafter use the last issued identity from the preceding job summary:
+  `tag`, `sourceCommit`, `release`, `sha256` (three offer names mapped to
+  SHA256s), `artifactId`, `artifactSha256`. Verify all three signatures from
+  that release or, if still unpublished, its retained Dinkster Actions ZIP.
+  Missing evidence blocks issuance. Never reset to the last visible number.
+
+Dispatch with `channel` and `approval_sha256` (SHA256 of the exact latest file
+bytes). The job downloads the approved ZIP by ID and the component pins from
+the tagged commit. Only the local signing step receives the key. The `sign`
+job records `Desktop upload ` plus canonical metadata and `Desktop record `
+plus the SHA256 of canonical `offers.json`. Desktop must verify the successful
+return run, job, notices and raw `desktop-offers` ZIP before resuming with the
+original frozen bytes. Neither transfer requires copying an installer or key.
+Reuse a successful result. For a failed run, dispatch the same approval again
+only after checking the failure; never substitute another build at that number.
+
+### Disposable reader fixtures
+
+For offline cross-reader tests only, run in the contributor environment:
+
+```sh
+python -m tests.fixtures.desktop_offers ../Desktop ../desktop-release-assets approval.json offers > keys.json
+```
+
+Use a fresh output directory and supply `keys.json` only to the isolated
+Desktop verifier. The fixture generates an ephemeral key and reads the two
+component pins from the reviewed Desktop Git commit. `approval.json` contains
+`commit`, `tag`, `channel`, `release`, `previous_releases` (for example
+`{"stable": 16, "rc": 3}`), `minimum_desktop`, optional nullable
+`maximum_desktop_exclusive`, `notes`, `windows_subject`, `apple_team` and
+`approved_archives` (three installer filenames mapped to approved SHA256s).
+
 ## Signed bytes and trust
 
 Channels reuse the release security notices' Ed25519 envelope:

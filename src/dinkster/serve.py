@@ -1737,6 +1737,28 @@ def _serve(
         _IDENTITY_OWNER_SCOPE_ENV,
     ):
         os.environ.pop(name, None)
+    remote_root = os.environ.pop("DINKSTER_HOME_RUN_ROOT", "")
+    installed_runs = None
+    if (
+        remote_root
+        and args.generation
+        and args.generation.parent.parent.resolve() == Path(remote_root).resolve()
+    ):
+        from .installed_home_runs import InstalledRuns
+
+        if (
+            not runtime_offline
+            or not library_helper
+            or not _is_loopback_bind(args.host)
+            or args.auth
+            or args.identity_jwks_url
+            or args.remote_auth_token_file
+        ):
+            parser.error("Home runs require a dedicated offline loopback installation")
+        installed_runs = InstalledRuns(
+            args.generation.parent.parent, services.identity_base, library_helper
+        )
+        secret_base_available = False
     identity_values = (
         args.identity_jwks_url,
         args.identity_issuer,
@@ -2107,6 +2129,8 @@ def _serve(
         if args.allow_mount_changes or args.generation is not None:
             for mount in shared_model_mounts(library_helper):
                 if mount_table.get(mount.id) is None:
+                    if installed_runs:
+                        mount = replace(mount, mode="read")
                     mount_table.add(mount, source="shared-models")
                     sandbox_mounts.append(mount)
                     redaction_roots.append((f"<mount:{mount.id}>", mount.path))
@@ -2118,7 +2142,7 @@ def _serve(
             mount_table,
             mounts_config,
             allow_changes=args.allow_mount_changes,
-            restart_for_changes=args.sandbox_packs,
+            restart_for_changes=args.sandbox_packs or installed_runs is not None,
             shared_models=args.allow_mount_changes or args.generation is not None,
             library=library_helper,
         )
@@ -2843,7 +2867,7 @@ def _serve(
                 ),
                 response_compression=response_compression,
                 runtime_offline=runtime_offline,
-                authenticator=authenticator,
+                authenticator=installed_runs or authenticator,
                 principal_permissions=principal_permissions,
                 make_library=bind_library if library_helper is not None else None,
                 history=history,
@@ -2876,8 +2900,14 @@ def _serve(
                 place_execution=composer.place_execution,
                 full_free=composer.full_free,
                 prepare_project_run=prepare_project_run,
-                prepare_remote_run=prepare_remote_run if account is not None else None,
-                finish_remote_run=finish_remote_run if account is not None else None,
+                prepare_remote_run=installed_runs.prepare
+                if installed_runs
+                else prepare_remote_run
+                if account is not None
+                else None,
+                finish_remote_run=finish_remote_run
+                if account is not None and not installed_runs
+                else None,
                 federated_asset_paths=(
                     _FEDERATED_ASSET_PATHS if resolution_store is not None else None
                 ),
@@ -2916,7 +2946,15 @@ def _serve(
         from dinkster_store.http_endpoints import install_routes
 
         install_routes(app, standalone_folder_routes)
-        add_account_routes(app, account)
+        add_account_routes(app, account if installed_runs is None else None)
+        if (
+            installed_runs is not None
+            and services.environment == "qa"
+            and services.machine_client_id
+        ):
+            from .home_setup import add_home_setup
+
+            add_home_setup(app, installed_runs, services)
         add_security_routes(app, composer.security_status, security.store if security else None)
         _add_collaboration_routes(
             app,
@@ -3292,6 +3330,10 @@ def _serve(
 
         app.on_startup.append(start_composition)
         app.on_cleanup.append(stop_composition)
+        if installed_runs:
+            if mount_service:
+                installed_runs.output_allowed = mount_service.home_output_guard()
+            app.cleanup_ctx.append(installed_runs.lifetime)
         if generation_service is not None:
             add_generation_routes(app, generation_service, register_cleanup=False)
         pack_note = f", composing {total} pack(s)" if total else ""

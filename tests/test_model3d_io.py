@@ -618,7 +618,7 @@ def test_file3d_sources_and_sidecars_survive_workers_and_persistent_cache(
                 cache_dir=tmp_path / "cache",
                 pack_scratch_root=tmp_path / "scratch",
                 worker_env={
-                    "CUDA_VISIBLE_DEVICES": "",
+                    "CUDA_VISIBLE_DEVICES": "-1" if os.name == "nt" else "",
                     "DINKSTER_ACCELERATOR": "cpu",
                     "PYTHONPATH": os.pathsep.join((str(tmp_path), str(Path(__file__).parent))),
                 },

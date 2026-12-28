@@ -126,7 +126,7 @@ def test_svg_crosses_native_and_own_public_type_fixture_twice(
             cache_mode="layered",
             cache_dir=tmp_path / "cache",
             worker_env={
-                "CUDA_VISIBLE_DEVICES": "",
+                "CUDA_VISIBLE_DEVICES": "-1" if os.name == "nt" else "",
                 "DINKSTER_ACCELERATOR": "cpu",
                 "PYTHONPATH": os.pathsep.join((str(tmp_path), str(Path(__file__).parent))),
             },

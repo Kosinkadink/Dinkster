@@ -4047,6 +4047,11 @@ def test_selective_update_activates_only_approved_runtime_and_pack_choices(
         with LibraryClient(tmp_path / "library") as helper:
             helper.call("projects.list")
         original = Generation.read(root / "builds/1/build.json")
+        files.update(_static_indexes([row for row in releases if row["version"] == "1.0"]))
+        code, unchanged = _run(root, "update", "--plan")
+        assert code == 0 and unchanged["availableChangeCount"] == 0, unchanged
+        assert unchanged["selected"] == []
+        files.update(_static_indexes(releases))
         channel = mirror / "channels/nightly.json"
         channel.write_bytes(Path(fixture["updatedChannel"]).read_bytes())
         before = {path: content_digest(path) for path in store.rglob("*") if path.is_file()}

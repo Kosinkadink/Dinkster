@@ -67,9 +67,11 @@ __all__ = [
     "generation_runtime_reason",
     "preserve_stopped_engine",
     "record_stopped_engine",
+    "require_dedicated_start",
     "require_idle",
     "start_engine",
     "stop_engine",
+    "stop_owned_engine",
     "validate_assignment",
 ]
 
@@ -285,6 +287,21 @@ def development_frontend(root: Path, generation: int, name: str) -> tuple[str | 
     )
 
 
+def require_dedicated_start(root: Path, name: str) -> None:
+    dedicated = os.environ.get("DINKSTER_HOME_RUN_ROOT")
+    if not dedicated:
+        return
+    if (
+        name != "main"
+        or installation_context(root) is not None
+        or root.resolve() != Path(dedicated).resolve()
+    ):
+        raise EnvironmentError("Open the dedicated local installation's main engine.")
+    for path in (root / "runtime").glob("*/*.json"):
+        if _inspect(_parse_record(path))["state"] != "stopped":
+            raise EnvironmentError("Stop the installation's engines before opening Home setup.")
+
+
 def start_engine(
     root: Path,
     generation: int,
@@ -312,6 +329,8 @@ def start_engine(
         from .environment_removal import require_complete_installation
 
         require_complete_installation(root)
+        # A competing launch can finish between Home's preflight and this lock.
+        require_dedicated_start(root, name)
         return _start_engine(
             root,
             generation,
@@ -471,7 +490,10 @@ def _start_engine(
         **({"frontendDev": frontend_dev} if frontend_dev is not None else {}),
     }
     environment = dict(os.environ)
-    environment["CUDA_VISIBLE_DEVICES"] = ",".join(gpus)
+    # Windows CUDA treats an empty value as unrestricted visibility.
+    environment["CUDA_VISIBLE_DEVICES"] = ",".join(gpus) or (
+        "-1" if sys.platform == "win32" else ""
+    )
     base_manifest = target / "base-manifest.json"
     if (
         sys.platform == "linux"
@@ -685,6 +707,17 @@ def _startup_failure(
     )
 
 
+def stop_owned_engine(root: Path, name: str, owner: str) -> bool:
+    """Do not cancel a competing launch or stop a replacement on Home shutdown."""
+    with generation_runtime_lock(root):
+        generation = read_current(root)
+        record = None if generation is None else _load_record(root, name, generation)
+        if not record or record.get("homeOwner") != owner:
+            return False
+        stop_engine(root, name, generation=generation, collect=False)
+        return True
+
+
 def stop_engine(
     root: Path, name: str, *, generation: int | None = None, collect: bool = True
 ) -> None:
@@ -830,13 +863,15 @@ def engine_provenance(root: Path, name: str) -> dict[str, object] | None:
     }
 
 
-def engine_connection(root: Path, name: str) -> dict[str, str]:
+def engine_connection(root: Path, name: str, *, owner: str | None = None) -> dict[str, str]:
     """The verified supervisor endpoint and public instance identity, never its shutdown token."""
     _validate_name(name)
     generation = read_current(root)
     record = None if generation is None else _load_record(root, name, generation)
     if record is None:
         raise EnvironmentError("engine has no supervisor record")
+    if owner is not None and record.get("homeOwner") != owner:
+        raise EnvironmentError("This Home did not launch the engine.")
     inspected = _inspect(record)
     if not _identity_matches(inspected):
         raise EnvironmentError("engine supervisor identity is not verified")

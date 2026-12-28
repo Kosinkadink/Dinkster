@@ -248,7 +248,11 @@ def installed_default_catalogs(tmp_path_factory: pytest.TempPathFactory, worker_
         if not ready.exists():
             for spec in default_pack_specs():
                 report = diagnose(
-                    spec.manifest, environment={**(spec.env or {}), "CUDA_VISIBLE_DEVICES": ""}
+                    spec.manifest,
+                    environment={
+                        **(spec.env or {}),
+                        "CUDA_VISIBLE_DEVICES": "-1" if os.name == "nt" else "",
+                    },
                 )
                 assert read_catalog(load_manifest(spec.manifest)) is not None, report
             ready.touch()

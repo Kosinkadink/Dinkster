@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import struct
 from collections.abc import Mapping
 from fractions import Fraction
@@ -1596,7 +1597,7 @@ def test_native_video_values_cross_ordinary_hosts_twice_with_layered_cache(
             cache_mode="layered",
             cache_dir=tmp_path / "cache",
             worker_env={
-                "CUDA_VISIBLE_DEVICES": "",
+                "CUDA_VISIBLE_DEVICES": "-1" if os.name == "nt" else "",
                 "DINKSTER_ACCELERATOR": "cpu",
                 "PYTHONPATH": str(Path(__file__).parent),
             },

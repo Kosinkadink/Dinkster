@@ -27,6 +27,7 @@ from dinkster_server.routes.identity import (
     AccountControls,
     AccountLinkBody,
     AccountProjectParams,
+    RemoteProjectsBody,
     account_routes,
 )
 from dinkster_store.http_endpoints import EndpointError, install_routes
@@ -38,6 +39,7 @@ from .account import (
     AccountSignInDenied,
     AccountSignInExpired,
 )
+from .remote_projects import RemoteProjects
 from .sign_in_page import browser_return_url
 from .storelock import StoreLockTimeout
 
@@ -90,12 +92,14 @@ class _BrowserAccount:
     native_session: str | None = field(default=None, repr=False)
     principal: Principal | None = None
     initiator: Principal | None = None
+    remote: RemoteProjects | None = None
 
     def owns(self, request: web.Request) -> bool:
         token = request.cookies.get(_COOKIE, "")
         return bool(self.token) and secrets.compare_digest(token.encode(), self.token.encode())
 
     def begin(self, principal: Principal) -> None:
+        self.remote = None
         if principal.browser_session_id == self.revision and self.initiator is not None:
             principal = self.initiator
         self.token = secrets.token_urlsafe(32)
@@ -105,6 +109,7 @@ class _BrowserAccount:
         self.initiator = principal
 
     def end(self) -> None:
+        self.remote = None
         self.token = ""
         self.revision = secrets.token_hex(16)
         self.native_session = None
@@ -433,6 +438,30 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
             response.del_cookie(_COOKIE, path="/")
             return response
 
+    async def remote_projects(request: web.Request, body: RemoteProjectsBody) -> web.Response:
+        authority(request)
+        principal = principal_for(request)
+        if (
+            browser is None
+            or not local_browser(request)
+            or not browser.owns(request)
+            or not browser.current(principal)
+            or browser.native_session is None
+        ):
+            raise _account_error(403, "account-session-ended")
+        if browser.remote is None:
+            browser.remote = RemoteProjects(
+                browser.account, browser.native_session, principal.principal_id
+            )
+        remote = browser.remote
+        try:
+            result = await remote.request(body)
+        except (ValueError, OSError, StoreLockTimeout):
+            raise _account_error(409, "project-unavailable") from None
+        if browser.remote is not remote or not browser.current(principal):
+            raise _account_error(403, "account-session-ended")
+        return reply(result)
+
     async def project_choices(request: web.Request) -> web.Response:
         authority(request)
         if account is None:
@@ -534,7 +563,7 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
         await stop(None)
 
     app[ACCOUNT_KEY] = AccountControls(
-        status, project_choices, link_project, start, cancel, code, sign_out
+        status, project_choices, link_project, start, cancel, code, sign_out, remote_projects
     )
     install_routes(app, account_routes)
     app.on_cleanup.append(cleanup)

@@ -1,0 +1,65 @@
+name: Return signed Desktop offers
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        required: true
+        type: choice
+        options: [stable, rc]
+      approval_sha256:
+        description: SHA256 of the latest reviewed channel approval file on main
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  checks: read
+  contents: read
+
+concurrency:
+  group: desktop-offers-${{ inputs.channel }}
+  cancel-in-progress: false
+
+jobs:
+  sign:
+    if: github.repository == 'Kosinkadink/Dinkster' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CHANNEL: ${{ inputs.channel }}
+      APPROVAL_SHA256: ${{ inputs.approval_sha256 }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+        with:
+          version: '0.13.9'
+          enable-cache: false
+      - name: Verify the approved Desktop producer, frozen assets and last issuance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A prior reservation cannot disappear or change, even before publication.
+          changes=$(git log --first-parent --no-renames --diff-filter=MDT --format=%H -- ".github/desktop-approvals/$CHANNEL/")
+          test -z "$changes"
+          uv sync --locked --package dinkster-supervisor --no-dev --python 3.12
+          mkdir "$RUNNER_TEMP/desktop-handoff"
+          .venv/bin/python -m scripts.desktop_handoff prepare
+      - name: Sign only the approved Desktop triplet
+        env:
+          DINKSTER_CHANNEL_SIGNING_KEY: ${{ secrets.DINKSTER_CHANNEL_SIGNING_KEY }}
+        run: .venv/bin/python -m scripts.desktop_handoff sign
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        id: frozen
+        with:
+          name: desktop-offers
+          path: ${{ runner.temp }}/desktop-handoff/offers/*.json
+          if-no-files-found: error
+      - name: Bind the return to this producing job
+        env:
+          UPLOAD_ID: ${{ steps.frozen.outputs.artifact-id }}
+          UPLOAD_SHA256: ${{ steps.frozen.outputs.artifact-digest }}
+        run: .venv/bin/python -m scripts.desktop_handoff announce
