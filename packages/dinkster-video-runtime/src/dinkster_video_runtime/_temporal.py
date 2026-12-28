@@ -338,9 +338,16 @@ def temporal_frame_timing(
 
 def deferred_frame_spatial(value: Mapping[str, object]) -> list[Mapping[str, object]] | None:
     """Return ordered spatial edits when frame windows and trims preserve pictures."""
+    from .runtime import inspection_video_threads
+
     if "source" not in value:
         return None
     edits = _edits_list(value)
+    # The timing iterator still applies leading trims. Keep the inspection
+    # history in decoder format instead of retaining normalized RGB copies.
+    if inspection_video_threads.get() is not None:
+        while edits and "trim" in edits[0]:
+            edits = edits[1:]
     idx = _last_temporal_index(edits)
     if idx < 0 or "frames" not in edits[0]:
         return None

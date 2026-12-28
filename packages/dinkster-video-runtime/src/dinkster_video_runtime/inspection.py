@@ -89,7 +89,13 @@ class _Session:
             stdout=subprocess.PIPE,
             bufsize=0,
             pass_fds=snapshot.descriptors,
-            env={**os.environ, "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "2"},
+            # Per-thread glibc arenas reserve address space against RLIMIT_AS.
+            env={
+                **os.environ,
+                "OPENBLAS_NUM_THREADS": "1",
+                "OMP_NUM_THREADS": "2",
+                "MALLOC_ARENA_MAX": "1",
+            },
         )
 
     def stop(self) -> None:

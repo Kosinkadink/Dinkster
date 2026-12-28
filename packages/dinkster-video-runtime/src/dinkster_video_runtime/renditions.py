@@ -244,9 +244,17 @@ def _picture(
         raise RenditionUnavailable("video has no frames")
     check_media_work()
     index, timestamp, pixels = selected
-    data = render_image_png(pixels)
-    if not source:
-        with Image.open(io.BytesIO(data)) as image:
+    if source:
+        data = render_image_png(pixels)
+    else:
+        # Packed RGB is already in the PNG's sample range. Avoid normalizing
+        # and encoding the entire source just to read it back for resizing.
+        with (
+            Image.fromarray(pixels)
+            if pixels.dtype == "uint8" and pixels.shape[-1] == 3
+            else Image.open(io.BytesIO(render_image_png(pixels)))
+        ) as image:
+            del selected, pixels
             image.thumbnail((FRAME_EDGE, FRAME_EDGE), Image.Resampling.LANCZOS)
             output = io.BytesIO()
             image.save(output, "PNG")
