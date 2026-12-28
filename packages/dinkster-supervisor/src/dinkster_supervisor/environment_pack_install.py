@@ -862,6 +862,8 @@ def apply_pack_install(
     fork_identity: str | None = None
 
     def revalidate() -> None:
+        # Activation calls this again immediately before switching the selection.
+        preparation_progress("checking-reviewed-inputs")
         if project_review is not None:
             project = cast("dict[str, object]", project_review["project"])
             if (
@@ -952,7 +954,6 @@ def apply_pack_install(
         locks.enter_context(writer_lock(store))
         locks.enter_context(writer_lock(root))
         target = next_generation(root)
-        preparation_progress("checking-reviewed-inputs")
         revalidate()
         if time.time() >= cast("float", record["expires"]) or (inputs / "consumed").exists():
             raise EnvironmentError("pack installation confirmation expired or was already used")

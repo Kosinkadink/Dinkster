@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
@@ -1994,16 +1995,330 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
                     root, "packs-plan", "healthy@1.0.0", "--output", str(review), *project_arguments
                 )
                 assert code == 0, planned
-            code, result = _run(
+            code, refused = _run(
                 root,
                 "packs-apply",
                 "--input",
                 str(review),
                 "--approval",
                 planned["approval"],
+                "--progress",
+                str(progress),
                 *scope_arguments,
-                timeout=120,
             )
+            assert code == 1 and refused["status"] == "cancelled", refused
+            assert not (review / "consumed").exists()
+            assert (root / "current").read_text().strip() == "2"
+            progress.with_name(progress.name + ".cancel").unlink()
+            if pack_route == "supervisor" and notice_kind == "pack":
+                from dinkster_supervisor import environment, environment_pack_install
+
+                checks = 0
+                observe = environment_pack_install.preparation_progress
+
+                def cancel_before_switch(stage: str, completed: int = 0, total: int = 0) -> None:
+                    nonlocal checks
+                    if stage == "checking-reviewed-inputs":
+                        checks += 1
+                        if checks == 2:
+                            progress.with_name(progress.name + ".cancel").touch()
+                    observe(stage, completed, total)
+
+                with monkeypatch.context() as cancellation:
+                    cancellation.setattr(
+                        environment_pack_install, "preparation_progress", cancel_before_switch
+                    )
+                    capsys.readouterr()
+                    arguments = environment.argument_parser().parse_args(
+                        [
+                            "--root",
+                            str(root),
+                            "packs-apply",
+                            "--input",
+                            str(review),
+                            "--approval",
+                            planned["approval"],
+                            "--progress",
+                            str(progress),
+                            "--json",
+                        ]
+                    )
+                    assert environment.run(arguments) == 1
+                    assert json.loads(capsys.readouterr().out)["status"] == "cancelled"
+                assert checks == 2
+                assert (root / "current").read_text().strip() == "2"
+                assert (review / "consumed").exists()
+                assert not (root / "builds/3").exists()
+                assert len(history(root)) == 2
+                assert (
+                    Journal.read(sorted((root / "journal").glob("*.json"))[-1]).stage
+                    == "rolled-back"
+                )
+                progress.with_name(progress.name + ".cancel").unlink()
+                review = tmp_path / "review-after-cancelled-apply"
+                code, planned = _run(root, "packs-plan", "healthy@1.0.0", "--output", str(review))
+                assert code == 0, planned
+            if pack_route in {"project", "project-fork"}:
+                import time
+
+                import aiohttp
+                from aiohttp.test_utils import TestServer
+                from dinkster_server import PathRedactor, create_app
+                from dinkster_server.auth import Principal, StaticBearerAuthenticator
+                from dinkster_shared_routes.pack_jobs import PATH, PackJobManager
+                from dinkster_store.machine_authority import SUPERVISOR_KEY_ENV, MachineAuthority
+                from dinkster_supervisor import EngineLink, create_supervisor_app
+                from dinkster_supervisor.environment_state import write_document
+                from dinkster_supervisor.home import Home, OpenTarget, create_home_app
+
+                from dinkster.compose import ServingComposer
+                from dinkster.pack_install_api import add_pack_install_routes
+
+                async def managed_install() -> dict[str, object]:
+                    home = Home(installations=lambda: frozenset({root}))
+                    channel = home.pack_jobs
+                    authority = MachineAuthority()
+                    entry = TestServer(create_home_app(home, frontend=None))
+                    await entry.start_server()
+                    descriptors: dict[Path, PackJobManager] = {}
+                    incarnation = "first"
+                    manager_path = tmp_path / "private-manager.json"
+                    monkeypatch.setenv(SUPERVISOR_KEY_ENV, authority.public_key)
+
+                    async def connect() -> tuple[
+                        ServingComposer, TestServer, TestServer, aiohttp.ClientSession
+                    ]:
+                        composer = ServingComposer()
+                        app = create_app(
+                            composer.composition.make_engine,
+                            composer.composition.schemas,
+                            authenticator=StaticBearerAuthenticator(
+                                {
+                                    owner: Principal(
+                                        owner, grants={"local": frozenset({"settings:write"})}
+                                    )
+                                    for owner in ("owner", "other")
+                                }
+                            ),
+                        )
+                        add_pack_install_routes(
+                            app, manager_path=manager_path, redactor=PathRedactor()
+                        )
+                        engine = TestServer(app)
+                        await engine.start_server()
+                        link = EngineLink(
+                            state="ready", base_url=str(engine.make_url("")).rstrip("/")
+                        )
+                        managed = TestServer(
+                            create_supervisor_app(link, machine_authority=authority)
+                        )
+                        await managed.start_server()
+                        home.target = OpenTarget(root, "main")
+                        home.link.state = "ready"
+                        home.link.base_url = str(managed.make_url("")).rstrip("/")
+                        client = aiohttp.ClientSession(base_url=str(entry.make_url("")))
+                        return composer, engine, managed, client
+
+                    composer, engine, managed, client = await connect()
+
+                    def connection(
+                        target: Path,
+                        engine: str,
+                        *,
+                        entry_public_key: str | None = None,
+                        manager: PackJobManager | None = None,
+                    ) -> dict[str, str]:
+                        assert engine == "main"
+                        if manager is not None:
+                            assert entry_public_key is not None
+                            assert entry_public_key == home.machine_authority.public_key
+                            authority.bind_entry(entry_public_key)
+                            descriptors[target] = manager
+                            if target == root:
+                                write_document(
+                                    manager_path,
+                                    {"url": manager.url, "authorization": manager.authorization},
+                                )
+                        return {
+                            "url": str(managed.make_url("")).rstrip("/"),
+                            "instance": incarnation,
+                        }
+
+                    monkeypatch.setattr(
+                        "dinkster_supervisor.home_pack_jobs.engine_connection", connection
+                    )
+                    await channel.bind(root, "main")
+                    await channel.bind(tmp_path / "other-installation", "main")
+
+                    async def call(
+                        action: str,
+                        *,
+                        target: Path = root,
+                        owner: str = "owner",
+                        private: bool = False,
+                        **body: object,
+                    ) -> tuple[int, dict[str, object]]:
+                        if target == root and not private:
+                            endpoint = {
+                                "status": "preparation/status",
+                                "cancel": "preparation/cancel",
+                            }.get(action, action)
+                            if action == "prepare":
+                                body["packs"] = [{"pack": "healthy", "version": "1.0.0"}]
+                            response = await client.post(
+                                "/api/packs/install/" + endpoint,
+                                headers={"Authorization": f"Bearer {owner}"},
+                                json=body,
+                            )
+                            return response.status, await response.json()
+                        descriptor = descriptors[target]
+                        async with (
+                            aiohttp.ClientSession() as session,
+                            session.post(
+                                descriptor.url + PATH,
+                                headers={"Authorization": descriptor.authorization},
+                                json={
+                                    "action": action,
+                                    "owner": owner,
+                                    "caller": {"local": True, "expires": time.time() + 25},
+                                    **body,
+                                },
+                            ) as response,
+                        ):
+                            return response.status, await response.json()
+
+                    async def settled(
+                        job: dict[str, object], *, private: bool = False
+                    ) -> dict[str, object]:
+                        async with asyncio.timeout(120):
+                            while job["state"] in {"preparing", "applying", "cancelling"}:
+                                await asyncio.sleep(0.01)
+                                status, job = await call(
+                                    "status", preparation=job["preparation"], private=private
+                                )
+                                assert status == 200, job
+                        assert job["state"] in {"ready", "applied"}, job
+                        return job
+
+                    try:
+                        for cancel_review in (True, False):
+                            status, job = await call(
+                                "prepare",
+                                packs=["healthy@1.0.0"],
+                                project="film",
+                                revision=2,
+                                destination=str(fork_destination)
+                                if pack_route == "project-fork"
+                                else None,
+                            )
+                            assert status == 202, job
+                            job = await settled(job)
+                            preparation = job["preparation"]
+                            proposal = cast("dict[str, object]", job["result"])
+                            assert (await call("status", owner="other", preparation=preparation))[
+                                0
+                            ] == 404
+                            assert (
+                                await call(
+                                    "status",
+                                    target=tmp_path / "other-installation",
+                                    preparation=preparation,
+                                )
+                            )[0] == 404
+                            if cancel_review:
+                                status, cancelled = await call("cancel", preparation=preparation)
+                                assert status == 200 and cancelled["state"] == "cancelled"
+                                assert (
+                                    await call(
+                                        "apply",
+                                        preparation=preparation,
+                                        confirmation=proposal["confirmation"],
+                                        scope=proposal["scope"],
+                                    )
+                                )[0] == 409
+                                assert (root / "current").read_text().strip() == "2"
+                                continue
+                            assert (
+                                await call(
+                                    "apply",
+                                    preparation=preparation,
+                                    confirmation="wrong",
+                                    scope=proposal["scope"],
+                                )
+                            )[0] == 409
+                            assert (
+                                await call(
+                                    "apply",
+                                    preparation=preparation,
+                                    confirmation=proposal["confirmation"],
+                                    scope="every-project"
+                                    if proposal["scope"] == "only-project"
+                                    else "only-project",
+                                )
+                            )[0] == 409
+                            old = descriptors[root]
+                            incarnation = "replacement"
+                            await channel.bind(root, "main")
+                            async with aiohttp.ClientSession() as session:
+                                for authorization, headers in (
+                                    (old.authorization, {}),
+                                    (descriptors[root].authorization, {"Origin": old.url}),
+                                ):
+                                    async with session.post(
+                                        old.url + PATH,
+                                        headers={"Authorization": authorization, **headers},
+                                        json={},
+                                    ) as refused:
+                                        assert refused.status == 403
+                            status, job = await call(
+                                "apply",
+                                preparation=preparation,
+                                confirmation=proposal["confirmation"],
+                                scope=proposal["scope"],
+                            )
+                            assert status == 202, job
+                            # The manager must finish without the initiating tab,
+                            # supervisor or engine, then answer the replacement.
+                            await client.close()
+                            await managed.close()
+                            await engine.close()
+                            await composer.close()
+                            job = await settled(job, private=True)
+                            incarnation = "replacement-after-apply"
+                            composer, engine, managed, client = await connect()
+                            await channel.bind(root, "main")
+                            status, job = await call("status", preparation=preparation)
+                            assert status == 200 and job["state"] == "applied", job
+                            assert (
+                                await call(
+                                    "apply",
+                                    preparation=preparation,
+                                    confirmation=proposal["confirmation"],
+                                    scope=proposal["scope"],
+                                )
+                            )[0] == 409
+                            return cast("dict[str, object]", job["result"])
+                        raise AssertionError("No installation was applied")
+                    finally:
+                        await client.close()
+                        await managed.close()
+                        await engine.close()
+                        await composer.close()
+                        await entry.close()
+
+                result = asyncio.run(managed_install())
+                code = 0
+            else:
+                code, result = _run(
+                    root,
+                    "packs-apply",
+                    "--input",
+                    str(review),
+                    "--approval",
+                    planned["approval"],
+                    *scope_arguments,
+                    timeout=120,
+                )
             if pack_route == "project-fork":
                 assert code == 0 and result["current"] == 1, result
                 assert result["destination"] == str(fork_destination)

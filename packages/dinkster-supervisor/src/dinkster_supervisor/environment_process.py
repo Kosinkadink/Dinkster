@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import cast
 from uuid import UUID, uuid4
 
+from dinkster_shared_routes.pack_jobs import PackJobManager
 from dinkster_store.primitives import lock_file, read_text
 from filelock import FileLock
 
@@ -25,7 +26,9 @@ from .environment_state import (
 )
 
 
-def bind_process_entry(directory: Path, instance: str, public_key: str) -> None:
+def bind_process_entry(
+    directory: Path, instance: str, public_key: str, *, manager: PackJobManager | None = None
+) -> None:
     """Bind Home's public key through the OS-owned lifecycle mailbox, never HTTP."""
     if not directory.is_dir():
         raise EnvironmentError("supervisor control directory is unavailable")
@@ -40,6 +43,11 @@ def bind_process_entry(directory: Path, instance: str, public_key: str) -> None:
                     "instance": instance,
                     "publicKey": public_key,
                     "expiresAt": time.time() + 5,
+                    **(
+                        {"manager": {"url": manager.url, "authorization": manager.authorization}}
+                        if manager is not None
+                        else {}
+                    ),
                 },
             )
         try:
@@ -62,7 +70,12 @@ def bind_process_entry(directory: Path, instance: str, public_key: str) -> None:
 
 
 async def serve_entry_bindings(
-    directory: Path, instance: str, stopped: asyncio.Event, bind: Callable[[str], None]
+    directory: Path,
+    instance: str,
+    stopped: asyncio.Event,
+    bind: Callable[[str], None],
+    *,
+    manager: Callable[[PackJobManager], None] | None = None,
 ) -> None:
     last_id: object = None
     response: dict[str, object] | None = None
@@ -82,7 +95,24 @@ async def serve_entry_bindings(
                         and isinstance(key, str)
                     ):
                         try:
+                            descriptor = request.get("manager")
+                            value = None
+                            if descriptor is not None:
+                                if (
+                                    manager is None
+                                    or not isinstance(descriptor, dict)
+                                    or set(cast("dict[str, object]", descriptor))
+                                    != {"url", "authorization"}
+                                    or not isinstance(descriptor["url"], str)
+                                    or not isinstance(descriptor["authorization"], str)
+                                ):
+                                    raise ValueError("Invalid private installation manager.")
+                                value = PackJobManager(
+                                    descriptor["url"], descriptor["authorization"]
+                                )
                             bind(key)
+                            if value is not None and manager is not None:
+                                manager(value)
                             response["bound"] = True
                         except ValueError:
                             pass

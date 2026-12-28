@@ -127,6 +127,7 @@ from dinkster_server.workflow_facts import (
     node_shape_refusal,
     number_write_refusal,
 )
+from dinkster_shared_routes.pack_jobs import MANAGER_PATH_ENV
 from dinkster_store.http_endpoints import WORKFLOW_BODY_LIMIT
 from dinkster_store.library_paths import DEFAULT_LIBRARY_DIRECTORY, default_library_root
 from dinkster_store.primitives import (
@@ -914,7 +915,7 @@ def main(argv: list[str] | None = None) -> None:
         "--allow-pack-install",
         action="store_true",
         default=os.environ.get("DINKSTER_ALLOW_PACK_INSTALL") == "1",
-        help="allow local human pack previews and terminal commands for --generation "
+        help="allow local human browser pack installation through Home for --generation "
         "(also enabled by $DINKSTER_ALLOW_PACK_INSTALL=1)",
     )
     parser.add_argument(
@@ -1713,6 +1714,7 @@ def _serve(
         parser.error(f"DINKSTER_ATTENTION_POLICY: {exc}")
     remote_partner_mode = os.environ.pop(_REMOTE_PARTNER_MODE_ENV, "")
     remote_fake_outcome = os.environ.pop(_REMOTE_FAKE_OUTCOME_ENV, "")
+    pack_manager_path = os.environ.pop(MANAGER_PATH_ENV, "")
     # The plain launcher inherits the host environment. Capture service
     # settings, then give them only to their owning PackSpec.
     for name in (
@@ -2997,9 +2999,8 @@ def _serve(
         if args.allow_pack_install and args.generation is not None:
             add_pack_install_routes(
                 app,
-                args.generation.parent.parent,
                 redactor=redactor,
-                staging_root=scratch_root / "staging" if scratch_root else None,
+                manager_path=Path(pack_manager_path) if pack_manager_path else None,
             )
         watcher: PackWatcher | None = None
         if args.watch_packs:

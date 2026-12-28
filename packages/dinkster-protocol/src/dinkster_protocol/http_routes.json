@@ -3554,6 +3554,22 @@
       "bodyLimit": null
     },
     {
+      "listener": "pack-manager",
+      "area": "pack-jobs",
+      "name": "packJob",
+      "method": "POST",
+      "path": "/supervisor/pack-jobs",
+      "params": [],
+      "audience": [
+        "peer"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
       "listener": "engine",
       "area": "packExtensions",
       "name": "callFunction",
