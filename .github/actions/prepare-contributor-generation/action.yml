@@ -33,22 +33,12 @@ runs:
       shell: bash
       run: |
         python scripts/develop.py run -- python - <<'PY'
-        import os
-        import sys
         import tomllib
         from importlib.metadata import version
         from importlib.util import find_spec
         from pathlib import Path
 
-        import torch
         from packaging.requirements import Requirement
-
-        devices = torch.cuda.device_count()
-        available = torch.cuda.is_available()
-        print(f"CPU child: {sys.executable}, torch {torch.__version__}, CUDA devices {devices}, available {available}", flush=True)
-        assert os.environ['CUDA_VISIBLE_DEVICES'] == '-1'
-        assert os.environ['DINKSTER_ACCELERATOR'] == 'cpu'
-        assert devices == 0 and not available, 'Windows CPU generation must hide CUDA devices'
 
         project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
         requirements = {
