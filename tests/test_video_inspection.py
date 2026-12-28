@@ -137,6 +137,33 @@ def test_inspection_admission_rejects_other_snapshots_descriptors_and_replay(tmp
         snapshot.check()
 
 
+def test_inspection_rechecks_container_headroom_and_recovers(monkeypatch):
+    from dinkster_memory import system_memory_snapshot
+    from dinkster_video_runtime import inspection
+
+    available = 512 << 20
+    monkeypatch.setattr(
+        inspection,
+        "system_memory_snapshot",
+        lambda: system_memory_snapshot(
+            host_query=lambda: (512 << 30, 400 << 30),
+            linux_cgroup_query=lambda: (1 << 30, available),
+        ),
+    )
+    value = video_from_source(_source())
+    with closing(FrameInspection()) as worker:
+        assert worker.inspect(value, {"frame": "0"}) is not None
+        session = worker.session
+        assert session is not None
+        available = 64 << 20
+        with pytest.raises(RenditionUnavailable, match="insufficient memory"):
+            worker.inspect(value, {"frame": "1"})
+        assert session.process.returncode is not None and session.snapshot.closed
+        available = 512 << 20
+        result = worker.inspect(value, {"frame": "1"})
+        assert result is not None and result.frame_index == 1
+
+
 def test_inspection_execution_barrier_releases_child_and_refuses_new_work():
     value = video_from_source(_source())
     with closing(FrameInspection()) as inspection:
