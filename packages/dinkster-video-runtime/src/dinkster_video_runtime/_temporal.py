@@ -23,7 +23,7 @@ from dinkster_values import (
     video_source,
 )
 from dinkster_values.limits import MEDIA_INLINE_LIMIT, VIDEO_VALUE_LIMIT_BYTES
-from dinkster_values.media_work import check_media_work
+from dinkster_values.media_work import check_media_work, inspection_video_threads
 from dinkster_values.video_edits import (
     VIDEO_TEMPORAL_OPS,
     frame_window,
@@ -340,8 +340,6 @@ def temporal_frame_timing(
 
 def deferred_frame_spatial(value: Mapping[str, object]) -> list[Mapping[str, object]] | None:
     """Return ordered spatial edits when frame windows and trims preserve pictures."""
-    from .runtime import inspection_video_threads
-
     if "source" not in value:
         return None
     edits = _edits_list(value)
