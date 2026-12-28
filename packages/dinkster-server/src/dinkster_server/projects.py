@@ -147,11 +147,21 @@ def guard_run(
     return recheck
 
 
+def retained_project(request: web.Request) -> str | None:
+    """The deny-only project boundary carried by a retained installation route."""
+    caller = request.get(CALLER_KEY)
+    return (
+        caller.target_project or ""
+        if caller is not None and caller.target_person is not None
+        else None
+    )
+
+
 async def validate_project(
     request: web.Request, project: object, *, expected: object = None
 ) -> str | None:
-    caller = request.get(CALLER_KEY)
-    if caller is not None and caller.target_person is not None and project != caller.target_project:
+    target = retained_project(request)
+    if target is not None and project != target:
         raise EndpointError(
             403, "target-project-unavailable", "Use the initiating project on this target."
         )
@@ -177,6 +187,20 @@ async def validate_project(
         if error.code == "invalid":
             raise web.HTTPBadRequest(text=str(error)) from error
         raise web.HTTPServiceUnavailable(text=str(error)) from error
+
+
+async def validate_record_project(request: web.Request, scope: str, identifier: str) -> None:
+    if retained_project(request) is None:
+        return
+    client = request.app[PROJECTS_KEY]
+    result = await client.call("records.get", scope=scope, id=identifier)
+    record = cast("dict[str, object] | None", result["record"])
+    if record is None:
+        raise EndpointError(404, "missing", "No such project record.")
+    project = record.get("project", "default")
+    if record["mediaType"] == "application/x-dinkster-workflow+json":
+        project = (await client.call("workflows.get", scope=scope, id=identifier))["project"]
+    await validate_project(request, project)
 
 
 async def workflow_project(
@@ -261,6 +285,8 @@ async def project_needs(request: web.Request, identifier: str) -> dict[str, obje
     from .library import LIBRARY_KEY, require_asset_read
     from .workflow_facts import workflow_facts
 
+    if retained_project(request) is not None:
+        await validate_project(request, identifier)
     selected = await request.app[PROJECTS_KEY].call(
         "projects.needs", id=identifier, includeWorkflows=True
     )

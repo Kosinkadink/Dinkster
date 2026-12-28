@@ -1761,17 +1761,20 @@ async def handle_asset_access(request: web.Request, body: AccessBody) -> web.Res
 
 
 async def handle_asset_catalog(request: web.Request, query: CatalogQuery) -> web.Response:
+    from .projects import retained_project, validate_project
+
     principal = principal_for(request)
     scope = resolve_scope(principal, "assets:read", query.scope)
     source = query.source
     if source not in {"scoped", "unrecorded"}:
         return _json_error(400, "unknown catalog source")
+    if source == "unrecorded" and retained_project(request) is not None:
+        return _json_error(403, "target-route-unavailable")
     if source == "unrecorded" and not principal.may_operate:
         return _json_error(403, "operator-required")
     project = query.project
     if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", project) is None:
         return _json_error(400, "project must be a lowercase project id")
-    from .projects import validate_project
 
     await validate_project(request, project)
     if source == "unrecorded" and scope != "local":
@@ -2349,7 +2352,7 @@ async def handle_library_create(request: web.Request, body: CreateRecordBody) ->
     name, media_type, folder, labels = body.name, body.media_type, body.folder, body.labels
     from dinkster_library import LibraryError
 
-    from .projects import validate_project, workflow_project, workflow_record_wire
+    from .projects import retained_project, validate_project, workflow_project, workflow_record_wire
 
     try:
         await require_asset_read(request, digest, scope=scope)
@@ -2368,10 +2371,10 @@ async def handle_library_create(request: web.Request, body: CreateRecordBody) ->
                 {"scope": scope, **({"project": body.project} if body.project is not None else {})},
             )
             if media_type == "application/x-dinkster-workflow+json"
-            else None
+            else body.project
         )
-        if project is None and body.project is not None:
-            await validate_project(request, body.project)
+        if project is not None or retained_project(request) is not None:
+            await validate_project(request, project)
         record = await asyncio.to_thread(
             library.store.create,
             scope,
@@ -2397,8 +2400,11 @@ async def list_library(request: web.Request, query: LibraryQuery) -> dict[str, o
     scope = query.scope.strip()
     if not principal_for(request).allows_in(scope, "assets:read"):
         return {"records": []}
-    from .projects import PROJECTS_KEY
+    from .projects import PROJECTS_KEY, retained_project, validate_project
 
+    if (target := retained_project(request)) is not None:
+        await validate_project(request, query.project if query.project is not None else target)
+        query = replace(query, project=target)
     return await request.app[PROJECTS_KEY].call("records.list", **query.arguments())
 
 
@@ -2411,9 +2417,10 @@ async def handle_library_get(
         return _json_error(404, "no such record")
     from dinkster_library import LibraryError
 
-    from .projects import workflow_record_wire
+    from .projects import validate_record_project, workflow_record_wire
 
     try:
+        await validate_record_project(request, scope, params.record_id)
         record = await asyncio.to_thread(library.store.get, scope, params.record_id)
         if record is None:
             return _json_error(404, "no such record")
@@ -2437,9 +2444,16 @@ async def handle_library_update(
     name, media_type, folder, labels = body.name, body.media_type, body.folder, body.labels
     from dinkster_library import LibraryError
 
-    from .projects import PROJECTS_KEY, validate_project, workflow_project, workflow_record_wire
+    from .projects import (
+        PROJECTS_KEY,
+        validate_project,
+        validate_record_project,
+        workflow_project,
+        workflow_record_wire,
+    )
 
     try:
+        await validate_record_project(request, scope, params.record_id)
         if digest is not None:
             await require_asset_read(request, digest, scope=scope)
             if not await asyncio.to_thread(library.vault.has, digest):
@@ -2510,7 +2524,10 @@ async def handle_library_delete(
     scope = _require_scope(query.scope)
     from dinkster_library import LibraryError
 
+    from .projects import validate_record_project
+
     try:
+        await validate_record_project(request, scope, params.record_id)
         deleted = await asyncio.to_thread(library.store.delete, scope, params.record_id)
     except (StaleRevision, AssetError, web.HTTPException, LibraryError) as exc:
         unwrapped = _unwrap_library_error(exc, mutating=True)

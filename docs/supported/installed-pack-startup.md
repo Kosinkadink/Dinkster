@@ -336,6 +336,10 @@
   target and resume without reinstalling. Its browser cookie stays scoped to the
   target path, and opening it does not change Home's shared engine selection or
   disconnect unrelated editors. Target sign-out or expiry ends its editing access.
+  Retained routes expose only the initiating project and the shared catalogs and
+  asset reads its editor needs under existing permissions. Records, history, jobs
+  and events stay project-specific; unrelated projects, private local bindings,
+  unrecorded inventory and machine-wide administration refuse through this path.
   Native/WSL bridge requests refuse.
   Remote, agent and delegated callers cannot use these routes. Authenticated
   loopback callers require a nondelegated human with settings-write authority.

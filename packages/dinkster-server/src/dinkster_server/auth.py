@@ -1060,6 +1060,77 @@ def required_capability(method: str, path: str) -> str | object | None:
     return None
 
 
+# Retained installation routes are a project editor, not another machine-wide
+# administration entry. Each exposed resource handler still checks its project
+# and ordinary permissions; new or unscoped routes refuse by default.
+_TARGET_READ_PATHS = frozenset(
+    {
+        "/api/health",
+        "/api/account",
+        "/api/auth/authority",
+        "/api/environment",
+        "/api/nodes",
+        "/api/nodes/replacements/{hash}",
+        "/api/choices/{choiceId}",
+        "/api/composition",
+        "/api/extensions/snapshot",
+        "/api/templates",
+        "/api/packs/{packId}/templates/{templateId}",
+        "/api/packs/{packId}/templates/{templateId}/thumbnail",
+        "/api/packs/{packId}/blueprints/{blueprintId}",
+        "/api/packs/{packId}/icon",
+        "/api/packs/{packId}/locales/{digest}",
+        "/api/packs/{packId}/docs/assets/{digest}",
+        "/api/packs/{packId}/docs/pages/{digest}",
+        "/api/docs",
+        "/packs/{packId}/static/{path:.*}",
+        "/api/projects/{project}",
+        "/api/projects/{project}/needs",
+        "/api/projects/{project}/outputs",
+        "/api/assets/upload-limits",
+        "/api/assets/availability",
+        "/api/assets/catalog",
+        "/api/assets/selections",
+        "/api/assets/{digest}",
+        "/api/assets/{digest}/metadata",
+        "/api/assets/{digest}/thumbnail",
+        "/api/assets/{digest}/preview",
+        "/api/assets/{digest}/video",
+        "/api/assets/{digest}/dependencies",
+        "/api/output-profiles/model",
+        "/api/library",
+        "/api/library/{recordId}",
+        "/api/events",
+        "/api/values",
+        "/api/jobs/{clientId}/{jobId}",
+        "/api/jobs/by-ref/{jobRef}",
+        "/api/jobs/by-ref/{jobRef}/events",
+        "/api/history",
+        "/api/history/{runId}",
+    }
+)
+_TARGET_WRITES = frozenset(
+    {
+        ("POST", "/api/account/sign-in"),
+        ("POST", "/api/account/sign-in/code"),
+        ("POST", "/api/account/sign-out"),
+        ("POST", "/api/auth/ws-ticket"),
+        ("POST", "/api/project-runs"),
+        ("POST", "/api/workflows/check"),
+        ("POST", "/api/projects/{project}/opened"),
+        ("PATCH", "/api/projects/{project}"),
+        ("POST", "/api/assets"),
+        ("POST", "/api/assets/media"),
+        ("POST", "/api/assets/latent"),
+        ("POST", "/api/library"),
+        ("PATCH", "/api/library/{recordId}"),
+        ("DELETE", "/api/library/{recordId}"),
+        ("DELETE", "/api/jobs/{clientId}/{jobId}"),
+        ("DELETE", "/api/jobs/by-ref/{jobRef}"),
+    }
+)
+
+
 def install_auth(
     app: web.Application,
     authenticator: Authenticator | None = None,
@@ -1234,6 +1305,19 @@ def install_auth(
                 return refusal(
                     403, "target-project-unavailable", "The initiating project is unavailable."
                 )
+        if (
+            caller is not None
+            and caller.target_person is not None
+            and (
+                endpoint is None
+                or not (
+                    request.method in {"GET", "HEAD"}
+                    and endpoint.path in _TARGET_READ_PATHS
+                    or (request.method, endpoint.path) in _TARGET_WRITES
+                )
+            )
+        ):
+            return refusal(403, "target-route-unavailable", "Use the initiating project editor.")
         if (
             authenticator is not None
             and raw.kind != "agent"

@@ -10,11 +10,16 @@ import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from dinkster_assets import AssetVault, LibraryStore
+from dinkster_graph import Graph
+from dinkster_library import LibraryClient
 from dinkster_registry import InstallError, Lockfile
-from dinkster_server import PathRedactor, create_app
+from dinkster_server import HistoryStore, PathRedactor, ServerLibrary, create_app
+from dinkster_server.app import STATE_KEY
 from dinkster_server.auth import Principal, StaticBearerAuthenticator
+from dinkster_server.history import record_from_job
+from dinkster_server.projects import add_project_routes
 from dinkster_shared_routes.pack_jobs import TARGET_RESOLVER_KEY, PackJobManager, PackTargetRequest
-from dinkster_store.http_endpoints import Routes, install_routes
 from dinkster_store.machine_authority import (
     CALLER_HEADER,
     SUPERVISOR_KEY_ENV,
@@ -30,7 +35,6 @@ import dinkster.pack_install_api as routes
 from dinkster.compose import ServingComposer
 from dinkster.installer import Installer, lock_local_pack
 from tests.async_scenarios import run_scenario
-from tests.project_routes import add_library_project_routes
 
 
 def test_pack_install_uses_first_ingress_authority_without_replacing_agent_ownership(
@@ -174,15 +178,36 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
     async def scenario() -> None:
         composer = ServingComposer()
         composition = composer.composition
+        helper = LibraryClient(tmp_path / "library")
+        helper.call("references.engine.attach", engine="12" * 16)
+        library = ServerLibrary(AssetVault(tmp_path / "vault"), LibraryStore(helper))
+        history = HistoryStore(helper, accepted_path=tmp_path / "accepted.sqlite")
         app = create_app(
             composition.make_engine,
             composition.schemas,
             allow_origins=["*"],
+            library=library,
+            history=history,
             authenticator=StaticBearerAuthenticator(
                 {
                     "owner": Principal(
                         "owner",
-                        grants={"local": frozenset({"nodes:read", "assets:read", "assets:write"})},
+                        grants={
+                            "local": frozenset(
+                                {
+                                    "nodes:read",
+                                    "assets:read",
+                                    "assets:write",
+                                    "jobs:submit",
+                                    "jobs:read",
+                                    "history:read",
+                                    "settings:read",
+                                    "settings:write",
+                                    "queue:control",
+                                }
+                            )
+                        },
+                        operates=True,
                         issuer="https://identity.test",
                     ),
                     "other": Principal(
@@ -202,24 +227,7 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
             ),
         )
         routes.add_pack_install_routes(app, manager_path=None, redactor=PathRedactor())
-        add_library_project_routes(app, tmp_path / "library", engine_version="0.0.21")
-        edits: list[str] = []
-        probe = Routes("target-probe")
-
-        @probe.post("/api/target-edit", audience={"frontend"}, capability="assets:write")
-        async def edit(request: web.Request) -> web.Response:
-            edits.append("saved")
-            return web.json_response({"saved": True})
-
-        @probe.get("/api/target-events", audience={"frontend"}, capability="nodes:read")
-        async def events(request: web.Request) -> web.WebSocketResponse:
-            socket = web.WebSocketResponse()
-            await socket.prepare(request)
-            async for message in socket:
-                await socket.send_str(message.data)
-            return socket
-
-        install_routes(app, probe)
+        add_project_routes(app, helper, engine_version="0.0.21")
         home = Home(installations=lambda: frozenset({tmp_path}))
         authority.bind_entry(home.machine_authority.public_key)
         try:
@@ -232,12 +240,49 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
                             engine.make_url("/api/projects"), json={"id": project}
                         )
                         assert response.status == 200, await response.text()
+                    response = await setup.post(
+                        engine.make_url("/api/assets"), data=b"shared bytes"
+                    )
+                    assert response.status == 201, await response.text()
+                    digest = (await response.json())["digest"]
+                    records = {}
+                    for project in ("film", "sibling"):
+                        response = await setup.post(
+                            engine.make_url("/api/library"),
+                            json={
+                                "scope": "local",
+                                "project": project,
+                                "digest": digest,
+                                "name": project,
+                                "mediaType": "text/plain",
+                            },
+                        )
+                        assert response.status == 201, await response.text()
+                        records[project] = await response.json()
+                state = app[STATE_KEY]
+                state.queue.pause()
+                jobs = {}
+                for project in ("film", "sibling"):
+                    job = state.queue.submit(
+                        "editor", project, Graph(nodes={}), (), project=project
+                    )
+                    jobs[project] = job
+                    document = record_from_job(
+                        replace(job, state="completed", finished_at=2.0)
+                    ).to_wire()
+                    helper.call(
+                        "history.append",
+                        scope="local",
+                        project=project,
+                        record=dict(document, assetDigests=[]),
+                    )
                 target = create_supervisor_app(
                     EngineLink(state="ready", base_url=str(engine.make_url("")).rstrip("/")),
                     machine_authority=authority,
                 )
                 async with TestServer(target) as managed:
                     home_app = create_home_app(home, frontend=None)
+                    target_project = "film"
 
                     async def resolve(
                         request: web.Request, body: PackTargetRequest
@@ -246,7 +291,7 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
                         caller = replace(
                             body.caller,
                             target_person="owner",
-                            target_project="film",
+                            target_project=target_project,
                             target_issuer="https://identity.test",
                         )
                         return {
@@ -270,16 +315,12 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
                             )
                             response = await client.get(prefix + "/api/nodes", headers=headers)
                             assert response.status == expected, await response.text()
-                        response = await client.post(
-                            prefix + "/api/target-edit", headers={"Authorization": "Bearer reader"}
+                        response = await client.patch(
+                            prefix + "/api/projects/film",
+                            headers={"Authorization": "Bearer reader"},
+                            json={"revision": 1, "patch": {"name": "Forbidden edit"}},
                         )
                         assert response.status == 403, await response.text()
-                        response = await client.post(
-                            prefix + "/api/target-edit", headers={"Authorization": "Bearer owner"}
-                        )
-                        assert response.status == 200, await response.text()
-                        assert await response.json() == {"saved": True}
-                        assert edits == ["saved"]
                         owner_headers = {"Authorization": "Bearer owner"}
                         for project, expected in (("film", 200), ("sibling", 403)):
                             response = await client.patch(
@@ -293,14 +334,114 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
                         )
                         assert response.status == 200, await response.text()
                         assert (await response.json())["project"]["revision"] == 1
+                        response = await client.get(
+                            prefix + "/api/history?scope=local", headers=owner_headers
+                        )
+                        assert response.status == 200, await response.text()
+                        assert [
+                            record["jobRef"] for record in (await response.json())["records"]
+                        ] == [jobs["film"].run_id]
+                        for project, expected in (("film", 200), ("sibling", 404)):
+                            for suffix in (
+                                "/api/jobs/editor/" + project,
+                                "/api/jobs/by-ref/" + jobs[project].run_id,
+                                "/api/history/" + jobs[project].run_id + "?scope=local",
+                            ):
+                                response = await client.get(prefix + suffix, headers=owner_headers)
+                                assert response.status == expected, (suffix, await response.text())
+                        response = await client.get(
+                            prefix
+                            + "/api/values?clientId=editor&jobId=sibling&nodeId=x&outputId=y",
+                            headers=owner_headers,
+                        )
+                        assert response.status == 404, await response.text()
+                        response = await client.get(
+                            prefix + "/api/library?scope=local", headers=owner_headers
+                        )
+                        assert response.status == 200, await response.text()
+                        assert [
+                            record["name"] for record in (await response.json())["records"]
+                        ] == ["film"]
+                        for suffix in (
+                            "/api/library?scope=local&project=sibling",
+                            "/api/library/" + records["sibling"]["id"] + "?scope=local",
+                            "/api/nodes?project=sibling",
+                            "/api/assets/catalog?project=sibling",
+                            "/api/assets/catalog?source=unrecorded",
+                            "/api/projects",
+                            "/api/mounts",
+                        ):
+                            response = await client.get(prefix + suffix, headers=owner_headers)
+                            assert response.status == 403, (suffix, await response.text())
+                        response = await client.patch(
+                            prefix + "/api/library/" + records["sibling"]["id"],
+                            headers=owner_headers,
+                            json={"scope": "local", "revision": 1, "name": "Forbidden"},
+                        )
+                        assert response.status == 403, await response.text()
+                        response = await client.get(
+                            prefix + "/api/assets/" + digest, headers=owner_headers
+                        )
+                        assert response.status == 200, await response.text()
+                        assert await response.read() == b"shared bytes"
+                        response = await client.post(
+                            prefix + "/api/assets",
+                            data=b"film addition",
+                            headers=owner_headers,
+                        )
+                        assert response.status == 201, await response.text()
+                        added_digest = (await response.json())["digest"]
+                        response = await client.post(
+                            prefix + "/api/library",
+                            headers=owner_headers,
+                            json={
+                                "scope": "local",
+                                "project": "film",
+                                "digest": added_digest,
+                                "name": "Addition",
+                                "mediaType": "text/plain",
+                            },
+                        )
+                        assert response.status == 201, await response.text()
+                        response = await client.get(
+                            prefix + "/api/library?scope=local", headers=owner_headers
+                        )
+                        assert {
+                            record["name"] for record in (await response.json())["records"]
+                        } == {"film", "Addition"}
+                        response = await client.get(
+                            prefix + "/api/assets/catalog?project=film", headers=owner_headers
+                        )
+                        assert response.status == 200, await response.text()
+                        response = await client.post(
+                            prefix + "/api/jobs", json={}, headers=owner_headers
+                        )
+                        assert response.status == 403, await response.text()
                         async with client.ws_connect(
-                            prefix + "/api/target-events",
+                            prefix + "/api/events",
                             headers={"Authorization": "Bearer owner"},
+                            autoping=False,
                         ) as socket:
                             for changed in home._on_change:
                                 await changed()
-                            await socket.send_str("target still open")
-                            assert await socket.receive_str(timeout=5) == "target still open"
+                            for project in ("sibling", "film"):
+                                state.hub.publish(
+                                    {"type": "job_state", "jobRef": jobs[project].run_id},
+                                    client_id="editor",
+                                    droppable=False,
+                                )
+                            event = await socket.receive_json(timeout=5)
+                            assert event["jobRef"] == jobs["film"].run_id
+                        target_project = "default"
+                        response = await client.get(
+                            prefix + "/api/assets/catalog?project=default", headers=owner_headers
+                        )
+                        assert response.status == 200, await response.text()
+                        response = await client.get(
+                            prefix + "/api/assets/catalog?source=unrecorded", headers=owner_headers
+                        )
+                        assert response.status == 403, await response.text()
+                        target_project = "film"
                         for path in ("/supervisor/shutdown", "/api/packs/install/apply"):
                             response = await client.post(prefix + path)
                             assert response.status == 404, await response.text()
@@ -320,6 +461,7 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
         finally:
             await home.close()
             await composer.close()
+            helper.close()
 
     run_scenario(scenario())
 
