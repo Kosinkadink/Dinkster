@@ -19,7 +19,9 @@ def test_attention_runtime_resolves_upstream_named_attention() -> None:
 import torch
 from dinkster_workers import attention
 
-assert torch.cuda.device_count() == 0, "CPU attention child must hide CUDA devices"
+assert torch.cuda.device_count() == 0 and not torch.cuda.is_available(), (
+    "CPU attention child must hide CUDA devices"
+)
 runtime = attention.create_attention_runtime()
 assert "sdpa" in runtime.capabilities.available_policies
 selected = runtime.resolve(runtime.route_token)
