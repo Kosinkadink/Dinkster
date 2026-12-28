@@ -294,6 +294,39 @@ def test_crossfade_title_render_preserves_timing_and_frame_count(bound_video):
     assert len(_packets(out.getvalue())) == 10
 
 
+def test_hd_composite_checks_late_overlap_before_yielding(media_assets):
+    from dinkster_values import IMAGE_TYPE
+    from PIL import Image
+
+    publish, factory = media_assets
+    png = io.BytesIO()
+    image = Image.new("RGB", (1920, 1080), "red")
+    image.putpixel((7, 1079), (0, 255, 0))
+    image.save(png, "PNG")
+    doc = make(width=1920, height=1080, rate=1, clips=[clip("still", duration=2)])
+    doc["sources"]["still"] = {
+        "type": IMAGE_TYPE,
+        "asset": publish(png.getvalue(), "a.png").to_wire(),
+    }
+    tracks = doc["timeline"]["tracks"]["children"]
+    set_extension(tracks[0], opacity=0.5)
+    doc = mutate(doc, "add_track", {})
+    tracks = doc["timeline"]["tracks"]["children"]
+    tracks[1]["children"] = [
+        {**clip("still", duration=1), "enabled": False},
+        clip("still", duration=1),
+    ]
+    tracks.extend([tracks[1]] * 18)
+    with pytest.raises(TimelineError, match="active frame budget"):
+        next(iter_timeline_frames(doc, SourceMedia(None), CPUKernels()))
+    time, frame = next(
+        iter_timeline_frames(doc, SourceMedia(factory), CPUKernels(), end=Fraction(1))
+    )
+    assert time == 0
+    np.testing.assert_array_equal(frame[0, 0], [0.5, 0, 0])
+    np.testing.assert_array_equal(frame[-1, 7], [0, 0.5, 0])
+
+
 def test_nested_track_opacity_applies_once_to_composited_group(bound_video):
     value, factory, _ = bound_video
     doc = timeline_for(value)
