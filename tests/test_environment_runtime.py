@@ -490,6 +490,8 @@ def test_managed_environment_identity_survives_restart_and_snapshot_change(tmp_p
             port = free_port()
             try:
                 start_engine(root, snapshot, name, port)
+                with urlopen(f"http://127.0.0.1:{port}/api/cuda", timeout=10) as response:
+                    assert json.load(response) == {"cuda": "-1" if sys.platform == "win32" else ""}
                 with urlopen(f"http://127.0.0.1:{port}/api/environment", timeout=10) as response:
                     reported = json.load(response)
                 if identity is None:

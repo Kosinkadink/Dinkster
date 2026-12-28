@@ -19,6 +19,7 @@ def test_attention_runtime_resolves_upstream_named_attention() -> None:
 import torch
 from dinkster_workers import attention
 
+assert torch.cuda.device_count() == 0, "CPU attention child must hide CUDA devices"
 runtime = attention.create_attention_runtime()
 assert "sdpa" in runtime.capabilities.available_policies
 selected = runtime.resolve(runtime.route_token)
@@ -37,7 +38,11 @@ expected = (
 torch.testing.assert_close(selected(q, k, v, 2), expected)
 """,
         ],
-        env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "DINKSTER_ACCELERATOR": "cpu"},
+        env={
+            **os.environ,
+            "CUDA_VISIBLE_DEVICES": "-1" if os.name == "nt" else "",
+            "DINKSTER_ACCELERATOR": "cpu",
+        },
         capture_output=True,
         text=True,
         timeout=45,

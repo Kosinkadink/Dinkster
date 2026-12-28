@@ -30,7 +30,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     env:
-      CUDA_VISIBLE_DEVICES: ""
+      CUDA_VISIBLE_DEVICES: ${{ runner.os == 'Windows' && '-1' || '' }}
       DINKSTER_ACCELERATOR: cpu
     steps:
       - uses: actions/checkout@v5
@@ -148,7 +148,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     env:
-      CUDA_VISIBLE_DEVICES: ""
+      CUDA_VISIBLE_DEVICES: ${{ runner.os == 'Windows' && '-1' || '' }}
       DINKSTER_ACCELERATOR: cpu
       DINKSTER_HOME: ${{ github.workspace }}/.lock-test-home
       XDG_DATA_HOME: ${{ github.workspace }}/.lock-test-xdg
@@ -240,7 +240,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     env:
-      CUDA_VISIBLE_DEVICES: ""
+      CUDA_VISIBLE_DEVICES: "-1"
       DINKSTER_ACCELERATOR: cpu
     steps:
       - uses: actions/checkout@v5

@@ -235,6 +235,9 @@ jobs:
       matrix:
         # Case-split expensive environment modules without adding jobs.
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    env:
+      CUDA_VISIBLE_DEVICES: "-1"
+      DINKSTER_ACCELERATOR: cpu
     steps:
       - uses: actions/checkout@v5
         with:

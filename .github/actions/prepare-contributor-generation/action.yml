@@ -14,7 +14,11 @@ runs:
       run: |
         arguments=()
         variant=linux-cpu
-        if [ "$RUNNER_OS" = Windows ]; then variant=win-cpu; fi
+        if [ "$RUNNER_OS" = Windows ]; then
+          variant=win-cpu
+          export CUDA_VISIBLE_DEVICES=-1 DINKSTER_ACCELERATOR=cpu
+          printf 'CUDA_VISIBLE_DEVICES=-1\nDINKSTER_ACCELERATOR=cpu\n' >> "$GITHUB_ENV"
+        fi
         if [ -n "$GENERATION_PYTHON" ]; then
           arguments+=(--python "$(uv python find --managed-python "$GENERATION_PYTHON")")
         fi
@@ -29,12 +33,21 @@ runs:
       shell: bash
       run: |
         python scripts/develop.py run -- python - <<'PY'
+        import os
+        import sys
         import tomllib
         from importlib.metadata import version
         from importlib.util import find_spec
         from pathlib import Path
 
+        import torch
         from packaging.requirements import Requirement
+
+        devices = torch.cuda.device_count()
+        print(f"CPU child: {sys.executable}, torch {torch.__version__}, CUDA devices {devices}", flush=True)
+        assert os.environ['CUDA_VISIBLE_DEVICES'] == '-1'
+        assert os.environ['DINKSTER_ACCELERATOR'] == 'cpu'
+        assert devices == 0, 'Windows CPU generation must hide CUDA devices'
 
         project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
         requirements = {
