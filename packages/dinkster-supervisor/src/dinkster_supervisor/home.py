@@ -2678,6 +2678,13 @@ def create_home_app(
             or origins[0] not in {*app[CORS_KEY], f"{request.scheme}://{request.host}"}
         ):
             return web.json_response({"error": "origin-not-allowed"}, status=403)
+        if (
+            os.environ.get("DINKSTER_HOME_RUN_ROOT")
+            and (origins or "Sec-Fetch-Site" in request.headers)
+            and request.path.startswith(("/api/", "/supervisor/"))
+            and request.path != "/api/account/home-setup"
+        ):
+            return web.json_response({"error": "home-setup-only"}, status=403)
         update = home.desktop_update
         if request.method in {"GET", "HEAD", "OPTIONS"} or request.path.startswith(
             "/supervisor/desktop-update/"

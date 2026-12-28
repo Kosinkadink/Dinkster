@@ -714,7 +714,23 @@ async def _proxy_to_engine(
         for name, value in request.headers.items()
         if name.lower() not in _HOP_BY_HOP and name.lower() != "x-dinkster-shutdown-token"
     }
-    if origin is not None:
+    if request.path == "/api/account/home-setup":
+        # Home and the managed supervisor are two separate hops. Preserve the
+        # browser origin so the engine can compare it to the active Home.
+        if (
+            not is_loopback(request)
+            or len(request.headers.getall("Origin", [])) != 1
+            or request.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"
+            or any(k.lower().startswith(("forwarded", "x-forwarded-")) for k in headers)
+            or (
+                origin is not None
+                and request.headers["Origin"] != f"{request.scheme}://{request.host}"
+            )
+        ):
+            return web.json_response({"error": "home-setup-forbidden"}, status=403)
+        if origin is not None and "Sec-Fetch-Site" not in request.headers:
+            headers["Sec-Fetch-Site"] = "same-origin"
+    elif origin is not None:
         headers = {name: value for name, value in headers.items() if name.lower() != "origin"}
         headers["Origin"] = origin
     replayable = request.method in {"GET", "HEAD", "OPTIONS"}

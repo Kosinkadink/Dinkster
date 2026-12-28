@@ -30,16 +30,30 @@ def _check_project(library: LibraryClient, project_id: str, uid: str) -> None:
         raise AccountError("Project changed")
 
 
+def withdraw(root: Path) -> None:
+    for name in ("remote-run.toml", "remote-approval.json", "remote-request.json"):
+        (root / name).unlink(missing_ok=True)
+
+
+def allow_project(root: Path, library: LibraryClient, subject: str, project: str, uid: str) -> None:
+    _check_project(library, project, uid)
+    withdraw(root)
+    atomic_write(
+        root / "remote-run.toml",
+        f'version=1\n[[tokens]]\ntoken="{secrets.token_hex(32)}"\n'
+        f"principalId={json.dumps(subject)}\n[tokens.grants]\n"
+        f'{json.dumps("project:" + uid)}=["assets:read","jobs:read","jobs:submit"]\n',
+        mode=0o600,
+    )
+
+
 def _owner(args: argparse.Namespace, account: AccountSession) -> None:
     root = args.root.resolve(strict=True)
-    acl = root / "remote-run.toml"
     approval = root / "remote-approval.json"
     request = root / "remote-request.json"
     if args.operation == "withdraw-run":
         # The local operator can always stop access, even if Identity is offline.
-        acl.unlink(missing_ok=True)
-        approval.unlink(missing_ok=True)
-        request.unlink(missing_ok=True)
+        withdraw(root)
         print("Home project and workflow approval withdrawn")
         return
     identity = account.authenticated_identity("machines:manage")
@@ -64,15 +78,7 @@ def _owner(args: argparse.Namespace, account: AccountSession) -> None:
         if not args.project or not args.uid:
             raise AccountError("Choose --project and its exact --uid")
         with LibraryClient(Path(library_root(root))) as library:
-            _check_project(library, args.project, args.uid)
-        approval.unlink(missing_ok=True)
-        request.unlink(missing_ok=True)
-        atomic_write(
-            acl,
-            f'version=1\n[[tokens]]\ntoken="{secrets.token_hex(32)}"\n'
-            f"principalId={json.dumps(identity[1])}\n[tokens.grants]\n"
-            f'{json.dumps("project:" + args.uid)}=["assets:read","jobs:read","jobs:submit"]\n',
-        )
+            allow_project(root, library, identity[1], args.project, args.uid)
         print("Project discovery allowed. Refresh the remote picker before approving a run.")
         return
     pending = json.loads(read_text(request))
@@ -194,29 +200,30 @@ def main(argv: list[str] | None = None) -> int:
         identity = account.authenticated_identity("machines:manage")
         if identity is None:
             raise AccountError("Sign in with machine permission before enrolling this Home")
-        record = request_home(
-            running[0] + "/supervisor/remote-enrollment",
-            {
-                "identity": services.identity_base,
-                "subject": identity[1],
-                "name": args.name,
-                "revision": consent["revision"],
-            },
-        )
-        if record is None or "error" in record:
-            raise AccountError("Home enrollment unavailable; inspect remote-access status")
-        result = account.enroll_home(cast("dict[str, str]", record))
-        current = request_home(running[0] + "/supervisor/remote-access")
-        if (
-            not current
-            or not current.get("enabled")
-            or current.get("revision") != consent["revision"]
-        ):
-            raise AccountError(
-                "Home consent changed during enrollment; connection remains disabled"
-            )
+        result = enroll(account, running[0], identity[1], args.name, consent["revision"])
         print(json.dumps(result))
         return 0
     except (ValueError, OSError, LibraryError) as error:
         print(f"remote-access: {error}", file=sys.stderr)
         return 1
+
+
+def enroll(
+    account: AccountSession, url: str, subject: str, name: str, revision: object
+) -> dict[str, object]:
+    record = request_home(
+        url + "/supervisor/remote-enrollment",
+        {
+            "identity": account.services.identity_base,
+            "subject": subject,
+            "name": name,
+            "revision": revision,
+        },
+    )
+    if record is None or "error" in record:
+        raise AccountError("Home enrollment unavailable; inspect remote-access status")
+    result = account.enroll_home(cast("dict[str, str]", record))
+    current = request_home(url + "/supervisor/remote-access")
+    if not current or not current.get("enabled") or current.get("revision") != revision:
+        raise AccountError("Home consent changed during enrollment; connection remains disabled")
+    return result

@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import os
 import threading
 from contextlib import AsyncExitStack
 from dataclasses import replace
@@ -31,15 +32,20 @@ from dinkster_supervisor.environment_stores import (
 from dinkster_supervisor.home import Home, OpenTarget, create_home_app
 from dinkster_supervisor.home_enrollment import EnrollmentBody
 from dinkster_supervisor.routes.home import SELECTED_WORKFLOW
+from dinkster_supervisor.supervisor import EngineLink, create_supervisor_app
 
 from dinkster import remote_home
+from dinkster.account_api import add_account_routes
 from dinkster.development_home_runs import DevelopmentHomeRuns, InstalledHome
 from dinkster.development_home_workflow import (
     DevelopmentWorkflow,
     OwnerSelection,
     read_selected_workflow,
 )
+from dinkster.home_setup import add_home_setup
+from dinkster.installed_home_runs import InstalledRuns
 from dinkster.mounts_api import MountService
+from dinkster.services import resolve_services
 from dinkster.workflow_overview import decode_overview, project_overview
 from tests.async_scenarios import run_scenario
 from tests.platform_support import symlink_or_skip
@@ -100,7 +106,7 @@ def test_installed_binding_ends_on_consent_loss_or_supervisor_shutdown(tmp_path,
                 status["selectionEpoch"],
                 home.target,
                 home.enrollment,
-                lambda _: False,
+                lambda _: None,
             )
             assert installed.ready()
             monkeypatch.setattr(remote_home, "running_status", lambda: ("http://localhost", status))
@@ -131,6 +137,94 @@ def test_installed_binding_ends_on_consent_loss_or_supervisor_shutdown(tmp_path,
             assert not acl.exists()
         await home.close()
         assert not installed.ready()
+
+    run_scenario(scenario())
+
+
+def test_home_setup_session_is_local_separate_and_lost_on_restart(tmp_path, monkeypatch):
+    store, active, _ = _studios(tmp_path, monkeypatch)
+    monkeypatch.setenv("DINKSTER_HOME_RUN_ROOT", str(active))
+    services = resolve_services("qa", identity_base="http://127.0.0.1:1", machine_client_id="qa")
+    subject = "alice"
+
+    def login(self, *, open_browser, sign_in):
+        open_browser("http://127.0.0.1:1/start")
+
+    async def bearer(self, token):
+        return (
+            Principal("alice", {"project:film": frozenset({"jobs:read"})})
+            if token == "relay"
+            else None
+        )
+
+    monkeypatch.setattr(remote_home.AccountSession, "login", login)
+    monkeypatch.setattr(remote_home.AccountSession, "matches_session", lambda *_: True)
+    monkeypatch.setattr(
+        remote_home.AccountSession, "authenticated_identity", lambda *_: ("session", subject)
+    )
+    monkeypatch.setattr(InstalledRuns, "authenticate", bearer)
+
+    async def scenario():
+        nonlocal subject
+        home = Home(installations=lambda: frozenset(installation_roots(store)), stop=lambda _: None)
+        home.target = OpenTarget(active, "main")
+        home.link.state = "ready"
+        await _enroll(home)
+        link = EngineLink(state="ready")
+        async with (
+            TestServer(create_home_app(home, frontend=None)) as listener,
+            TestServer(create_supervisor_app(link, runtime_offline=True)) as supervisor,
+            aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as client,
+        ):
+            home.link.base_url = str(supervisor.make_url("/")).rstrip("/")
+            url = str(listener.make_url("/")).rstrip("/")
+            (tmp_path / "home.json").write_text(json.dumps(dict(url=url, pid=os.getpid())))
+            headers = {"Origin": url}
+            path = url + "/api/account/home-setup"
+
+            async def post(operation, **extra):
+                return await client.post(
+                    path, json={"operation": operation}, headers=headers | extra
+                )
+
+            with LibraryClient(tmp_path / "library") as library:
+                library.call("projects.register", id="film")
+                for restarted in (False, True):
+                    runs = InstalledRuns(active, services.identity_base, library)
+                    app = create_app(make_engine, SCHEMAS, authenticator=runs, runtime_offline=True)
+                    add_account_routes(app, None)
+                    add_home_setup(app, runs, services)
+                    async with TestServer(app) as engine:
+                        link.base_url = str(engine.make_url("/")).rstrip("/")
+                        assert not (await (await post("status")).json())["signedIn"]
+                        assert (await post("projects")).status == 403
+                        if restarted:
+                            assert (await post("withdraw-run")).status == 200
+                            break
+                        assert (await post("sign-in")).status == 200
+                        async with asyncio.timeout(5):
+                            while (await (await post("status")).json())["pending"]:
+                                await asyncio.sleep(0.01)
+                        projects = (await (await post("projects")).json())["projects"]
+                        assert any(p["project"] == "film" for p in projects)
+                        assert (await (await post("status")).json())["signedIn"]
+                        assert (await post("revoke", Authorization="Bearer relay")).status == 403
+                        assert (
+                            await post("projects", Origin="https://elsewhere.example")
+                        ).status == 403
+                        assert (await post("projects", Forwarded="for=127.0.0.1")).status == 403
+                        for other in (
+                            "/api/jobs",
+                            "/api/account",
+                            "/api/projects",
+                            "/supervisor/remote-access",
+                        ):
+                            assert (await client.get(url + other, headers=headers)).status == 403
+                        assert (await client.get(url + "/api/account")).status == 401
+                        subject = "bob"
+                        assert (await post("projects")).status == 403
+                        subject = "alice"
+        await home.close()
 
     run_scenario(scenario())
 

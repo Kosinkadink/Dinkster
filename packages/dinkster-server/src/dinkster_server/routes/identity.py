@@ -608,6 +608,7 @@ HOME_SETUP_KEY: web.AppKey[Callable[[web.Request, HomeSetupBody], Awaitable[web.
     person_only=True,
     capability=None,
     body=HomeSetupBody,
+    strict=True,
 )
 async def home_setup(request: web.Request, *, body: HomeSetupBody) -> web.Response:
     if HOME_SETUP_KEY not in request.app:
