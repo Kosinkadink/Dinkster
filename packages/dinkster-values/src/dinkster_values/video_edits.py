@@ -9,7 +9,7 @@ from fractions import Fraction
 from typing import cast
 
 from .builtin_types import VIDEO_EDIT_TYPE
-from .limits import MEDIA_MAX_BATCH
+from .limits import MEDIA_DEFAULT_WINDOW_BYTES, MEDIA_MAX_BATCH
 from .media_edits import rotate_90_dimensions, validate_flip, validate_resize, validate_rotate_90
 from .registry import TypeRegistry
 
@@ -181,10 +181,22 @@ def frame_window(
         nth = integer(pick.get("nth", 1), "nth", 1)
         indices: Sequence[int] = range(0, length, nth)
         selected_rate = target / nth
+        if target == rate:
+            return (
+                range(start, start + length, nth),
+                selected_rate,
+                Fraction(start) / rate,
+                Fraction(length) / rate,
+            )
+        if len(indices) * 48 > MEDIA_DEFAULT_WINDOW_BYTES:
+            raise ValueError("frame selection index storage exceeds the window budget")
     elif kind in ("evenly-spaced", "random"):
         if set(pick) - ({"kind", "count", "seed"} if kind == "random" else {"kind", "count"}):
             raise ValueError("pick contains unknown fields")
         size = min(integer(pick.get("count", 1), "pick count", 1), length)
+        # Two Python index lists plus the legacy random pick's int64 permutation.
+        if size * 96 + (length * 8 if kind == "random" else 0) > MEDIA_DEFAULT_WINDOW_BYTES:
+            raise ValueError("frame selection index storage exceeds the window budget")
         if kind == "evenly-spaced":
             indices = [
                 round(i * (length - 1) / (size - 1)) if size > 1 else length // 2
@@ -254,18 +266,11 @@ def validate_video_select_range(
             raise ValueError(
                 f"select_range [{start}, {eff_stop}) step {step} produces an empty selection"
             )
-        if selected > MEDIA_MAX_BATCH:
-            raise ValueError(
-                f"select_range output frame count {selected} exceeds MEDIA_MAX_BATCH "
-                f"({MEDIA_MAX_BATCH})"
-            )
     elif stop is not None and start >= stop:
         raise ValueError(
             f"select_range [{start}, {stop}) step {step} produces an empty selection "
             "(start must be less than stop)"
         )
-    if stop is not None and (stop - start + step - 1) // step > MEDIA_MAX_BATCH:
-        raise ValueError(f"select_range output exceeds allowed maximum {MEDIA_MAX_BATCH} frames")
     return {
         "start": start,
         "stop": stop,

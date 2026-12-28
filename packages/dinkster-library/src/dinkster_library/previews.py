@@ -292,7 +292,7 @@ def file_video_rendition(
     emit: Callable[[bytes], None] | None = None,
 ) -> Rendition:
     """Retain browser pictures without executing a graph or changing source bytes."""
-    from dinkster_values import MEDIA_MAX_BATCH, edit_video
+    from dinkster_values import edit_video
     from dinkster_values.media_work import check_media_work
     from dinkster_values.registry import Rendition
     from dinkster_values.video_codec import video_from_source
@@ -318,8 +318,22 @@ def file_video_rendition(
             _verify_file_identity(path, digest, check_media_work)
             return cached
         with _verified_snapshot(path, digest, check_media_work) as source:
-            # Only ordinal sampling needs a count before decoding starts.
-            budget = MEDIA_MAX_BATCH if any("frames" in edit for edit in edits) else 0
+            # A finite ordinal cut only needs its own prefix. For a retimed or
+            # end-relative window, stream packet timing to EOF: a prefix is not EOF.
+            budget: int | None = 0
+            trimmed = False
+            for edit in edits:
+                trimmed |= "trim" in edit
+                if "frames" in edit:
+                    from dinkster_values.video_edits import integer, mapping
+
+                    params = mapping(edit["frames"], "frames")
+                    count = integer(params.get("frame_count", 0), "frame count", 0)
+                    start = integer(params.get("start_frame", 0), "start frame", 0)
+                    budget = (
+                        start + count if count and not trimmed and not params.get("fps") else None
+                    )
+                    break
             value = video_from_source(source, preview_packets=budget)
             for edit in edits:
                 value = edit_video(value, edit)
