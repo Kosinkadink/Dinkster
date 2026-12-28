@@ -814,10 +814,19 @@ def deferred_frame_converter(
     )
 
     scales = deferred_frame_spatial(value)
-    if scales is None:
+    if scales is None and (not browser_preview or "source" not in value):
         return None
     probe = mapping(value["probe"], "probe")
     depth = int(cast(int, probe["bit_depth"]) or 8)
+    if scales is None:
+        # A browser window only cuts time before its final downscale. Keep the
+        # decoder's planes through resizing instead of expanding each frame to RGB.
+        if probe["rotation"] or probe["alpha"] or depth != 8:
+            return None
+        edits = _edits_list(value)
+        if not edits or "scale" not in edits[-1] or any("trim" not in edit for edit in edits[:-1]):
+            return None
+        scales = edits[-1:]
     # Crop chains previously ran entirely in RGB. Keep that pixel contract,
     # including scales before the first crop, rather than scaling YUV first.
     rgb_pipeline = (
