@@ -2136,6 +2136,10 @@ def test_start_status_idempotence_and_stop(
 
             patch.setattr("ssl._create_default_https_context", unavailable_tls)
             assert engine_status(tmp_path) == (row,)
+        with monkeypatch.context() as dedicated:
+            dedicated.setenv("DINKSTER_HOME_RUN_ROOT", str(tmp_path))
+            with pytest.raises(EnvironmentError):
+                start_engine(tmp_path, 1, "main", port, ("0", "GPU-aB12"))
         assert start_engine(tmp_path, 1, "main", port, ("0", "GPU-aB12")) == row
         with pytest.raises(EnvironmentError, match="stop it first"):
             start_engine(tmp_path, 1, "main", free_port())

@@ -88,6 +88,9 @@ def identity():
             observed["requests"].append((self.path, self.headers.get("Authorization")))
             assert not self.headers.get("Cookie")
             assert self.headers.get("Authorization") in {"Bearer oauth-first", "Bearer oauth-next"}
+            if self.path == "/homes" or self.path.startswith("/homes/"):
+                self.reply(observed["remote"](self.path))
+                return
             if observed["redirect"]:
                 self.send_response(302)
                 self.send_header("Location", observed["base"] + "/not-allowed")
@@ -136,6 +139,9 @@ def identity():
             raw = self.rfile.read(int(self.headers["Content-Length"]))
             assert not self.headers.get("Cookie")
             observed["requests"].append((self.path, self.headers.get("Authorization")))
+            if self.path.startswith("/homes/"):
+                self.reply(observed["remote"](self.path, json.loads(raw)), 202)
+                return
             if self.path == "/register":
                 document = json.loads(raw)
                 assert document["scope"] == "openid profile email projects:gateway offline_access"
@@ -455,6 +461,221 @@ def _signed_in(identity: dict, tmp_path: Path) -> AccountSession:
     for thread in callbacks:
         thread.join(timeout=5)
     return session
+
+
+def test_remote_project_choices_follow_live_browser_home_and_uid(identity, tmp_path):
+    session = AccountSession(
+        resolve_services(identity_base=identity["base"], catalog_base=identity["base"]),
+        home=tmp_path,
+    )
+    app = web.Application()
+    install_auth(app)
+    add_account_routes(app, session)
+    endpoint = "/api/account/remote-projects"
+    started, release = threading.Event(), threading.Event()
+    release.set()
+    uid, revision = "original", "read-1"
+    offer = {
+        "handle": "a" * 64,
+        "project": "film",
+        "uid": uid,
+        "record": "b" * 32,
+        "revision": 1,
+        "generation": "private",
+        "format": "root-overview-v1",
+    }
+    enrollments = [PROJECT, "00000000-0000-0000-0000-000000000002"]
+    keys = dict(
+        clientId="312a1234-3333-4222-8222-111111111111",
+        jobId="22222222-3333-4222-8222-111111111111",
+    )
+    graph = {"nodes": {"a": {"nodeType": "test.echo", "inputs": {"text": "chosen"}}}}
+    shared_id = "00000000-0000-4000-8000-000000000003"
+    shared = [
+        dict(
+            id=shared_id,
+            subject="other",
+            ownerHandle="alice",
+            sharedWith="account-id",
+            name="Shared",
+            online=True,
+        )
+    ]
+    outputs: dict[str, dict[str, object]] = {"a": {"out": "chosen"}}
+
+    def remote(path, document=None):
+        if path == "/homes":
+            return {
+                "homes": [
+                    {"id": key, "subject": "account-id", "name": "Studio", "online": True}
+                    for key in enrollments
+                ]
+                + shared
+            }
+        owner = "other" if shared_id in path else "account-id"
+        if path.endswith("/supervisor/status"):
+            return {
+                "readRevision": revision,
+                "inspection": dict(offer, workflowName="Echo") if owner == "other" else offer,
+                "installations": [
+                    {"handle": "a" * 64, "name": "Desk", "selected": True, "root": "/private"}
+                ],
+            }
+        query = parse_qs(urlsplit(path).query)
+        if urlsplit(path).path.endswith("/api/environment"):
+            assert query == {
+                "handle": [offer["handle"]],
+                "project": ["film"],
+                "expectedProjectUid": [uid],
+            }
+            return {
+                "expectedProjectUid": uid,
+                "runDestination": dict(principalId=owner, ownerId=owner, environmentId="env"),
+            }
+        if path.endswith("/api/project-runs"):
+            assert document is not None
+            assert document["handle"] == offer["runHandle"]
+            assert document["record"] == offer["record"] and document["revision"] == 1
+            assert not {"graph", "targets"}.intersection(document)
+            return dict(keys, state="queued", private="hidden", outputs=outputs)
+        if "/api/jobs/" in path:
+            assert query == {"handle": [offer["runHandle"]]}
+            return dict(keys, state="completed", outputs=outputs)
+        assert urlsplit(path).path == f"/homes/{PROJECT}/api/projects"
+        assert query["handle"] == ["a" * 64]
+        started.set()
+        assert release.wait(10)
+        if "cursor" not in query:
+            return {"items": [{"id": "art", "uid": "first", "name": "Art"}], "cursor": "art"}
+        assert query["cursor"] == ["art"]
+        return {
+            "items": [{"id": "film", "uid": uid, "name": "Film", "extensions": ["private"]}],
+            "cursor": None,
+        }
+
+    identity["remote"] = remote
+
+    async def scenario():
+        nonlocal uid, revision
+        async with TestClient(TestServer(app)) as client:
+
+            async def request(operation, **fields):
+                return await client.post(endpoint, json={"operation": operation, **fields})
+
+            async def login():
+                response = await client.post("/api/account/sign-in", json={})
+                opener, threads = browser(identity)
+                opener((await response.json())["authorizationUrl"])
+                await asyncio.to_thread(threads[0].join, 5)
+                async with asyncio.timeout(5):
+                    while not (await (await client.get("/api/account")).json())["signedIn"]:
+                        await asyncio.sleep(0.01)
+
+            assert (await request("listHomes")).status == 403
+            await login()
+            homes = (await (await request("listHomes")).json())["homes"]
+            first, second = (home["handle"] for home in homes)
+            assert first != second and PROJECT not in str(homes) and "/private" not in str(homes)
+            assert homes[0]["inspectionProject"] == "film" and offer["record"] not in str(homes)
+            assert await (await request("checkInspection", handle=first)).json() == {
+                "current": True
+            }
+            assert await (await request("listDestinations")).json() == {"items": []}
+            from dinkster_assets import digest_bytes
+
+            offer.update(
+                runHandle="d" * 64,
+                projectName="Film",
+                runFingerprint=digest_bytes(json.dumps([graph, ["a"]], sort_keys=True).encode()),
+            )
+            destination = (await (await request("listDestinations")).json())["items"][0]
+            assert destination["handle"] not in (first, offer["runHandle"])
+            run = dict(keys, handle=destination["handle"], id="film", uid=uid)
+            assert (await request("submit", **run, graph=graph, targets=["b"])).status == 409
+            assert (
+                await request("submit", **run, graph={"nodes": {}}, targets=["a"])
+            ).status == 409
+            assert (
+                await request("submit", **dict(run, uid="stale"), graph=graph, targets=["a"])
+            ).status == 409
+            assert await (
+                await request("submit", **run, graph=graph, targets=["a"])
+            ).json() == dict(keys, state="queued")
+            assert await (await request("lookup", **run)).json() == dict(
+                keys, state="completed", outputs=outputs
+            )
+            for invalid in ("x" * 7168, {"path": "/private"}):
+                outputs["a"]["out"] = invalid
+                assert await (await request("lookup", **run)).json() == dict(
+                    keys, state="completed"
+                )
+            outputs["a"]["out"] = "chosen"
+            guest = (await (await request("listDestinations")).json())["items"][-1]
+            assert guest["homeLabel"] == "Shared"
+            assert guest["saved"] == dict(
+                name="Echo", owner="@alice", record=offer["record"], revision=1
+            )
+            job = dict(run, handle=guest["handle"])
+            assert (await request("listProjects", handle=guest["handle"])).status == 409
+            assert (await request("submit", **job, graph=graph, targets=["a"])).status == 409
+            assert await (await request("submit", **job)).json() == dict(keys, state="queued")
+            assert await (await request("lookup", **job)).json() == dict(
+                keys, state="completed", outputs=outputs
+            )
+            shared.clear()
+            assert (await request("lookup", **job)).status == 409
+            del offer["runHandle"]
+            assert (await request("lookup", **run)).status == 409
+            first = (await (await request("listHomes")).json())["homes"][0]["handle"]
+            del offer["format"]
+            assert (await request("inspectWorkflow", handle=first)).status == 409
+            offer["format"] = "root-overview-v1"
+            homes = (await (await request("listHomes")).json())["homes"]
+            first, second = (home["handle"] for home in homes)
+            for change in ({"revision": 2}, {"record": "c" * 32}, {"generation": "reselected"}):
+                offer.update(change)
+                assert (await request("checkInspection", handle=second)).status == 409
+                assert (await request("inspectWorkflow", handle=first)).status == 409
+                homes = (await (await request("listHomes")).json())["homes"]
+                assert first != homes[0]["handle"]
+                first, second = (home["handle"] for home in homes)
+            page = await (await request("listProjects", handle=first)).json()
+            cursor = page["cursor"]
+            assert cursor and cursor != "art"
+            assert (await request("listProjects", handle=second, cursor=cursor)).status == 409
+            page = await (await request("listProjects", handle=first, cursor=cursor)).json()
+            assert page == {"items": [{"id": "film", "uid": uid, "name": "Film"}], "cursor": None}
+            selection = {"handle": first, "id": "film", "uid": uid}
+            assert await (await request("openOriginal", **selection)).json() == {
+                "status": "unavailable"
+            }
+            uid = "replacement"
+            assert (await request("openOriginal", **selection)).status == 409
+            for change in ("grant", "home", "sign-out"):
+                started.clear()
+                release.clear()
+                pending = asyncio.create_task(request("listProjects", handle=first))
+                try:
+                    assert await asyncio.to_thread(started.wait, 5)
+                    if change == "grant":
+                        revision = "read-2"
+                    elif change == "home":
+                        enrollments.remove(PROJECT)
+                        remaining = (await (await request("listHomes")).json())["homes"]
+                        assert len(remaining) == 1
+                        enrollments.insert(0, PROJECT)
+                    else:
+                        assert (await client.post("/api/account/sign-out", json={})).status == 200
+                finally:
+                    release.set()
+                assert (await pending).status in {403, 409}
+                if change == "sign-out":
+                    await login()
+                assert (await request("listProjects", handle=first)).status == 409
+                first = (await (await request("listHomes")).json())["homes"][0]["handle"]
+                assert (await request("listProjects", handle=first, cursor=cursor)).status == 409
+
+    run_scenario(scenario())
 
 
 def test_sign_out_revokes_the_session_at_identity(identity, tmp_path):
