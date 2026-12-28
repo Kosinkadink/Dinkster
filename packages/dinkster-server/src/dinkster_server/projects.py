@@ -17,6 +17,7 @@ from dinkster_library import AsyncLibraryClient, LibraryClient, LibraryError
 from dinkster_shared_routes.projects import PROJECT_CALL_KEY
 from dinkster_shared_routes.projects import routes as project_routes
 from dinkster_store.http_endpoints import EndpointError, install_routes
+from dinkster_store.machine_authority import CALLER_KEY
 from dinkster_store.run_selection import selection_current
 
 PROJECTS_KEY: web.AppKey[AsyncLibraryClient] = web.AppKey("library_helper", AsyncLibraryClient)
@@ -149,6 +150,11 @@ def guard_run(
 async def validate_project(
     request: web.Request, project: object, *, expected: object = None
 ) -> str | None:
+    caller = request.get(CALLER_KEY)
+    if caller is not None and caller.target_person is not None and project != caller.target_project:
+        raise EndpointError(
+            403, "target-project-unavailable", "Use the initiating project on this target."
+        )
     # The process and its queue keep the same managed identity for their lifetime.
     if expected is not None:
         active = request.app.get(ACTIVE_ENVIRONMENT_KEY)
@@ -334,6 +340,9 @@ async def call_project(
 
     client = request.app[PROJECTS_KEY]
     identifier = cast(str, arguments.get("id"))
+    caller = request.get(CALLER_KEY)
+    if caller is not None and caller.target_person is not None:
+        await validate_project(request, arguments.get("project", identifier))
     if operation == "projects.needs":
         return await project_needs(request, identifier)
     if operation == "projects.removal":

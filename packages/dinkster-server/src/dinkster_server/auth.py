@@ -1218,7 +1218,8 @@ def install_auth(
             if not caller.local:
                 return refusal(403, "local-operator-required", "Local target access is required.")
             if (
-                not raw.is_person
+                raw is LOCAL_PRINCIPAL
+                or not raw.is_person
                 or raw.principal_id != caller.target_person
                 or (caller.target_issuer is not None and raw.issuer != caller.target_issuer)
             ):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -14,7 +15,13 @@ from dinkster_server import PathRedactor, create_app
 from dinkster_server.auth import Principal, StaticBearerAuthenticator
 from dinkster_shared_routes.pack_jobs import TARGET_RESOLVER_KEY, PackJobManager, PackTargetRequest
 from dinkster_store.http_endpoints import Routes, install_routes
-from dinkster_store.machine_authority import CALLER_HEADER, SUPERVISOR_KEY_ENV, MachineAuthority
+from dinkster_store.machine_authority import (
+    CALLER_HEADER,
+    SUPERVISOR_KEY_ENV,
+    MachineAuthority,
+    MachineCaller,
+    credential_verifier,
+)
 from dinkster_supervisor import EngineLink, create_supervisor_app
 from dinkster_supervisor.environment_state import write_document
 from dinkster_supervisor.home import Home, OpenTarget, create_home_app
@@ -23,6 +30,7 @@ import dinkster.pack_install_api as routes
 from dinkster.compose import ServingComposer
 from dinkster.installer import Installer, lock_local_pack
 from tests.async_scenarios import run_scenario
+from tests.project_routes import add_library_project_routes
 
 
 def test_pack_install_uses_first_ingress_authority_without_replacing_agent_ownership(
@@ -174,7 +182,7 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
                 {
                     "owner": Principal(
                         "owner",
-                        grants={"local": frozenset({"nodes:read", "assets:write"})},
+                        grants={"local": frozenset({"nodes:read", "assets:read", "assets:write"})},
                         issuer="https://identity.test",
                     ),
                     "other": Principal(
@@ -194,6 +202,7 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
             ),
         )
         routes.add_pack_install_routes(app, manager_path=None, redactor=PathRedactor())
+        add_library_project_routes(app, tmp_path / "library", engine_version="0.0.21")
         edits: list[str] = []
         probe = Routes("target-probe")
 
@@ -215,6 +224,14 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
         authority.bind_entry(home.machine_authority.public_key)
         try:
             async with TestServer(app) as engine:
+                async with aiohttp.ClientSession(
+                    headers={"Authorization": "Bearer owner"}
+                ) as setup:
+                    for project in ("film", "sibling"):
+                        response = await setup.post(
+                            engine.make_url("/api/projects"), json={"id": project}
+                        )
+                        assert response.status == 200, await response.text()
                 target = create_supervisor_app(
                     EngineLink(state="ready", base_url=str(engine.make_url("")).rstrip("/")),
                     machine_authority=authority,
@@ -263,6 +280,19 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
                         assert response.status == 200, await response.text()
                         assert await response.json() == {"saved": True}
                         assert edits == ["saved"]
+                        owner_headers = {"Authorization": "Bearer owner"}
+                        for project, expected in (("film", 200), ("sibling", 403)):
+                            response = await client.patch(
+                                prefix + "/api/projects/" + project,
+                                headers=owner_headers,
+                                json={"revision": 1, "patch": {"name": "Edited project"}},
+                            )
+                            assert response.status == expected, await response.text()
+                        response = await client.session.get(
+                            engine.make_url("/api/projects/sibling"), headers=owner_headers
+                        )
+                        assert response.status == 200, await response.text()
+                        assert (await response.json())["project"]["revision"] == 1
                         async with client.ws_connect(
                             prefix + "/api/target-events",
                             headers={"Authorization": "Bearer owner"},
@@ -289,6 +319,38 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
                         assert response.status == 503
         finally:
             await home.close()
+            await composer.close()
+
+    run_scenario(scenario())
+
+
+def test_installed_target_does_not_authenticate_as_unsigned_local_operator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    authority = MachineAuthority()
+    monkeypatch.setenv(SUPERVISOR_KEY_ENV, authority.public_key)
+
+    async def scenario() -> None:
+        composer = ServingComposer()
+        composition = composer.composition
+        app = create_app(composition.make_engine, composition.schemas)
+        routes.add_pack_install_routes(app, manager_path=None, redactor=PathRedactor())
+        try:
+            async with TestClient(TestServer(app)) as client:
+                response = await client.get("/api/nodes")
+                assert response.status == 200, await response.text()
+                caller = MachineCaller(
+                    True, time.time() + 30, target_person="local", target_project="film"
+                )
+                response = await client.get(
+                    "/api/nodes",
+                    headers=authority.forward_context(
+                        caller, "GET", "/api/nodes", credential_verifier(None)
+                    ),
+                )
+                assert response.status == 401, await response.text()
+                assert (await response.json())["error"] == "target-sign-in-required"
+        finally:
             await composer.close()
 
     run_scenario(scenario())
