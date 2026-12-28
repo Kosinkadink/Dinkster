@@ -581,6 +581,40 @@ ACCOUNT_KEY: web.AppKey[AccountControls] = web.AppKey("account_controls")
 account_routes = Routes("identity", error_headers={**_HEADERS, "Referrer-Policy": "no-referrer"})
 
 
+@dataclass(frozen=True)
+class HomeSetupBody:
+    operation: str
+    name: str | None = None
+    project: str | None = None
+    uid: str | None = None
+    record: str | None = None
+    revision: int | None = None
+    challenge: str | None = None
+    outputId: str | None = None
+    targets: list[str] | None = None
+    team: str | None = None
+    email: str | None = None
+    shareId: str | None = None
+
+
+HOME_SETUP_KEY: web.AppKey[Callable[[web.Request, HomeSetupBody], Awaitable[web.Response]]] = (
+    web.AppKey("home_setup")
+)
+
+
+@account_routes.post(
+    "/api/account/home-setup",
+    audience={"frontend"},
+    person_only=True,
+    capability=None,
+    body=HomeSetupBody,
+)
+async def home_setup(request: web.Request, *, body: HomeSetupBody) -> web.Response:
+    if HOME_SETUP_KEY not in request.app:
+        raise EndpointError(403, "home-setup-unavailable", "Open the dedicated QA Home.")
+    return await request.app[HOME_SETUP_KEY](request, body)
+
+
 @account_routes.get(
     "/api/account", audience={"frontend"}, capability="settings:read", operator=True
 )

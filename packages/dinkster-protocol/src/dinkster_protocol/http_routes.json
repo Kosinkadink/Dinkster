@@ -1970,6 +1970,22 @@
     {
       "listener": "engine",
       "area": "identity",
+      "name": "homeSetup",
+      "method": "POST",
+      "path": "/api/account/home-setup",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "identity",
       "name": "linkAccountProject",
       "method": "PUT",
       "path": "/api/account/projects/{project}",
