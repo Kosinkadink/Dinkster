@@ -116,8 +116,8 @@ class RenderBody:
 
 @dataclass(frozen=True)
 class AccessBody:
-    scope: str
     digests: list[str]
+    scope: str | None = field(default=None, metadata={"reject_null": True})
 
     def __post_init__(self) -> None:
         if len(self.digests) > 256 or len(set(self.digests)) != len(self.digests):

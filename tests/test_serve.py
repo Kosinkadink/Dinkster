@@ -2346,6 +2346,7 @@ def test_serve_reports_process_local_services(
             gateway = "http://127.0.0.1:9" if expected == "custom" else hosted.gateway_base
             assert services == {
                 "name": expected,
+                "environment": hosted.environment,
                 "identityBase": hosted.identity_base,
                 "gatewayBase": gateway,
             }
@@ -3727,11 +3728,11 @@ def test_serve_refuses_session_writes_outside_number_limits(tmp_path: Path) -> N
         stop_logged_serve(process, log, pending_error)
 
 
-@pytest.mark.parametrize("external", [True, False])
+@pytest.mark.parametrize("authority", ["external", "native", "partner"])
 @pytest.mark.parametrize("source", ["defaults", "generation"])
 def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credentials(
     tmp_path: Path,
-    external: bool,
+    authority: str,
     source: str,
     published_library: Path,
     request: pytest.FixtureRequest,
@@ -3751,6 +3752,8 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
     from dinkster.account import AccountSession
     from dinkster.services import resolve_services
 
+    external = authority == "external"
+    partner = authority == "partner"
     credentials = tmp_path / "credentials"
     credentials.mkdir()
     install = tmp_path / "install"
@@ -3799,7 +3802,7 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
         )
         helper.call("projects.register", id="unlinked")
     account = AccountSession(
-        resolve_services(identity_base=endpoint, catalog_base=endpoint),
+        resolve_services("qa", identity_base=endpoint, catalog_base=endpoint),
         home=credentials,
         install_root=install,
     )
@@ -3844,20 +3847,24 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
         "body=(Output('report', TypeExpr.concrete(CORE_STRING)),))\n"
         "    @classmethod\n"
         "    async def execute(cls):\n"
+        f"        private = any(Path(p).exists() for p in "
+        f"{[str(neighbor), str(account.state_path), str(account.token_path), str(token)]!r})\n"
         "        if directory := os.environ.get('DINKSTER_REMOTE_RUN_TOKEN_DIRECTORY'):\n"
         "            run = current_execution_context().job_ref\n"
         "            token = Path(directory) / hashlib.sha256(run.encode()).hexdigest()\n"
         "            assert 'DINKSTER_REMOTE_AUTH_TOKEN_FILE' not in os.environ\n"
-        "        else:\n"
+        "        elif 'DINKSTER_REMOTE_AUTH_TOKEN_FILE' in os.environ:\n"
         "            token = Path(os.environ['DINKSTER_REMOTE_AUTH_TOKEN_FILE'])\n"
+        "        else:\n"
+        "            return cls.outputs(report=json.dumps(['<partner>', private, os.getpid(), "
+        "os.environ.get('DINKSTER_REMOTE_PARTNER_MODE'), "
+        "os.environ.get('DINKSTER_REMOTE_FAKE_OUTCOME')]))\n"
         "        bearer = token.read_text() if token.exists() else '<missing>'\n"
         "        if bearer == 'refresh-pending':\n"
         "            async with asyncio.timeout(45):\n"
         "                while bearer == 'refresh-pending':\n"
         "                    await asyncio.sleep(0.05)\n"
         "                    bearer = token.read_text() if token.exists() else '<missing>'\n"
-        f"        private = any(Path(p).exists() for p in "
-        f"{[str(neighbor), str(account.state_path), str(account.token_path), str(token)]!r})\n"
         "        return cls.outputs(report=json.dumps([bearer, private, os.getpid(), "
         "os.environ.get('DINKSTER_REMOTE_PARTNER_MODE'), "
         "os.environ.get('DINKSTER_REMOTE_FAKE_OUTCOME')]))\n"
@@ -3874,8 +3881,32 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
         "from dinkster.compose import PackSpec\n"
         "serve.default_pack_ids = lambda: ('dinkster-nodes-remote',)\n"
         f"serve.default_pack_spec = lambda _: PackSpec(Path({str(manifest)!r}), "
-        f"env={environment!r})\nserve.main()\n"
+        f"env={environment!r})\n"
     )
+    if partner:
+        bootstrap += (
+            "from dinkster.account import AccountSession\n"
+            "from dinkster.partner_run import PartnerRuns\n"
+            "from dinkster.services import resolve_services\n"
+            "async def refused(*args):\n    raise AssertionError('unexpected consent')\n"
+            "def native(*args, **kwargs):\n    raise AssertionError('native run authority')\n"
+            "AccountSession.prepare_run = native\nAccountSession.finish_run = native\n"
+            "AccountSession.refresh_runs = native\n"
+            "original = serve._serve\n"
+            "manager = PartnerRuns(resolve_services(), refused)\n"
+            "def selected(*args, **kwargs):\n"
+            "    return original(*args, **kwargs, partner_runs=manager)\n"
+            "serve._serve = selected\n"
+            "original_account = serve.add_account_routes\n"
+            "def account_routes(app, account):\n"
+            "    assert account is not None\n"
+            "    assert manager.services.environment == 'qa'\n"
+            "    assert manager.services.partner_mode == 'fake'\n"
+            "    assert not account.run_token_directory.exists()\n"
+            "    original_account(app, account)\n"
+            "serve.add_account_routes = account_routes\n"
+        )
+    bootstrap += "serve.main()\n"
     extra: tuple[str, ...] = ()
     if source == "generation":
         import shutil
@@ -3930,8 +3961,13 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
             *serve_command(port)[3:],
             "--library-root",
             str(published_library),
+            "--services",
+            "qa",
+            "--remote-partner-mode",
+            "fake",
             *extra,
             "--sandbox-packs",
+            *(["--watch-packs"] if partner and source == "defaults" else []),
             *(["--remote-auth-token-file", str(token)] if external else []),
             "--account-root",
             str(install),
@@ -3945,9 +3981,10 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
             **os.environ,
             "HOME": str(tmp_path),
             "DINKSTER_HOME": str(credentials),
-            "DINKSTER_REMOTE_PARTNER_MODE": "fake",
+            "DINKSTER_REMOTE_PARTNER_MODE": "real",
             "DINKSTER_REMOTE_FAKE_OUTCOME": "slow",
             "DINKSTER_REMOTE_RUN_TOKEN_DIRECTORY": str(neighbor.parent),
+            **({"DINKSTER_REMOTE_AUTH_TOKEN_FILE": str(token)} if partner else {}),
         },
     )
 
@@ -3984,6 +4021,19 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
                 assert isinstance(value, str)
                 return json.loads(value)
 
+            if partner:
+                first = await read()
+                assert first[:2] == ["<partner>", False]
+                assert first[3:] == ["fake", "slow"]
+                if source == "defaults":
+                    async with session.post(
+                        base + "/api/packs/dinkster-nodes-remote/reload"
+                    ) as response:
+                        assert response.status == 200, await response.text()
+                    second = await read()
+                    assert second[:2] == first[:2] and second[3:] == first[3:]
+                assert not account.run_token_directory.exists()
+                return
             if not external:
                 assert (await read("unlinked"))[:2] == ["<missing>", False]
                 assert not list(account.run_token_directory.iterdir())

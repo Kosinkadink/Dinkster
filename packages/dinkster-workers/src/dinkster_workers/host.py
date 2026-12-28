@@ -104,6 +104,7 @@ from dinkster_protocol.pack_surfaces import (
     PackRoute,
     pack_surfaces_to_wire,
 )
+from dinkster_protocol.partner_operations import PARTNER_OPERATIONS_VERSION
 from dinkster_schema import (
     Node,
     NodeSchema,
@@ -1363,6 +1364,7 @@ async def serve_connection(
         "residentTypes": list(worker.resident_types),
         "lazyStatus": True,
         "imageStorageFloat16": True,
+        "partnerOperations": PARTNER_OPERATIONS_VERSION,
         **({"softHandles": True} if use_soft_handles else {}),
         # This process lifetime's identity: the same token resident codecs
         # stamp as RESOURCE_OWNER_META_KEY on the envelopes they produce, so
@@ -1817,6 +1819,13 @@ async def serve_connection(
             )
             run_contexts[invocation_id] = run_context
             invocation = replace(invocation, run_control=run_context)
+            if "partnerOperations" in header:
+                if (
+                    type(header["partnerOperations"]) is not int
+                    or header["partnerOperations"] != PARTNER_OPERATIONS_VERSION
+                ):
+                    raise BoundaryError("Unsupported partner operation version")
+                invocation = replace(invocation, partner_operation=run_context.partner_operation)
             started = time.perf_counter()
             with (
                 use_conversion_reservations(reserve_conversion),

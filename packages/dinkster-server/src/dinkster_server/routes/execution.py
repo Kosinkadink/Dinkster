@@ -22,14 +22,66 @@ from ..execution_journal import EXECUTION_JOURNAL_KEY
 from ..history import HISTORY_KEY
 from ..paging import decode_cursor, encode_cursor
 from ..queue import Job
+from ..run_consent import RUN_CONSENT_KEY
 
 routes = Routes("execution")
 history_routes = Routes("execution")
 journal_routes = Routes("execution")
 plan_routes = Routes("execution")
+run_consent_routes = Routes("execution", error_headers={"Cache-Control": "no-store"})
 PLAN_WORKFLOW_KEY: web.AppKey[Callable[[web.Request, object], Awaitable[web.Response]]] = (
     web.AppKey("plan_workflow")
 )
+
+
+@dataclass(frozen=True)
+class LoginProject:
+    project: str
+
+
+@dataclass(frozen=True)
+class LoginCode:
+    code: str
+
+
+@run_consent_routes.get(
+    "/run-consent/login", audience={"operator"}, capability=None, query=LoginProject
+)
+async def browser_login_page(request: web.Request, *, query: LoginProject) -> web.Response:
+    return await request.app[RUN_CONSENT_KEY].login_page(request, query.project)
+
+
+@run_consent_routes.post(
+    "/api/run-consent/login/start", audience={"operator"}, capability=None, body=LoginProject
+)
+async def login_browser(request: web.Request, *, body: LoginProject) -> web.Response:
+    return await request.app[RUN_CONSENT_KEY].login_start(request, body.project)
+
+
+@run_consent_routes.post(
+    "/api/run-consent/login/finish", audience={"operator"}, capability=None, body=LoginCode
+)
+async def finish_browser_login(request: web.Request, *, body: LoginCode) -> web.Response:
+    return await request.app[RUN_CONSENT_KEY].login_finish(request, body.code)
+
+
+@run_consent_routes.post(
+    "/api/run-consent/browser", audience={"frontend"}, capability="jobs:submit"
+)
+async def run_browser(request: web.Request) -> web.Response:
+    return await request.app[RUN_CONSENT_KEY].browser(request)
+
+
+@dataclass(frozen=True)
+class RunChallenge:
+    challenge: str
+
+
+@run_consent_routes.post(
+    "/api/run-consent/confirm", audience={"frontend"}, capability="jobs:submit", body=RunChallenge
+)
+async def confirm_run(request: web.Request, *, body: RunChallenge) -> web.Response:
+    return await request.app[RUN_CONSENT_KEY].confirm(request, body.challenge)
 
 
 @plan_routes.post(
@@ -163,9 +215,14 @@ async def job(request: web.Request, *, params: JobParams) -> web.Response:
     return _job_response(request.app[STATE_KEY], _job(request, params))
 
 
-def _cancel(request: web.Request, job: Job) -> web.Response:
+async def _cancel(request: web.Request, job: Job) -> web.Response:
     if not principal_for(request).allows_in(job.scope, "jobs:cancel"):
         raise EndpointError(404, "unknown-job", "no such job")
+    if "X-Dinkster-Run-Tab" in request.headers:
+        consent = request.app.get(RUN_CONSENT_KEY)
+        if consent is None:
+            raise EndpointError(409, "run-consent-unavailable", "Run consent is unavailable.")
+        await consent.cancel_if_unapproved(request, job)
     state = request.app[STATE_KEY]
     cancelled = state.queue.cancel(job.key.client_id, job.key.job_id)
     assert cancelled is job
@@ -179,7 +236,7 @@ def _cancel(request: web.Request, job: Job) -> web.Response:
     params=JobRefParams,
 )
 async def cancel_by_ref(request: web.Request, *, params: JobRefParams) -> web.Response:
-    return _cancel(request, _job(request, params))
+    return await _cancel(request, _job(request, params))
 
 
 @routes.delete(
@@ -189,7 +246,7 @@ async def cancel_by_ref(request: web.Request, *, params: JobRefParams) -> web.Re
     params=JobParams,
 )
 async def cancel(request: web.Request, *, params: JobParams) -> web.Response:
-    return _cancel(request, _job(request, params))
+    return await _cancel(request, _job(request, params))
 
 
 @dataclass(frozen=True)

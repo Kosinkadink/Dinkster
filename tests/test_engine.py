@@ -1262,6 +1262,110 @@ def save_graph() -> Graph:
     )
 
 
+@pytest.mark.parametrize(
+    "node_type",
+    [
+        "dinkster.remote.nanobanana3.image",
+        "dinkster.remote.kling45.video",
+        "dinkster.remote.seedance26.video",
+        "dinkster.remote.nanobanana.image",
+        "test.side_effect",
+    ],
+)
+def test_generation_reuses_only_live_successful_same_context_outputs(node_type: str) -> None:
+    class Source(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            text = TypeExpr.concrete(CORE_STRING)
+            return NodeSchema(
+                "test.generation-source", body=(Input("value", text), Output("value", text))
+            )
+
+        @classmethod
+        def execute(cls, *, value: str) -> Mapping[str, object]:
+            return cls.outputs(value=value)
+
+    class Generate(Node):
+        calls = 0
+
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            text = TypeExpr.concrete(CORE_STRING)
+            return NodeSchema(
+                node_type, body=(Input("prompt", text), Output("value", text)), idempotent=False
+            )
+
+        @classmethod
+        def execute(cls, *, prompt: str) -> Mapping[str, object]:
+            cls.calls += 1
+            return cls.outputs(value=f"{prompt}:{cls.calls}")
+
+    async def scenario() -> None:
+        from dinkster_workers import InProcessWorker
+
+        registry = TypeRegistry()
+        register_core_types(registry)
+        worker = InProcessWorker(build_node_types((Source, Generate)), registry)
+        runtime = ExecutionRuntime(
+            worker=worker, partner_generation_scope="session/account/project"
+        )
+        engine = Engine(
+            schemas=build_schemas((Source, Generate)),
+            registry=registry,
+            worker=worker,
+            cache=MemoryLRUCache(),
+        )
+
+        async def run(
+            prompt: str = "a",
+            *,
+            every_run: bool = False,
+            node_id: str = "generate",
+            attempt: int = 1,
+        ) -> str:
+            graph = Graph(
+                {
+                    "source": GraphNode(Source.schema().node_type, {"value": prompt}),
+                    node_id: GraphNode(
+                        node_type,
+                        {"prompt": Link("source", "value")},
+                        generate_policy="everyRun" if every_run else None,
+                    ),
+                }
+            )
+            result = await engine.run(graph, [node_id], execution=runtime, attempt_id=attempt)
+            return cast(str, result.outputs[node_id]["value"].resolve())
+
+        assert await run() == "a:1"
+        if node_type in {"dinkster.remote.nanobanana.image", "test.side_effect"}:
+            assert await run() == "a:2"
+            return
+        assert await run() == "a:1"
+        assert await run(every_run=True) == "a:2"
+        assert await run(every_run=True) == "a:3"
+        assert await run() == "a:3"
+        assert await run("b") == "b:4"
+        assert await run() == "a:5"
+        assert await run(node_id="other") == "a:6"
+        runtime = replace(runtime, partner_generation_scope="session/other-account/project")
+        assert await run() == "a:7"
+        runtime = replace(runtime, partner_generation_scope="session/account/other-project")
+        assert await run() == "a:8"
+        runtime = replace(runtime, cache_hit_valid=lambda _outputs: False)
+        assert await run() == "a:9"
+        runtime = replace(runtime, cache_hit_valid=None)
+        assert await run() == "a:9"
+        fresh = await asyncio.gather(run(every_run=True), run(every_run=True))
+        assert set(fresh) == {"a:10", "a:11"}
+        assert await run(attempt=2) == "a:12"
+        assert await run(attempt=3) == "a:13"
+        runtime = replace(runtime, partner_generation_scope=None)
+        assert await run() == "a:14"
+        assert await run() == "a:15"
+
+    run_scenario(scenario())
+
+
 def test_non_idempotent_never_cached(tmp_path, monkeypatch) -> None:
     root = grant_save_mount(tmp_path, monkeypatch)
 
