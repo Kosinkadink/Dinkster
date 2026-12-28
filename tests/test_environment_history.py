@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
@@ -1994,16 +1995,147 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
                     root, "packs-plan", "healthy@1.0.0", "--output", str(review), *project_arguments
                 )
                 assert code == 0, planned
-            code, result = _run(
+            code, refused = _run(
                 root,
                 "packs-apply",
                 "--input",
                 str(review),
                 "--approval",
                 planned["approval"],
+                "--progress",
+                str(progress),
                 *scope_arguments,
-                timeout=120,
             )
+            assert code == 1 and refused["status"] == "cancelled", refused
+            assert not (review / "consumed").exists()
+            assert (root / "current").read_text().strip() == "2"
+            progress.with_name(progress.name + ".cancel").unlink()
+            if pack_route == "supervisor" and notice_kind == "pack":
+                from dinkster_supervisor import environment, environment_pack_install
+
+                checks = 0
+                observe = environment_pack_install.preparation_progress
+
+                def cancel_before_switch(stage: str, completed: int = 0, total: int = 0) -> None:
+                    nonlocal checks
+                    if stage == "checking-reviewed-inputs":
+                        checks += 1
+                        if checks == 2:
+                            progress.with_name(progress.name + ".cancel").touch()
+                    observe(stage, completed, total)
+
+                with monkeypatch.context() as cancellation:
+                    cancellation.setattr(
+                        environment_pack_install, "preparation_progress", cancel_before_switch
+                    )
+                    capsys.readouterr()
+                    arguments = environment.argument_parser().parse_args(
+                        [
+                            "--root",
+                            str(root),
+                            "packs-apply",
+                            "--input",
+                            str(review),
+                            "--approval",
+                            planned["approval"],
+                            "--progress",
+                            str(progress),
+                            "--json",
+                        ]
+                    )
+                    assert environment.run(arguments) == 1
+                    assert json.loads(capsys.readouterr().out)["status"] == "cancelled"
+                assert checks == 2
+                assert (root / "current").read_text().strip() == "2"
+                assert (review / "consumed").exists()
+                assert not (root / "builds/3").exists()
+                assert len(history(root)) == 2
+                assert (
+                    Journal.read(sorted((root / "journal").glob("*.json"))[-1]).stage
+                    == "rolled-back"
+                )
+                progress.with_name(progress.name + ".cancel").unlink()
+                review = tmp_path / "review-after-cancelled-apply"
+                code, planned = _run(root, "packs-plan", "healthy@1.0.0", "--output", str(review))
+                assert code == 0, planned
+            if pack_route in {"project", "project-fork"}:
+                from dinkster_supervisor.home_setup import SetupJobs, SetupRefused
+
+                async def managed_install() -> dict[str, object]:
+                    async def completed(_: Path) -> None:
+                        raise AssertionError("Pack installation must not open a new engine.")
+
+                    manager = SetupJobs(completed, installations=lambda: frozenset({root}))
+
+                    async def settled(job: dict[str, object]) -> dict[str, object]:
+                        async with asyncio.timeout(120):
+                            while job["state"] in {"running", "cancelling"}:
+                                await asyncio.sleep(0.01)
+                                job = await manager.get(cast("str", job["id"]))
+                        assert job["state"] == "completed", job
+                        return job
+
+                    try:
+                        for cancel_review in (True, False):
+                            job = await settled(
+                                await manager.plan_packs(
+                                    root,
+                                    ("healthy@1.0.0",),
+                                    project="film",
+                                    revision=2,
+                                    destination=fork_destination
+                                    if pack_route == "project-fork"
+                                    else None,
+                                )
+                            )
+                            plan_id = cast("str", job["planId"])
+                            proposal = cast("dict[str, object]", job["result"])
+                            if cancel_review:
+                                assert (await manager.cancel(cast("str", job["id"])))[
+                                    "state"
+                                ] == "cancelled"
+                                with pytest.raises(KeyError):
+                                    await manager.start(
+                                        plan_id,
+                                        operation="packs-apply",
+                                        approval=cast("str", proposal["approval"]),
+                                    )
+                                assert (root / "current").read_text().strip() == "2"
+                                continue
+                            with pytest.raises(SetupRefused, match="fresh pack"):
+                                await manager.start(
+                                    plan_id, operation="packs-apply", approval="wrong"
+                                )
+                            job = await manager.start(
+                                plan_id,
+                                operation="packs-apply",
+                                approval=cast("str", proposal["approval"]),
+                            )
+                            await settled(job)
+                            with pytest.raises(KeyError):
+                                await manager.start(
+                                    plan_id,
+                                    operation="packs-apply",
+                                    approval=cast("str", proposal["approval"]),
+                                )
+                            return cast("dict[str, object]", job["result"])
+                        raise AssertionError("No installation was applied")
+                    finally:
+                        await manager.close()
+
+                result = asyncio.run(managed_install())
+                code = 0
+            else:
+                code, result = _run(
+                    root,
+                    "packs-apply",
+                    "--input",
+                    str(review),
+                    "--approval",
+                    planned["approval"],
+                    *scope_arguments,
+                    timeout=120,
+                )
             if pack_route == "project-fork":
                 assert code == 0 and result["current"] == 1, result
                 assert result["destination"] == str(fork_destination)

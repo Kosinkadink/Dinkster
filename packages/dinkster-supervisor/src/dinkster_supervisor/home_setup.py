@@ -12,6 +12,8 @@ import shutil
 import socket
 import sqlite3
 import sys
+import tempfile
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Literal, cast
@@ -299,6 +301,9 @@ class SetupJobs:
         self._removed = removed
         self._plans: dict[str, dict[str, object]] = {}
         self._pack_identities: dict[str, str | None] = {}
+        self._pack_reviews: dict[
+            str, tuple[tempfile.TemporaryDirectory[str], dict[str, object]]
+        ] = {}
         self._jobs: dict[str, dict[str, object]] = {}
         self._running_plan: dict[str, object] | None = None
         self._cancelled_roots: dict[Path, str] = {}
@@ -446,7 +451,60 @@ class SetupJobs:
             del self._pack_identities[oldest]
         return facts
 
-    async def start(self, plan_id: str, *, operation: str = "setup") -> dict[str, object]:
+    async def plan_packs(
+        self,
+        root: Path,
+        selections: tuple[str, ...],
+        *,
+        project: str,
+        revision: int,
+        destination: Path | None = None,
+    ) -> dict[str, object]:
+        if not root.is_absolute() or self._installations is None:
+            raise SetupRefused("unknown-installation", "Choose a registered installation.")
+        if installation_context(root) is not None:
+            raise SetupRefused("native-installation-required", "Use a native managed installation.")
+        root = await asyncio.to_thread(resolve_installation_root, root)
+        if root not in await asyncio.to_thread(self._installations):
+            raise SetupRefused("unknown-installation", "Choose a registered installation.")
+        if not selections or not project or revision < 1:
+            raise ValueError(
+                "Pack installation requires selections and an observed project revision."
+            )
+        if destination is not None and not destination.is_absolute():
+            raise SetupRefused("invalid-root", "Choose an absolute installation folder.")
+        for identity in tuple(self._pack_reviews):
+            retained, plan = self._pack_reviews[identity]
+            if cast("float", plan.get("expiresAt", float("inf"))) <= time.time():
+                del self._pack_reviews[identity]
+                retained.cleanup()
+        if len(self._pack_reviews) >= 16:
+            raise SetupRefused("too-many-plans", "Too many pack reviews are pending.")
+        directory = dinkster_home() / "pack-reviews"
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        identity = uuid4().hex
+        retained = tempfile.TemporaryDirectory(prefix="review-", dir=directory)
+        plan: dict[str, object] = {
+            "id": identity,
+            "operation": "packs-plan",
+            "root": str(root),
+            "selections": list(selections),
+            "project": project,
+            "revision": revision,
+            "inputs": str(Path(retained.name) / "inputs"),
+            "scope": "only-project" if destination is not None else "every-project",
+            **({"destination": str(destination)} if destination is not None else {}),
+        }
+        self._pack_reviews[identity] = retained, plan
+        try:
+            return await self.start(identity, operation="packs-plan")
+        except BaseException:
+            self._pack_reviews.pop(identity)[0].cleanup()
+            raise
+
+    async def start(
+        self, plan_id: str, *, operation: str = "setup", approval: str | None = None
+    ) -> dict[str, object]:
         async with self._lock:
             if self._closed:
                 raise SetupRefused("setup-stopping", "The process is shutting down.")
@@ -454,7 +512,12 @@ class SetupJobs:
                 raise SetupRefused(
                     "setup-active", "Another installation job is still running or cleaning up."
                 )
-            previous = self._plans.get(plan_id)
+            pack_review = self._pack_reviews.get(plan_id)
+            previous = (
+                (pack_review[1] if pack_review is not None else None)
+                if operation in {"packs-plan", "packs-apply"}
+                else self._plans.get(plan_id)
+            )
             if previous is None or previous.get("operation", "setup") != operation:
                 raise KeyError(plan_id)
             if operation == "setup" and (
@@ -463,8 +526,15 @@ class SetupJobs:
                 )
             ):
                 raise SetupRefused(refusal["code"], refusal["message"])
-            previous_identity = self._pack_identities[plan_id]
-            if operation == "remove":
+            previous_identity = None if pack_review is not None else self._pack_identities[plan_id]
+            if operation in {"packs-plan", "packs-apply"}:
+                if operation == "packs-apply" and (
+                    approval != previous.get("approval")
+                    or cast("float", previous["expiresAt"]) <= time.time()
+                ):
+                    raise SetupRefused("plan-changed", "Review a fresh pack installation plan.")
+                facts = previous
+            elif operation == "remove":
                 facts = await self.plan_removal(Path(cast("str", previous["root"])))
                 if facts["refusal"] is not None:
                     reason = cast("dict[str, str]", facts["refusal"])
@@ -536,7 +606,17 @@ class SetupJobs:
                 raise SetupRefused(refusal["code"], refusal["message"])
             if (
                 operation
-                not in {"restore", "check", "cleanup", "repair", "move", "development", "remove"}
+                not in {
+                    "restore",
+                    "check",
+                    "cleanup",
+                    "repair",
+                    "move",
+                    "development",
+                    "remove",
+                    "packs-plan",
+                    "packs-apply",
+                }
                 and facts["variant"] is None
             ):
                 raise SetupRefused("build-not-chosen", "Choose a build before starting setup.")
@@ -548,6 +628,8 @@ class SetupJobs:
                 "move",
                 "development",
                 "remove",
+                "packs-plan",
+                "packs-apply",
             } and (
                 previous_identity != self._pack_identities[cast("str", facts["id"])]
                 or any(
@@ -580,7 +662,18 @@ class SetupJobs:
             }
             self._jobs[job_id] = job
             while len(self._jobs) > 16:
-                del self._jobs[next(iter(self._jobs))]
+                oldest = next(
+                    (
+                        identity
+                        for identity, previous_job in self._jobs.items()
+                        if identity != job_id
+                        and previous_job.get("planId") not in self._pack_reviews
+                    ),
+                    None,
+                )
+                if oldest is None:
+                    break
+                del self._jobs[oldest]
             self._progress = dinkster_home() / "setup-jobs" / f"{job_id}.json"
             context = installation_context(Path(cast("str", facts["root"])))
             if context is not None:
@@ -588,6 +681,9 @@ class SetupJobs:
                     f"/home/dinkster/.dinkster/setup-jobs/{job_id}.json"
                 )
             self._running_plan = facts
+            if operation == "packs-apply":
+                # Accept exactly once before scheduling the job, including on failure.
+                facts.update(operation="packs-running", expiresAt=float("inf"))
             self._cancelled_roots.pop(Path(cast("str", facts["root"])), None)
             self._task = asyncio.create_task(
                 self._run(job, facts, self._progress, previous_identity)
@@ -717,11 +813,37 @@ class SetupJobs:
             },
         }
         try:
-            if operation not in {"check", "cleanup"} and self._prepare is not None:
+            if operation not in {"check", "cleanup", "packs-plan"} and self._prepare is not None:
                 await self._prepare()
             # Only setup allocates a listener; maintenance preserves assignments.
             context = installation_context(root)
-            if operation == "remove":
+            if operation == "packs-plan":
+                arguments = [
+                    "packs-plan",
+                    *cast("list[str]", plan["selections"]),
+                    "--output",
+                    cast("str", plan["inputs"]),
+                    "--project",
+                    cast("str", plan["project"]),
+                    "--revision",
+                    str(plan["revision"]),
+                    *(
+                        ("--destination", cast("str", plan["destination"]))
+                        if "destination" in plan
+                        else ()
+                    ),
+                ]
+            elif operation == "packs-apply":
+                arguments = [
+                    "packs-apply",
+                    "--input",
+                    cast("str", plan["inputs"]),
+                    "--approval",
+                    cast("str", plan["approval"]),
+                    "--scope",
+                    cast("str", plan["scope"]),
+                ]
+            elif operation == "remove":
                 if self._moving is not None:
                     await self._moving(root)
                 arguments = []
@@ -804,7 +926,11 @@ class SetupJobs:
                     *arguments,
                     "--progress",
                     str(progress),
-                    *(("--yes",) if operation != "check" else ()),
+                    *(
+                        ("--yes",)
+                        if operation not in {"check", "packs-plan", "packs-apply"}
+                        else ()
+                    ),
                 )
             if result["status"] == "cancelled":
                 identity = (
@@ -818,14 +944,27 @@ class SetupJobs:
                         del self._cancelled_roots[next(iter(self._cancelled_roots))]
                 outcome = {"state": "cancelled"}
             else:
+                if operation == "packs-plan":
+                    plan.update(
+                        operation="packs-apply",
+                        approval=result["approval"],
+                        expiresAt=cast("dict[str, object]", result["packPlan"])["expires"],
+                    )
                 if operation == "setup":
                     await self._completed(root)
+                if operation == "packs-apply" and "destination" in result:
+                    root = Path(cast("str", result["destination"]))
                 if operation == "move":
                     root = Path(cast("str", plan["destination"]))
                 outcome = {
                     "state": "completed",
                     "installation": {"root": str(root), "engine": "main"},
-                    **({"result": result} if operation in {"check", "cleanup", "remove"} else {}),
+                    **(
+                        {"result": result}
+                        if operation in {"check", "cleanup", "remove", "packs-plan", "packs-apply"}
+                        else {}
+                    ),
+                    **({"planId": plan["id"]} if operation == "packs-plan" else {}),
                 }
                 if operation == "remove":
                     outcome["installation"] = None
@@ -850,6 +989,10 @@ class SetupJobs:
             }
         finally:
             try:
+                if operation == "packs-apply" or (
+                    operation == "packs-plan" and outcome["state"] != "completed"
+                ):
+                    self._pack_reviews.pop(cast("str", plan["id"]))[0].cleanup()
                 async with self._progress_lock:
                     context = installation_context(root)
                     if context is not None:
@@ -860,7 +1003,8 @@ class SetupJobs:
                 if operation == "move" and self._moved is not None:
                     await self._moved(Path(cast("str", job["root"])), root)
                 if (
-                    job["operation"] in {"update", "restore", "repair", "development"}
+                    job["operation"]
+                    in {"update", "restore", "repair", "development", "packs-apply"}
                     and self._updated is not None
                 ):
                     await self._updated(root)
@@ -924,6 +1068,12 @@ class SetupJobs:
                     self._progress.with_name(self._progress.name + ".cancel").touch()
                 if job["state"] == "running":
                     job["state"] = "cancelling"
+            elif job["operation"] == "packs-plan" and job["state"] == "completed":
+                review = self._pack_reviews.get(cast("str", job["planId"]))
+                if review is not None and review[1]["operation"] == "packs-apply":
+                    del self._pack_reviews[cast("str", job["planId"])]
+                    review[0].cleanup()
+                    job.update(state="cancelled", result=None)
         return job
 
     async def close(self) -> None:
@@ -939,6 +1089,9 @@ class SetupJobs:
                 assert self.active_job is not None
                 await self.cancel(cast("str", self.active_job["id"]))
                 await self._task
+            for retained, _ in self._pack_reviews.values():
+                retained.cleanup()
+            self._pack_reviews.clear()
 
 
 SETUP_KEY = web.AppKey("home_setup", SetupJobs)

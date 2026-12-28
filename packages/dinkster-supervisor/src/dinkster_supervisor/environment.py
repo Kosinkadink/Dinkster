@@ -2732,6 +2732,11 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     packs_apply.add_argument("--input", type=Path, required=True)
     packs_apply.add_argument("--approval", required=True)
     packs_apply.add_argument(
+        "--progress",
+        type=Path,
+        help="observe apply progress; sibling .cancel cancels before activation",
+    )
+    packs_apply.add_argument(
         "--scope",
         choices=("every-project", "only-project"),
         help="approve the reviewed project scope",
@@ -3124,6 +3129,7 @@ def _run(args: argparse.Namespace) -> int:
             args.operation
             in {
                 "packs-plan",
+                "packs-apply",
                 "setup",
                 "update",
                 "develop",
@@ -3152,7 +3158,7 @@ def _run(args: argparse.Namespace) -> int:
                         cancellable
                         and args.progress.with_name(args.progress.name + ".cancel").exists()
                     ):
-                        if args.operation in {"packs-plan", "security"}:
+                        if args.operation == "security":
                             raise EnvironmentError("pack preparation cancelled")
                         raise PreparationCancelled(f"{args.operation} cancelled")
                     now = monotonic()
@@ -3201,6 +3207,11 @@ def _run(args: argparse.Namespace) -> int:
                     preparation_progress("planning-develop")
                     with acquired_development_sources(args) as selected:
                         code = _install(selected, result)
+                elif args.operation == "packs-apply":
+                    result.update(
+                        apply_pack_install(args.root, args.input, args.approval, scope=args.scope)
+                    )
+                    code = 0
                 else:
                     result.update(
                         plan_pack_install(
@@ -3237,11 +3248,6 @@ def _run(args: argparse.Namespace) -> int:
             code = 0
         elif args.operation == "security":
             code = _security(args, result)
-        elif args.operation == "packs-apply":
-            result.update(
-                apply_pack_install(args.root, args.input, args.approval, scope=args.scope)
-            )
-            code = 0
         elif args.operation == "source":
             code = _source_operation(args, result)
         elif args.operation == "tools":
