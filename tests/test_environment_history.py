@@ -1027,6 +1027,10 @@ def test_managed_pack_install_requires_exact_security_approval(
     def run(root: Path, *arguments, **kwargs):
         if not arguments or arguments[0] != "packs-apply":
             return original_run(root, *arguments, **kwargs)
+        if "--progress" in arguments:
+            progress = Path(arguments[arguments.index("--progress") + 1])
+            if progress.with_name(progress.name + ".cancel").exists():
+                return original_run(root, *arguments, **kwargs)
         api_wheel = next((tmp_path / "api-wheels").glob("*.whl"))
         engine_range = f">={parse_wheel_filename(api_wheel.name)[1]},<3"
         registry = tomllib.loads((root / "registries.toml").read_text())["registries"]["official"][
