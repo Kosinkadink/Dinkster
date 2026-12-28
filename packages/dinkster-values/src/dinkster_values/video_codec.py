@@ -1236,9 +1236,15 @@ def video_rendition_mime(metadata: Mapping[str, object]) -> str:
 
 def render_video_original(obj: object) -> bytes:
     with open_video_source(video_source(obj)) as handle:
-        data = handle.read(VIDEO_BYTE_LIMIT + 1)
-    if len(data) > VIDEO_BYTE_LIMIT:
-        raise ValueError("VIDEO original exceeds its byte limit")
+        size = handle.seek(0, io.SEEK_END)
+        if size > VIDEO_BYTE_LIMIT:
+            raise ValueError(
+                f"VIDEO original ({size} bytes) exceeds limit of {VIDEO_BYTE_LIMIT} bytes"
+            )
+        handle.seek(0)
+        data = handle.read(size + 1)
+    if len(data) != size:
+        raise ValueError("VIDEO original size changed while reading")
     return data
 
 
