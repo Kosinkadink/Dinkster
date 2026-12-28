@@ -538,6 +538,23 @@
     {
       "listener": "engine",
       "area": "catalog",
+      "name": "estimate",
+      "method": "GET",
+      "path": "/api/nodes/estimate",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
       "name": "extensionSnapshot",
       "method": "GET",
       "path": "/api/extensions/snapshot",
