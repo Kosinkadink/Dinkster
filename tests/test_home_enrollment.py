@@ -4,6 +4,7 @@ import asyncio
 import json
 from dataclasses import dataclass, replace
 from pathlib import Path
+from uuid import UUID, uuid4
 
 import aiohttp
 import pytest
@@ -14,6 +15,117 @@ from dinkster_supervisor.home_enrollment import EnrollmentBody, HomeEnrollment
 from dinkster_supervisor.home_remote_access import RemoteAccessConsent
 
 from tests.async_scenarios import run_scenario
+
+
+def cpu_installation(root: Path, store: Path) -> None:
+    from dinkster_registry import LockedPack, Lockfile, build_artifact
+    from dinkster_supervisor.environment_state import content_digest, interpreter
+    from dinkster_supervisor.environment_stores import register_project
+    from dinkster_workers.manifest import load_manifest
+    from test_environment_runtime import free_port, make_generation
+
+    from dinkster.generation_packs import stage_generation_packs
+
+    build = root / "builds/1"
+    build.mkdir(parents=True)
+    source = Path(__file__).parents[1] / "packages/dinkster-nodes-dev"
+    manifest = load_manifest(source / "dinkster-pack.toml")
+    archive = root / "dev.zip"
+    digest = build_artifact(source, archive)
+    assert manifest.compatibility
+    entry = LockedPack(
+        manifest.name,
+        manifest.compatibility.version,
+        digest,
+        "dinkster",
+        ("dev",),
+        source=f"local:{source}",
+    )
+    stage_generation_packs(build, Lockfile.of([entry]), {entry.pack: archive})
+    make_generation(root)
+    (root / "environment.json").write_text(
+        json.dumps(
+            {
+                "format": "dinkster.project/1",
+                "channel": "nightly",
+                "port": free_port(),
+                "variant": "linux-cpu",
+                "mirrors": [str(root / "mirror")],
+            }
+        )
+    )
+    (root / "store").write_text(str(store))
+    pack = build / "pack-sources" / entry.pack
+    metadata = build / "build.json"
+    data = json.loads(metadata.read_text())
+    for path in (interpreter(build), build / "dinkster.lock", *pack.rglob("*")):
+        if path.is_file():
+            data["files"][path.relative_to(build).as_posix()] = content_digest(path)
+    metadata.write_text(json.dumps(data))
+    register_project(root, store)
+
+
+def test_cpu_selection_requires_live_owned_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_supervisor.environment_stores import register_project, unregister_project
+    from dinkster_supervisor.home import Home
+    from dinkster_supervisor.home_compute import HomeCpuSelection
+
+    for name in ("DINKSTER_HOME", "XDG_DATA_HOME", "LOCALAPPDATA"):
+        monkeypatch.setenv(name, str(tmp_path / "user"))
+    root, store = tmp_path / "installation", tmp_path / "store"
+    store.mkdir()
+    cpu_installation(root, store)
+
+    async def scenario() -> None:
+        home = Home()
+        issuer = "https://identity.test"
+        revision = home.remote_access.set_enabled(True).revision
+        assert revision
+        record = await home.enrollment.prepare(EnrollmentBody(issuer, "owner", "Home", revision))
+        enrollment = UUID(record["id"])
+        try:
+            await home.open(root, "main")
+            async with asyncio.timeout(60):
+                while home.link.state == "starting":
+                    await asyncio.sleep(0.05)
+            assert home.link.state == "ready", home.link.detail
+            with pytest.raises(PermissionError):
+                HomeCpuSelection(home, issuer, "other")
+            choice = await asyncio.to_thread(HomeCpuSelection, home, issuer, "owner")
+            assert choice.eligible(uuid4()) is None
+            handles = choice.eligible(enrollment)
+            assert handles
+            build = root / "builds/1"
+            python, manifest = choice.probe_files(enrollment, handles)
+            assert python.is_relative_to(build) and manifest.is_relative_to(build)
+            with pytest.raises(PermissionError):
+                choice.probe_files(enrollment, (handles[0], uuid4()))
+            schema = manifest.parent / "settings.schema.json"
+            original = schema.read_bytes()
+            schema.write_bytes(original + b" ")
+            assert choice.eligible(enrollment) is None
+            schema.write_bytes(original)
+            metadata = build / "build.json"
+            saved = metadata.read_text()
+            metadata.write_text(json.dumps(json.loads(saved) | {"variant": "linux-cuda"}))
+            with pytest.raises(PermissionError):
+                HomeCpuSelection(home, issuer, "owner")
+            metadata.write_text(saved)
+            choice = HomeCpuSelection(home, issuer, "owner")
+            unregister_project(root, store)
+            assert choice.eligible(enrollment) is None
+            register_project(root, store)
+            assert choice.eligible(enrollment) is None
+            choice = HomeCpuSelection(home, issuer, "owner")
+            home.remote_access.set_enabled(False)
+            assert choice.eligible(enrollment) is None
+        finally:
+            await home.shutdown()
+            await home.close()
+
+    asyncio.run(scenario())
 
 
 @dataclass(frozen=True)
