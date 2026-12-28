@@ -31,13 +31,14 @@ _LIFETIME = 30
 class MachineCaller:
     local: bool
     expires: float
+    origin: str | None = None
 
 
 CALLER_KEY: web.RequestKey[MachineCaller] = web.RequestKey("machine_caller")
 AUTHORITY_KEY: web.AppKey[MachineAuthority] = web.AppKey("machine_authority")
 
 
-def _credentials(request: web.Request) -> str:
+def credential_verifier(request: web.Request) -> str:
     # Bind the assertion to the unchanged credentials the engine authenticates.
     values = [
         request.headers.getall(name, [])
@@ -74,9 +75,13 @@ class MachineAuthority:
                 raise ValueError("no trusted machine entry")
             caller = verify_caller(request, self._parent, headers[0])
         else:
-            caller = MachineCaller(local_browser_request(request), time.time() + _LIFETIME)
+            caller = MachineCaller(
+                local_browser_request(request),
+                time.time() + _LIFETIME,
+                f"{request.scheme}://{request.host}",
+            )
         # Locked withdraws even a previously admitted local caller's authority.
-        return MachineCaller(caller.local and self.level != "locked", caller.expires)
+        return MachineCaller(caller.local and self.level != "locked", caller.expires, caller.origin)
 
     def forward(self, request: web.Request) -> dict[str, str]:
         caller = request.get(CALLER_KEY)
@@ -87,9 +92,10 @@ class MachineAuthority:
                 "format": "dinkster.machine-caller/1",
                 "method": request.method,
                 "target": request.rel_url.path_qs,
-                "credentials": _credentials(request),
+                "credentials": credential_verifier(request),
                 "local": caller.local,
                 "expires": min(caller.expires, time.time() + _LIFETIME),
+                "origin": caller.origin,
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -116,17 +122,18 @@ def verify_caller(request: web.Request, key: bytes, header: str) -> MachineCalle
     expires = record.get("expires")
     local = record.get("local")
     if (
-        set(record) != {"format", "method", "target", "credentials", "local", "expires"}
+        set(record) != {"format", "method", "target", "credentials", "local", "expires", "origin"}
         or record["format"] != "dinkster.machine-caller/1"
         or record["method"] != request.method
         or record["target"] != request.rel_url.path_qs
-        or record["credentials"] != _credentials(request)
+        or record["credentials"] != credential_verifier(request)
         or type(local) is not bool
+        or (record["origin"] is not None and not isinstance(record["origin"], str))
         or type(expires) not in (int, float)
         or not time.time() < cast(float, expires) <= time.time() + _LIFETIME
     ):
         raise ValueError("invalid or expired machine caller")
-    return MachineCaller(local, cast(float, expires))
+    return MachineCaller(local, cast(float, expires), record["origin"])
 
 
 def require_software_authority(request: web.Request) -> None:

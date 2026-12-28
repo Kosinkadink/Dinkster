@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import secrets
 import time
 from pathlib import Path
@@ -10,12 +11,24 @@ from typing import cast
 
 from aiohttp import web
 from dinkster_shared_routes.pack_jobs import (
+    INSTALL_KEY,
     PACK_JOB_CALL_KEY,
+    PACK_JOB_REVOKE_KEY,
+    READBACK_PATHS,
+    InstallControls,
+    PackContinuation,
     PackJobManager,
     PackJobRequest,
+    PackRevocation,
+    PreparationBody,
+    install_routes_group,
+    proxy_pack_readback,
     routes,
 )
+from dinkster_store.account_session import native_session_expiry
 from dinkster_store.http_endpoints import EndpointError, Handler, install_routes
+from dinkster_store.machine_authority import MachineCaller
+from dinkster_store.primitives import read_text
 
 from .environment_runtime import engine_connection
 from .home_setup import SetupJobs, SetupRefused
@@ -33,6 +46,8 @@ class PackJobs:
         self._bindings: dict[tuple[Path, str], tuple[str, PackJobManager]] = {}
         self._capabilities: dict[str, Path] = {}
         self._preparations: dict[tuple[Path, str, str], str] = {}
+        self._continuations: dict[tuple[Path, str, str], PackContinuation] = {}
+        self._revoked: dict[tuple[Path, str, str], float] = {}
 
     async def open(self) -> None:
         async with self._lock:
@@ -40,6 +55,7 @@ class PackJobs:
                 return
             app = web.Application()
             app[PACK_JOB_CALL_KEY] = self.call
+            app[PACK_JOB_REVOKE_KEY] = self.revoke
 
             async def admit(request: web.Request, decode: Handler) -> web.StreamResponse:
                 values = request.headers.getall("Authorization", [])
@@ -60,6 +76,25 @@ class PackJobs:
                 return await decode(request)
 
             install_routes(app, routes, guard=admit)
+
+            async def readback_guard(request: web.Request, decode: Handler) -> web.StreamResponse:
+                if request.path not in READBACK_PATHS:
+                    raise EndpointError(
+                        403, "readback-only", "Only retained job readback is allowed."
+                    )
+                return await admit(request, decode)
+
+            async def unavailable(request: web.Request, body: object) -> web.Response:
+                raise EndpointError(403, "readback-only", "Only retained job readback is allowed.")
+
+            async def status(request: web.Request, body: PreparationBody) -> web.Response:
+                return await self._public_readback(request, body, cancel=False)
+
+            async def cancel(request: web.Request, body: PreparationBody) -> web.Response:
+                return await self._public_readback(request, body, cancel=True)
+
+            app[INSTALL_KEY] = InstallControls(unavailable, status, cancel, unavailable)
+            install_routes(app, install_routes_group, guard=readback_guard)
             runner = web.AppRunner(app, access_log=None)
             await runner.setup()
             try:
@@ -102,6 +137,12 @@ class PackJobs:
             self._bindings[key] = connection["instance"], descriptor
             return connection
 
+    async def proxy_readback(
+        self, request: web.Request, root: Path, engine: str
+    ) -> web.Response | None:
+        binding = self._bindings.get((root, engine))
+        return await proxy_pack_readback(request, binding[1]) if binding is not None else None
+
     async def call(self, request: web.Request, body: PackJobRequest) -> web.Response:
         if not body.caller.local or not time.time() < body.caller.expires <= time.time() + 30:
             raise EndpointError(
@@ -114,8 +155,16 @@ class PackJobs:
                     try:
                         await self._jobs.get(current)
                     except KeyError:
-                        del self._preparations[key]
-                if len(self._preparations) >= 64:
+                        self._preparations.pop(key, None)
+                        self._continuations.pop(key, None)
+                retained = {
+                    (key[0], continuation.source, continuation.revision)
+                    for key, continuation in self._continuations.items()
+                }
+                for lifecycle, until in tuple(self._revoked.items()):
+                    if until <= time.time() and lifecycle not in retained:
+                        self._revoked.pop(lifecycle, None)
+                if len(self._preparations) >= 64 or len(self._revoked) >= 64:
                     raise EndpointError(
                         503, "too-many-plans", "Too many pack preparations are pending."
                     )
@@ -129,6 +178,19 @@ class PackJobs:
                 preparation = cast("str", job["id"])
                 key = root, body.owner, preparation
                 self._preparations[key] = preparation
+                if body.continuation is not None:
+                    async with self._lock:
+                        continuation = body.continuation
+                        if (
+                            body.caller.expires <= time.time()
+                            or continuation.origin != body.caller.origin
+                            or (root, continuation.source, continuation.revision) in self._revoked
+                        ):
+                            await self._jobs.cancel(preparation)
+                            raise EndpointError(
+                                403, "account-session-ended", "Installation authority ended."
+                            )
+                        self._continuations[key] = continuation
             else:
                 preparation = cast("str", body.preparation)
                 key = root, body.owner, preparation
@@ -171,6 +233,97 @@ class PackJobs:
             headers={"Cache-Control": "no-store"},
         )
 
+    async def revoke(self, request: web.Request, body: PackRevocation) -> web.Response:
+        async with self._lock:
+            # Retained jobs stay revoked. A late prepare can arrive only within
+            # the original caller's 30-second authority lifetime.
+            self._revoked[request[_ROOT_KEY], body.source, body.revision] = time.time() + 30
+        return web.json_response({}, headers={"Cache-Control": "no-store"})
+
+    async def _public_readback(
+        self, request: web.Request, body: PreparationBody, *, cancel: bool
+    ) -> web.Response:
+        try:
+            names = ("Origin", "Local", "Expires", "Verifier")
+            values: list[str] = []
+            for name in names:
+                headers = request.headers.getall("X-Dinkster-Pack-" + name, [])
+                if len(headers) != 1:
+                    raise ValueError("Missing private readback context")
+                values.append(headers[0])
+            origin, local, expires, verifier = values
+            caller = MachineCaller(local == "1", float(expires), origin)
+        except ValueError:
+            raise EndpointError(
+                403, "invalid-pack-context", "Invalid job readback context."
+            ) from None
+        return await self.readback(
+            request[_ROOT_KEY],
+            body.preparation,
+            cancel=cancel,
+            caller=caller,
+            verifier=verifier,
+        )
+
+    async def readback(
+        self,
+        root: Path,
+        preparation: str,
+        *,
+        cancel: bool,
+        caller: MachineCaller,
+        verifier: str,
+    ) -> web.Response:
+        """Read or cancel exactly one retained job, never recover a general principal."""
+        async with self._lock:
+            matches = [
+                (key, continuation)
+                for key, continuation in self._continuations.items()
+                if key[0] == root
+                and key[2] == preparation
+                and caller.origin == continuation.origin
+                and secrets.compare_digest(verifier, continuation.verifier)
+            ]
+            if not caller.local or not time.time() < caller.expires <= time.time() + 30:
+                raise EndpointError(
+                    403, "local-operator-required", "Local Manage software is required."
+                )
+            if len(matches) != 1:
+                raise EndpointError(404, "preparation-not-found", "No such owned pack preparation.")
+            key, continuation = matches[0]
+            lifecycle = root, continuation.source, continuation.revision
+            valid = continuation.expires is None or continuation.expires > time.time()
+            if valid and continuation.native_path is not None:
+                try:
+                    state: object = json.loads(
+                        await asyncio.to_thread(read_text, Path(continuation.native_path))
+                    )
+                    valid = (
+                        isinstance(state, dict)
+                        and native_session_expiry(
+                            cast("dict[str, object]", state),
+                            cast("str", continuation.native_session),
+                        )
+                        is not None
+                    )
+                except (OSError, ValueError):
+                    valid = False
+            if not valid:
+                self._revoked[lifecycle] = time.time() + 30
+            if lifecycle in self._revoked:
+                raise EndpointError(403, "account-session-ended", "Installation authority ended.")
+            try:
+                current = self._preparations[key]
+                if cancel:
+                    await self._jobs.cancel(current)
+                result = await self.snapshot(preparation, current)
+            except KeyError:
+                self._continuations.pop(key, None)
+                raise EndpointError(
+                    404, "preparation-not-found", "No such owned pack preparation."
+                ) from None
+            return web.json_response(result, headers={"Cache-Control": "no-store"})
+
     async def snapshot(self, preparation: str, current: str) -> dict[str, object]:
         job = await self._jobs.get(current)
         planning = job["operation"] == "packs-plan"
@@ -207,7 +360,9 @@ class PackJobs:
         async with self._lock:
             self._capabilities.clear()
             self._bindings.clear()
-            if self._runner is not None:
-                await self._runner.cleanup()
-                self._runner = None
-                self._url = ""
+            self._continuations.clear()
+            self._revoked.clear()
+            runner, self._runner = self._runner, None
+            self._url = ""
+        if runner is not None:
+            await runner.cleanup()

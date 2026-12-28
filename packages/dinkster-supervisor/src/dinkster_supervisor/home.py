@@ -204,6 +204,7 @@ from dinkster_library.previews import (
 )
 from dinkster_shared_routes.identity import PRINCIPALS_KEY
 from dinkster_shared_routes.library import AVAILABLE_ASSETS_KEY, LIBRARY_LIST_KEY, LibraryQuery
+from dinkster_shared_routes.pack_jobs import READBACK_PATHS
 from dinkster_shared_routes.projects import PROJECT_CALL_KEY
 from dinkster_shared_routes.records import RECORD_CONTROLS_KEY, RecordControls
 from dinkster_store.http_endpoints import (
@@ -1628,6 +1629,13 @@ async def _route(request: web.Request) -> web.StreamResponse:
             return EndpointError(
                 503, "installation-manager-unavailable", "A local managed installation is required."
             ).response()
+        if request.method == "POST" and request.path in READBACK_PATHS:
+            try:
+                answer = await home.pack_jobs.proxy_readback(request, target.root, target.engine)
+            except EndpointError as error:
+                return error.response()
+            if answer is not None and (answer.status != 404 or home.link.state != "ready"):
+                return answer
         try:
             connection = await home.pack_jobs.bind(target.root, target.engine)
         except (OSError, ValueError):

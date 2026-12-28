@@ -101,7 +101,12 @@ from uuid import uuid4
 import aiohttp
 from aiohttp import WSMsgType, web
 from aiohttp.web_log import AccessLogger
-from dinkster_shared_routes.pack_jobs import MANAGER_PATH_ENV, PackJobManager
+from dinkster_shared_routes.pack_jobs import (
+    MANAGER_PATH_ENV,
+    READBACK_PATHS,
+    PackJobManager,
+    proxy_pack_readback,
+)
 from dinkster_store.http_endpoints import (
     ENDPOINTS_KEY,
     EndpointError,
@@ -349,6 +354,7 @@ class EngineLink:
 
 
 LINK_KEY: web.AppKey[EngineLink] = web.AppKey("supervisor_link")
+PACK_MANAGER_KEY: web.AppKey[Path | None] = web.AppKey("supervisor_pack_manager")
 SESSION_KEY: web.AppKey[aiohttp.ClientSession] = web.AppKey("supervisor_session")
 WEBSOCKETS_KEY: web.AppKey[set[web.WebSocketResponse]] = web.AppKey("supervisor_websockets")
 HTTP_TASKS_KEY: web.AppKey[set[asyncio.Task[None]]] = web.AppKey("supervisor_http_tasks")
@@ -705,6 +711,22 @@ async def _proxy_to_engine(
     request: web.Request, *, origin: str | None = None
 ) -> web.StreamResponse:
     link = request.app[LINK_KEY]
+    manager_path = request.app.get(PACK_MANAGER_KEY)
+    if request.method == "POST" and request.path in READBACK_PATHS and manager_path is not None:
+        try:
+            manager = await asyncio.to_thread(PackJobManager.read, manager_path)
+            answer = await proxy_pack_readback(request, manager)
+            if answer.status != 404 or link.state != "ready":
+                return answer
+        except (OSError, ValueError):
+            if link.state != "ready":
+                return EndpointError(
+                    503,
+                    "installation-manager-unavailable",
+                    "The installation manager is unavailable.",
+                ).response()
+        except EndpointError as error:
+            return error.response()
     if request.path.startswith("/api/packs/install/"):
         target = _authority_hostname(URL(link.base_url).raw_authority)
         try:
@@ -930,6 +952,7 @@ def create_supervisor_app(
     validate_origins: bool = False,
     runtime_offline: bool = False,
     machine_authority: MachineAuthority | None = None,
+    pack_manager_path: Path | None = None,
 ) -> web.Application:
     """The supervisor's HTTP surface over an EngineLink. Process management
     is the caller's (main() wires an EngineProcess; tests drive the link
@@ -956,6 +979,7 @@ def create_supervisor_app(
         app.middlewares.append(restrict_move_health)
     install_runtime_network_policy(app, offline=runtime_offline)
     app[LINK_KEY] = link
+    app[PACK_MANAGER_KEY] = pack_manager_path
     app[WEBSOCKETS_KEY] = set()
     app[HTTP_TASKS_KEY] = set()
     app[RESTART_KEY] = restart
@@ -1198,6 +1222,7 @@ def main() -> None:
             validate_origins=public_listener is not None,
             runtime_offline=runtime_offline,
             machine_authority=engine.machine_authority,
+            pack_manager_path=engine.manager_path,
         )
 
         async def start_engine(app: web.Application) -> None:

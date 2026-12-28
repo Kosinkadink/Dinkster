@@ -317,9 +317,17 @@
   installation at the retained destination. Home runs the existing managed
   plan/apply transaction; no terminal handoff or engine-owned installer is used.
   Status and cancellation remain bound to the same installation and person.
-  Home retains the job across engine replacement, but the public job routes
-  still require a serving source engine. A separate installation is built stopped;
-  the applied response does not yet supply a public reconnect target.
+  Home retains the job across engine replacement. The initiating public origin
+  can read or cancel that job while the source engine is absent, using only its
+  original local operator or locally initiated native browser session. This
+  memory-only continuation grants no general account session, preparation, apply
+  or engine start. It preserves the original credential binding and expiry;
+  rotation, logout, invalid native state and Locked refuse it. Other authenticators
+  still require the serving engine to establish current authority. Sign out is
+  unavailable while no account handler is reachable; it is never queued or
+  acknowledged as successful after clearing only a browser binding.
+  A separate installation is built stopped; the applied response does not yet
+  supply a public reconnect target.
   Native/WSL bridge requests refuse.
   Remote, agent and delegated callers cannot use these routes. Authenticated
   loopback callers require a nondelegated human with settings-write authority.
