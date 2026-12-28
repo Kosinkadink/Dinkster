@@ -64,6 +64,7 @@ def test_pack_install_uses_first_ingress_authority_without_replacing_agent_owner
             "packs": [{"pack": "demo", "version": "1.0.0"}],
             "project": "film",
             "revision": 2,
+            "scope": "every-project",
         }
         try:
             async with TestServer(app) as engine:
@@ -107,6 +108,9 @@ def test_pack_install_uses_first_ingress_authority_without_replacing_agent_owner
                                 {"packs": selection["packs"]},
                                 {**selection, "revision": 0},
                                 {**selection, "root": "/other"},
+                                {**selection, "destination": "/other"},
+                                {**selection, "scope": "unknown"},
+                                {key: value for key, value in selection.items() if key != "scope"},
                                 {**selection, "packs": [{"pack": "./demo", "version": "1.0.0"}]},
                                 {**selection, "packs": [{"pack": "demo", "version": "latest"}]},
                             ):

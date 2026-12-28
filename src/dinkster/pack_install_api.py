@@ -110,7 +110,7 @@ def add_pack_install_routes(
                 project=body.project,
                 revision=body.revision,
                 packs=selections,
-                destination=body.destination,
+                scope=body.scope,
             ),
         )
 

@@ -458,7 +458,7 @@ class SetupJobs:
         *,
         project: str,
         revision: int,
-        destination: Path | None = None,
+        scope: str,
     ) -> dict[str, object]:
         if not root.is_absolute() or self._installations is None:
             raise SetupRefused("unknown-installation", "Choose a registered installation.")
@@ -471,8 +471,8 @@ class SetupJobs:
             raise ValueError(
                 "Pack installation requires selections and an observed project revision."
             )
-        if destination is not None and not destination.is_absolute():
-            raise SetupRefused("invalid-root", "Choose an absolute installation folder.")
+        if scope not in {"every-project", "only-project"}:
+            raise ValueError("Choose the project scope.")
         for identity in tuple(self._pack_reviews):
             retained, plan = self._pack_reviews[identity]
             if cast("float", plan.get("expiresAt", float("inf"))) <= time.time():
@@ -483,6 +483,7 @@ class SetupJobs:
         directory = dinkster_home() / "pack-reviews"
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         identity = uuid4().hex
+        destination = root.with_name(f"dinkster-{identity}") if scope == "only-project" else None
         retained = tempfile.TemporaryDirectory(prefix="review-", dir=directory)
         plan: dict[str, object] = {
             "id": identity,
@@ -492,7 +493,7 @@ class SetupJobs:
             "project": project,
             "revision": revision,
             "inputs": str(Path(retained.name) / "inputs"),
-            "scope": "only-project" if destination is not None else "every-project",
+            "scope": scope,
             **({"destination": str(destination)} if destination is not None else {}),
         }
         self._pack_reviews[identity] = retained, plan

@@ -300,12 +300,18 @@
   or the inherited `DINKSTER_ALLOW_PACK_INSTALL=1` setting. Without opt-in the
   routes do not exist. Home must open the native managed installation to bind
   its private installation manager. Prepare requires exact pack versions, an
-  explicit project and its observed revision. It retains a review for 15 minutes.
+  explicit project, its observed revision and the chosen scope. It retains a review
+  for 15 minutes. For only this project, Home chooses a unique sibling of the source
+  installation under the same parent, retaining its wheel store and library. The
+  browser supplies no destination or new filesystem grant. Review and cancellation
+  do not create that sibling. A collision or unwritable parent refuses installation
+  without overwriting, redirecting or falling back to a shared install.
   Apply requires that preparation, its single-use confirmation and the reviewed
   scope: every project on the installation, or only this project in a separate
-  absolute destination. Home runs the existing managed plan/apply transaction;
-  no terminal handoff or engine-owned installer is used. Status and cancellation
-  remain bound to the same installation and person across engine replacement.
+  installation at the retained destination. Home runs the existing managed
+  plan/apply transaction; no terminal handoff or engine-owned installer is used.
+  Status and cancellation remain bound to the same installation and person
+  across engine replacement.
   Reconnect and refresh after application. Native/WSL bridge requests refuse.
   Remote, agent and delegated callers cannot use these routes. Authenticated
   loopback callers require a nondelegated human with settings-write authority.

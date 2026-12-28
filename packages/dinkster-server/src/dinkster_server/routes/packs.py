@@ -37,13 +37,15 @@ class PrepareBody:
     packs: list[PackSelection]
     project: str
     revision: int
-    destination: str | None = None
+    scope: str
 
     def __post_init__(self) -> None:
         if not 1 <= len(self.packs) <= 64:
             raise ValueError("packs must contain 1 to 64 exact selections")
         if not self.project or self.revision < 1:
             raise ValueError("Supply an explicit project and its observed revision")
+        if self.scope not in {"every-project", "only-project"}:
+            raise ValueError("Choose the project scope")
 
 
 @dataclass(frozen=True)

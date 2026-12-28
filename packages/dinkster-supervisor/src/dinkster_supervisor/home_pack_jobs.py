@@ -124,7 +124,7 @@ class PackJobs:
                     tuple(cast("list[str]", body.packs)),
                     project=cast("str", body.project),
                     revision=cast("int", body.revision),
-                    destination=Path(body.destination) if body.destination is not None else None,
+                    scope=cast("str", body.scope),
                 )
                 preparation = cast("str", job["id"])
                 key = root, body.owner, preparation

@@ -48,7 +48,6 @@ class PackJobRequest:
     project: str | None = None
     revision: int | None = None
     packs: list[str] | None = None
-    destination: str | None = None
     preparation: str | None = None
     confirmation: str | None = None
     scope: str | None = None
@@ -69,7 +68,7 @@ class PackJobRequest:
                 or len(self.packs) > 64
                 or self.preparation is not None
                 or self.confirmation is not None
-                or self.scope is not None
+                or self.scope is None
             ):
                 raise ValueError("Supply exact packs and an observed project revision.")
         elif (
@@ -77,7 +76,6 @@ class PackJobRequest:
             or self.project is not None
             or self.revision is not None
             or self.packs is not None
-            or self.destination is not None
             or (self.action == "apply" and (not self.confirmation or self.scope is None))
             or (
                 self.action != "apply" and (self.confirmation is not None or self.scope is not None)
