@@ -114,10 +114,18 @@ from dinkster_store.http_policy import (
     install_runtime_network_policy as install_runtime_network_policy,
 )
 from dinkster_store.http_policy import while_connected
+from dinkster_store.machine_authority import (
+    AUTHORITY_KEY,
+    CALLER_HEADER,
+    SUPERVISOR_KEY_ENV,
+    MachineAuthority,
+    install_machine_authority,
+)
 from dinkster_store.primitives import read_bytes
 from dinkster_values import ENGINE_EVENT_FRAME_LIMIT_BYTES
+from yarl import URL
 
-from .environment_process import complete_process, process_lifetime
+from .environment_process import complete_process, process_lifetime, serve_entry_bindings
 from .environment_state import dinkster_home, read_document
 from .process_family import ProcessFamily
 from .routes.supervisor import (
@@ -431,6 +439,7 @@ class EngineProcess:
         self._process_family = process_family
         self.bound_endpoint = bound_endpoint
         self.frontend_listener_origins: tuple[str, ...] = ()
+        self.machine_authority = MachineAuthority()
         self._endpoint_directory: tempfile.TemporaryDirectory[str] | None = None
         self._endpoint_file: Path | None = None
 
@@ -469,6 +478,7 @@ class EngineProcess:
                 **os.environ,
                 # The engine admits these only when it actually serves a frontend.
                 "DINKSTER_FRONTEND_LISTENER_ORIGINS": json.dumps(self.frontend_listener_origins),
+                SUPERVISOR_KEY_ENV: self.machine_authority.public_key,
             },
         )
         self.link.pid = self._process.pid
@@ -688,6 +698,16 @@ async def _proxy_to_engine(
     request: web.Request, *, origin: str | None = None
 ) -> web.StreamResponse:
     link = request.app[LINK_KEY]
+    if request.path.startswith("/api/packs/install/"):
+        target = _authority_hostname(URL(link.base_url).raw_authority)
+        try:
+            local_target = target == "localhost" or ipaddress.ip_address(target or "").is_loopback
+        except ValueError:
+            local_target = False
+        if not local_target:
+            return EndpointError(
+                403, "remote-install-held", "A local managed engine is required."
+            ).response()
     if link.state != "ready":
         return _not_ready(link)
     if request.method == "POST" and request.path == "/api/queue/update":
@@ -713,8 +733,11 @@ async def _proxy_to_engine(
     headers = {
         name: value
         for name, value in request.headers.items()
-        if name.lower() not in _HOP_BY_HOP and name.lower() != "x-dinkster-shutdown-token"
+        if name.lower() not in _HOP_BY_HOP
+        and name.lower() not in {"x-dinkster-shutdown-token", CALLER_HEADER.lower()}
     }
+    if (authority := request.app.get(AUTHORITY_KEY)) is not None:
+        headers.update(authority.forward(request))
     if request.path == "/api/account/home-setup":
         # Home and the managed supervisor are two separate hops. Preserve the
         # browser origin so the engine can compare it to the active Home.
@@ -899,6 +922,7 @@ def create_supervisor_app(
     shutdown: Callable[[], None] | None = None,
     validate_origins: bool = False,
     runtime_offline: bool = False,
+    machine_authority: MachineAuthority | None = None,
 ) -> web.Application:
     """The supervisor's HTTP surface over an EngineLink. Process management
     is the caller's (main() wires an EngineProcess; tests drive the link
@@ -963,6 +987,7 @@ def create_supervisor_app(
 
         app.middlewares.append(browser_boundary)
     install_cors(app, app[CORS_KEY])
+    install_machine_authority(app, machine_authority or MachineAuthority())
 
     async def manage_session(app: web.Application) -> None:
         # No total timeout: proxied requests may legitimately stream for a
@@ -1144,6 +1169,13 @@ def main() -> None:
         if os.name == "posix":
             # Exit through cleanup and the lifecycle receipt, not SystemExit.
             asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stopped.set)
+        if args.environment_root is not None:
+            settings_path = args.environment_root / "environment.json"
+            settings = read_document(settings_path) if settings_path.is_file() else {}
+            level = settings.get("machineAccess", "this-computer-only")
+            if not isinstance(level, str):
+                raise EnvironmentError("machineAccess must be a startup access level")
+            engine.machine_authority = MachineAuthority(level=level)
         app = create_supervisor_app(
             link,
             restart=engine.restart,
@@ -1157,6 +1189,7 @@ def main() -> None:
             shutdown=stopped.set,
             validate_origins=public_listener is not None,
             runtime_offline=runtime_offline,
+            machine_authority=engine.machine_authority,
         )
 
         async def start_engine(app: web.Application) -> None:
@@ -1170,6 +1203,7 @@ def main() -> None:
         app.on_shutdown.append(stop_engine)
         runner = web.AppRunner(app, access_log_class=SupervisorAccessLogger)
         maintenance: asyncio.Task[None] | None = None
+        bindings: asyncio.Task[None] | None = None
         listeners: list[socket.socket] = []
 
         def bind_listeners(port: int) -> list[socket.socket]:
@@ -1181,8 +1215,9 @@ def main() -> None:
 
         try:
             if args.activation_journal is not None:
-                from .environment_state import EnvironmentError, Journal, write_document
+                from .environment_state import Journal, write_document
 
+                assert args.environment_root is not None
                 journal = Journal.read(args.activation_journal)
                 if (
                     args.activation_journal.parent != args.environment_root / "journal"
@@ -1269,10 +1304,21 @@ def main() -> None:
                 maintenance = asyncio.create_task(
                     maintain_generations(args.environment_root, stopped)
                 )
+            if args.process_state is not None:
+                bindings = asyncio.create_task(
+                    serve_entry_bindings(
+                        args.process_state,
+                        args.instance,
+                        stopped,
+                        engine.machine_authority.bind_entry,
+                    )
+                )
             await stopped.wait()
         finally:
             stopped.set()
             try:
+                if bindings is not None:
+                    await bindings
                 if maintenance is not None:
                     await maintenance
             finally:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import importlib
-import ipaddress
 import os
 import shlex
 import sys
@@ -25,6 +24,11 @@ from dinkster_server.routes.packs import (
     install_routes_group,
 )
 from dinkster_store.http_endpoints import EndpointError, Handler, install_routes
+from dinkster_store.machine_authority import (
+    SUPERVISOR_KEY_ENV,
+    install_machine_receiver,
+    require_software_authority,
+)
 
 from .pack_preparation import PackPreparation, PreparationStopped
 from .registries import parse_registry_spec
@@ -56,17 +60,10 @@ def add_pack_install_routes(
 
     app.on_cleanup.insert(0, drain_previews)
 
-    async def loopback_guard(request: web.Request, decode: Handler) -> web.StreamResponse:
-        peer = request.transport.get_extra_info("peername") if request.transport else None
-        try:
-            address = ipaddress.ip_address(peer[0]) if isinstance(peer, tuple) and peer else None
-            loopback = address is not None and address.is_loopback
-        except ValueError:
-            loopback = False
-        if not loopback:
-            raise EndpointError(
-                403, "local-operator-required", "Pack installation requires a loopback connection."
-            )
+    install_machine_receiver(app, os.environ.get(SUPERVISOR_KEY_ENV))
+
+    async def authority_guard(request: web.Request, decode: Handler) -> web.StreamResponse:
+        require_software_authority(request)
         return await decode(request)
 
     def commands_for(selections: list[str]) -> list[str]:
@@ -236,4 +233,4 @@ def add_pack_install_routes(
     app[INSTALL_KEY] = InstallControls(
         handle_prepare, handle_preparation, handle_cancel, handle_apply
     )
-    install_routes(app, install_routes_group, guard=loopback_guard)
+    install_routes(app, install_routes_group, guard=authority_guard)

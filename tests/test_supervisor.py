@@ -444,6 +444,67 @@ def test_proxy_is_transparent_when_ready() -> None:
     run_scenario(scenario())
 
 
+def test_pack_install_preserves_locality_before_proxying() -> None:
+    # A datagram connect selects an interface without sending a packet.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+        try:
+            route.connect(("192.0.2.1", 9))
+            nonlocal_address = route.getsockname()[0]
+        except OSError:
+            pytest.skip("no nonloopback interface is available")
+
+    async def scenario() -> None:
+        received: list[str] = []
+        upstream = make_engine_app()
+
+        async def install(request: web.Request) -> web.Response:
+            received.append(request.path)
+            return web.json_response({"state": "preparing"}, status=202)
+
+        upstream.router.add_post("/api/packs/install/prepare", install)
+        async with TestServer(upstream) as engine:
+            target = str(engine.make_url("")).rstrip("/")
+            app = create_supervisor_app(EngineLink(state="ready", base_url=target))
+            async with TestServer(app, host="0.0.0.0") as server:
+                local = f"http://127.0.0.1:{server.port}"
+                path = "/api/packs/install/prepare"
+                async with aiohttp.ClientSession() as client:
+                    response = await client.post(
+                        local + path,
+                        json={"packs": []},
+                        headers={"Origin": local, "Sec-Fetch-Site": "same-origin"},
+                    )
+                    assert response.status == 202
+                    assert await response.json() == {"state": "preparing"}
+                    assert received == [path]
+                    response = await client.post(
+                        f"http://{nonlocal_address}:{server.port}" + path,
+                        json={},
+                        headers={
+                            "Host": f"127.0.0.1:{server.port}",
+                            "Origin": local,
+                            "Sec-Fetch-Site": "same-origin",
+                        },
+                    )
+                    assert response.status == 403
+                    assert (await response.json())["error"] == "local-operator-required"
+                    assert received == [path]
+                    for headers in (
+                        {"Forwarded": "for=127.0.0.1"},
+                        {"X-Forwarded-For": "127.0.0.1"},
+                        {"Sec-Fetch-Site": "cross-site"},
+                    ):
+                        response = await client.post(local + path, json={}, headers=headers)
+                        assert response.status == 403
+                        assert received == [path]
+                    # The restriction belongs to installation, not ordinary engine use.
+                    response = await client.post(local + "/api/echo", data=b"ordinary")
+                    assert response.status == 200
+                    assert (await response.json())["body"] == "ordinary"
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize("listener_kind", ("supervisor", "ingress"))
 def test_dns_rebinding_cannot_grant_folders_or_open_websockets(
     tmp_path: Path, listener_kind: str

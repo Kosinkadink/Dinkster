@@ -1,0 +1,185 @@
+"""First-ingress machine authority, carried through private proxy connections.
+
+Machine locality grants no remote permissions. Project identities
+and owner-backed agents remain the engine authenticator's responsibility.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import cast
+
+from aiohttp import web
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+
+from .http_endpoints import EndpointError
+from .http_policy import local_browser_request
+
+CALLER_HEADER = "X-Dinkster-Machine-Caller"
+SUPERVISOR_KEY_ENV = "DINKSTER_MACHINE_SUPERVISOR_KEY"
+_LEVELS = frozenset({"locked", "this-computer-only", "signed-in-people", "open"})
+_LIFETIME = 30
+
+
+@dataclass(frozen=True)
+class MachineCaller:
+    local: bool
+    expires: float
+
+
+CALLER_KEY: web.RequestKey[MachineCaller] = web.RequestKey("machine_caller")
+AUTHORITY_KEY: web.AppKey[MachineAuthority] = web.AppKey("machine_authority")
+
+
+def _credentials(request: web.Request) -> str:
+    # Bind the assertion to the unchanged credentials the engine authenticates.
+    values = [
+        request.headers.getall(name, [])
+        for name in ("Authorization", "Cookie", "X-Dinkster-Actor-Kind")
+    ]
+    return hashlib.sha256(json.dumps(values).encode("utf-8")).hexdigest()
+
+
+class MachineAuthority:
+    """One public entry's signing key and independently pinned parent entry."""
+
+    def __init__(self, *, level: str = "this-computer-only") -> None:
+        if level not in _LEVELS:
+            raise ValueError("unknown machine access level")
+        self.level = level
+        self._signer = Ed25519PrivateKey.generate()
+        self._parent: bytes | None = None
+
+    @property
+    def public_key(self) -> str:
+        return base64.b64encode(self._signer.public_key().public_bytes_raw()).decode("ascii")
+
+    def bind_entry(self, key: str) -> None:
+        """Called only through the OS-owned managed process control directory."""
+        public = base64.b64decode(key, validate=True)
+        if len(public) != 32 or (self._parent is not None and self._parent != public):
+            raise ValueError("managed supervisor already belongs to another entry")
+        self._parent = public
+
+    def resolve(self, request: web.Request) -> MachineCaller:
+        headers = request.headers.getall(CALLER_HEADER, [])
+        if headers:
+            if len(headers) != 1 or self._parent is None:
+                raise ValueError("no trusted machine entry")
+            caller = verify_caller(request, self._parent, headers[0])
+        else:
+            caller = MachineCaller(local_browser_request(request), time.time() + _LIFETIME)
+        # Locked withdraws even a previously admitted local caller's authority.
+        return MachineCaller(caller.local and self.level != "locked", caller.expires)
+
+    def forward(self, request: web.Request) -> dict[str, str]:
+        caller = request.get(CALLER_KEY)
+        if caller is None:
+            return {}
+        payload = json.dumps(
+            {
+                "format": "dinkster.machine-caller/1",
+                "method": request.method,
+                "target": request.rel_url.path_qs,
+                "credentials": _credentials(request),
+                "local": caller.local,
+                "expires": min(caller.expires, time.time() + _LIFETIME),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("ascii")
+        return {
+            CALLER_HEADER: base64.b64encode(self._signer.sign(payload) + payload).decode("ascii")
+        }
+
+
+def verify_caller(request: web.Request, key: bytes, header: str) -> MachineCaller:
+    """Verify the pinned entry's exact request, never a client-supplied key."""
+    if len(header) > 4096:
+        raise ValueError("machine caller exceeds size limit")
+    message = base64.b64decode(header, validate=True)
+    try:
+        Ed25519PublicKey.from_public_bytes(key).verify(message[:64], message[64:])
+    except InvalidSignature as error:
+        raise ValueError("invalid machine caller") from error
+    value: object = json.loads(message[64:])
+    if not isinstance(value, dict):
+        raise ValueError("invalid machine caller")
+    record = cast("dict[str, object]", value)
+    expires = record.get("expires")
+    local = record.get("local")
+    if (
+        set(record) != {"format", "method", "target", "credentials", "local", "expires"}
+        or record["format"] != "dinkster.machine-caller/1"
+        or record["method"] != request.method
+        or record["target"] != request.rel_url.path_qs
+        or record["credentials"] != _credentials(request)
+        or type(local) is not bool
+        or type(expires) not in (int, float)
+        or not time.time() < cast(float, expires) <= time.time() + _LIFETIME
+    ):
+        raise ValueError("invalid or expired machine caller")
+    return MachineCaller(local, cast(float, expires))
+
+
+def require_software_authority(request: web.Request) -> None:
+    caller = request.get(CALLER_KEY)
+    if caller is None or not caller.local or caller.expires <= time.time():
+        raise EndpointError(
+            403, "local-operator-required", "Pack installation requires local Manage software."
+        )
+
+
+def install_machine_authority(app: web.Application, authority: MachineAuthority) -> None:
+    app[AUTHORITY_KEY] = authority
+
+    @web.middleware
+    async def admit(
+        request: web.Request,
+        handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
+    ) -> web.StreamResponse:
+        if request.path.startswith("/api/packs/install/"):
+            try:
+                request[CALLER_KEY] = authority.resolve(request)
+                require_software_authority(request)
+            except ValueError:
+                return EndpointError(
+                    403, "invalid-machine-caller", "Invalid machine caller."
+                ).response()
+            except EndpointError as error:
+                return error.response()
+        return await handler(request)
+
+    app.middlewares.append(admit)
+
+
+def install_machine_receiver(app: web.Application, public_key: str | None) -> None:
+    key = base64.b64decode(public_key, validate=True) if public_key is not None else None
+    if key is not None and len(key) != 32:
+        raise ValueError("invalid managed supervisor public key")
+
+    @web.middleware
+    async def receive(
+        request: web.Request,
+        handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
+    ) -> web.StreamResponse:
+        if key is not None and request.path.startswith("/api/packs/install/"):
+            headers = request.headers.getall(CALLER_HEADER, [])
+            try:
+                if len(headers) != 1:
+                    raise ValueError("managed supervisor assertion required")
+                request[CALLER_KEY] = verify_caller(request, key, headers[0])
+            except ValueError:
+                return EndpointError(
+                    403, "invalid-machine-caller", "Invalid machine caller."
+                ).response()
+        return await handler(request)
+
+    app.middlewares.append(receive)

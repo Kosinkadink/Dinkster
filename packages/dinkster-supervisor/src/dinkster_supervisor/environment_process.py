@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import sys
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
-from uuid import UUID
+from typing import cast
+from uuid import UUID, uuid4
 
 from dinkster_store.primitives import lock_file, read_text
 from filelock import FileLock
@@ -21,6 +23,79 @@ from .environment_state import (
     write_document,
     writer_lock,
 )
+
+
+def bind_process_entry(directory: Path, instance: str, public_key: str) -> None:
+    """Bind Home's public key through the OS-owned lifecycle mailbox, never HTTP."""
+    if not directory.is_dir():
+        raise EnvironmentError("supervisor control directory is unavailable")
+    with FileLock(directory / ".entry-control.lock", timeout=5):
+        request_id = uuid4().hex
+        deadline = time.monotonic() + 5
+        with FileLock(directory / ".entry-message.lock", timeout=5):
+            write_document(
+                directory / "entry-request.json",
+                {
+                    "id": request_id,
+                    "instance": instance,
+                    "publicKey": public_key,
+                    "expiresAt": time.time() + 5,
+                },
+            )
+        try:
+            while time.monotonic() < deadline:
+                with FileLock(directory / ".entry-message.lock", timeout=5):
+                    path = directory / "entry-response.json"
+                    response = read_document(path) if path.is_file() else {}
+                if response.get("id") == request_id:
+                    if response.get("instance") != instance or response.get("bound") is not True:
+                        raise EnvironmentError("supervisor entry binding refused")
+                    return
+                if process_state(directory, instance) != "running":
+                    raise EnvironmentError("supervisor control process stopped")
+                time.sleep(0.05)
+            raise EnvironmentError("supervisor entry binding timed out")
+        finally:
+            with FileLock(directory / ".entry-message.lock", timeout=5):
+                (directory / "entry-request.json").unlink(missing_ok=True)
+                (directory / "entry-response.json").unlink(missing_ok=True)
+
+
+async def serve_entry_bindings(
+    directory: Path, instance: str, stopped: asyncio.Event, bind: Callable[[str], None]
+) -> None:
+    last_id: object = None
+    response: dict[str, object] | None = None
+    while not stopped.is_set():
+        try:
+            with FileLock(directory / ".entry-message.lock", timeout=0):
+                path = directory / "entry-request.json"
+                request = read_document(path) if path.is_file() else {}
+                if request.get("id") and request["id"] != last_id:
+                    last_id = request["id"]
+                    response = {"id": last_id, "instance": instance, "bound": False}
+                    expires, key = request.get("expiresAt"), request.get("publicKey")
+                    if (
+                        request.get("instance") == instance
+                        and type(expires) in (int, float)
+                        and cast(float, expires) > time.time()
+                        and isinstance(key, str)
+                    ):
+                        try:
+                            bind(key)
+                            response["bound"] = True
+                        except ValueError:
+                            pass
+                if response is not None and request.get("id") == response["id"]:
+                    write_document(directory / "entry-response.json", response)
+                    response = None
+        except (OSError, EnvironmentError):
+            # A suspended native reader must not block the public listener.
+            pass
+        try:
+            await asyncio.wait_for(stopped.wait(), timeout=0.05)
+        except TimeoutError:
+            pass
 
 
 def _boot_identity() -> dict[str, str]:

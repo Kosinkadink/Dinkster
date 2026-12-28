@@ -32,6 +32,7 @@ from dinkster_store.primitives import open_read, read_text
 
 from .environment_listener import PublicListener, read_response_compression, read_runtime_offline
 from .environment_process import (
+    bind_process_entry,
     cancel_pending_process,
     observe_legacy_process,
     prepare_process,
@@ -863,7 +864,9 @@ def engine_provenance(root: Path, name: str) -> dict[str, object] | None:
     }
 
 
-def engine_connection(root: Path, name: str, *, owner: str | None = None) -> dict[str, str]:
+def engine_connection(
+    root: Path, name: str, *, owner: str | None = None, entry_public_key: str | None = None
+) -> dict[str, str]:
     """The verified supervisor endpoint and public instance identity, never its shutdown token."""
     _validate_name(name)
     generation = read_current(root)
@@ -875,6 +878,10 @@ def engine_connection(root: Path, name: str, *, owner: str | None = None) -> dic
     inspected = _inspect(record)
     if not _identity_matches(inspected):
         raise EnvironmentError("engine supervisor identity is not verified")
+    if entry_public_key is not None:
+        instance = cast("str", inspected["instance"])
+        directory = _process_directory(_runtime_path(root, name, cast("int", generation)), instance)
+        bind_process_entry(directory, instance, entry_public_key)
     return {key: cast("str", inspected[key]) for key in ("url", "instance")}
 
 

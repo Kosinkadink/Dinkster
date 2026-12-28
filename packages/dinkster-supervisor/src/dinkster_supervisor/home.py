@@ -214,6 +214,7 @@ from dinkster_store.http_endpoints import (
     invalid_request,
 )
 from dinkster_store.http_policy import install_response_compression
+from dinkster_store.machine_authority import MachineAuthority, install_machine_authority
 from dinkster_store.primitives import read_text, replace_file
 from dinkster_store.run_selection import hold_selection
 from filelock import FileLock
@@ -809,6 +810,7 @@ class Home:
         default_root: Path | None = None,
     ) -> None:
         self.link = EngineLink(state="stopped")
+        self.machine_authority = MachineAuthority()
         self.home_id = uuid4().hex
         self.desktop_update = DesktopUpdate(self)
         self.remote_access = RemoteAccessConsent(dinkster_home())
@@ -1606,6 +1608,27 @@ async def _route(request: web.Request) -> web.StreamResponse:
         headers["X-Dinkster-Home"] = home.home_id
         headers["X-Dinkster-Selection"] = str(home.selection_epoch)
         request = request.clone(headers=headers)
+    if request.path.startswith("/api/packs/install/"):
+        target, epoch = home.target, home.selection_epoch
+        if target is None or installation_context(target.root) is not None:
+            return EndpointError(
+                503, "installation-manager-unavailable", "A local managed installation is required."
+            ).response()
+        try:
+            connection = await asyncio.to_thread(
+                engine_connection,
+                target.root,
+                target.engine,
+                entry_public_key=home.machine_authority.public_key,
+            )
+        except (OSError, ValueError):
+            return EndpointError(
+                503, "installation-manager-unavailable", "The managed entry is unavailable."
+            ).response()
+        if epoch != home.selection_epoch or connection["url"].rstrip("/") != home.link.base_url:
+            return EndpointError(
+                409, "installation-changed", "The open installation changed."
+            ).response()
     # No suspension after binding validation: the proxy captures this selection's
     # URL and registers for selection-change cancellation before its first await.
     origin = request.headers.get("Origin")
@@ -2739,6 +2762,7 @@ def create_home_app(
 
     app.middlewares.append(browser_boundary)
     install_cors(app, app[CORS_KEY])
+    install_machine_authority(app, home.machine_authority)
 
     async def disconnect_engine_clients() -> None:
         # Clients of the previous engine reconnect to whichever engine is open now.
