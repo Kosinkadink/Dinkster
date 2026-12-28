@@ -345,9 +345,9 @@ class _PartnerRun:
         if self._ended or time.time() >= self._expiry:
             raise AccountError("The partner run has ended or expired")
 
-    def bind(self, invocation: Invocation) -> BoundPartnerOperation | None:
+    async def bind(self, invocation: Invocation) -> BoundPartnerOperation | None:
         self.require_live()
-        return BoundPartnerOperation.bind(self, invocation)
+        return await BoundPartnerOperation.bind(self, invocation)
 
     async def gateway_request(
         self,

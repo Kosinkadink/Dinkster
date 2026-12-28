@@ -18,7 +18,7 @@ from dinkster_protocol.partner_operations import (
     validate_partner_message,
 )
 from dinkster_schema import TypeExpr
-from dinkster_values import IMAGE_TYPE, MASK_TYPE
+from dinkster_values import IMAGE_TYPE, MASK_TYPE, EncodedPayload, iter_value_tree
 from dinkster_values.image_codec import render_image_png, render_mask_png
 
 from .account import AccountError
@@ -83,7 +83,7 @@ class BoundPartnerOperation:
         self.lock = asyncio.Lock()
 
     @classmethod
-    def bind(cls, run: _PartnerRun, invocation: Invocation) -> BoundPartnerOperation | None:
+    async def bind(cls, run: _PartnerRun, invocation: Invocation) -> BoundPartnerOperation | None:
         if not invocation.node_type.startswith("dinkster.remote."):
             return None
         if invocation.job_ref is None or str(UUID(invocation.job_ref)) != run.run_id:
@@ -104,6 +104,15 @@ class BoundPartnerOperation:
             invocation.effective_schema.version,
         ):
             raise AccountError("Partner invocation differs from the admitted schema")
+        for value in invocation.inputs.values():
+            for leaf in iter_value_tree(value):
+                if (
+                    isinstance(leaf.payload, EncodedPayload)
+                    and leaf.payload.is_deferred_unmaterialized
+                ):
+                    await leaf.payload.materialize_async()
+        # Materialization may wait for a worker while the authorized run ends.
+        run.require_live()
         bound = cls(run, invocation, str(call["id"]))
         selectors = cast(Mapping[str, object], call["inputs"])
         if any(bound.inputs.get(name) != value for name, value in selectors.items()):

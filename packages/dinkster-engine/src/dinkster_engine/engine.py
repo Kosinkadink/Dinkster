@@ -327,7 +327,7 @@ class ExecutionRuntime:
         default=None, compare=False, repr=False
     )
     """Account-scoped authority pinned at admission, separate from graph and cache data."""
-    partner_operation: Callable[[Invocation], PartnerOperation | None] | None = field(
+    partner_operation: Callable[[Invocation], Awaitable[PartnerOperation | None]] | None = field(
         default=None, compare=False, repr=False
     )
     """Engine-owned factory binding partner operations to the actual invocation."""
@@ -2604,7 +2604,9 @@ class Engine:
             )
             partner_factory = self._runtime().partner_operation
             if partner_factory is not None:
-                invocation = replace(invocation, partner_operation=partner_factory(invocation))
+                invocation = replace(
+                    invocation, partner_operation=await partner_factory(invocation)
+                )
             if schema.selector is not None:
                 started, started_at_ns = start_execution()
                 try:

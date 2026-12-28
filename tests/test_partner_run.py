@@ -504,10 +504,13 @@ def test_native_partner_admission_is_host_scoped_and_revocable(tmp_path: Path) -
     run_scenario(scenario())
 
 
-def test_native_partner_references_bind_exact_uploads_and_submission() -> None:
+@pytest.mark.parametrize("deferred", [False, True])
+def test_native_partner_references_bind_exact_uploads_and_submission(deferred: bool) -> None:
+    from dataclasses import replace
+
     import numpy as np
     from dinkster_inference_wire.media_wire import register_media_types
-    from dinkster_values import IMAGE_TYPE, MASK_TYPE
+    from dinkster_values import IMAGE_TYPE, MASK_TYPE, EncodedPayload, Value
     from dinkster_values.image_codec import annotate_mask, render_image_png, render_mask_png
 
     async def scenario() -> None:
@@ -540,6 +543,16 @@ def test_native_partner_references_bind_exact_uploads_and_submission() -> None:
                 require_live=lambda: None,
                 gateway_request=gateway_request,
                 _manifest={"steps": [{"id": "step", "schema_signature": "schema"}]},
+                _calls=[
+                    {
+                        "id": "step",
+                        "path": "image",
+                        "nodeType": "dinkster.remote.references",
+                        "schemaVersion": 1,
+                        "inputs": {},
+                    }
+                ],
+                _operations={},
             ),
         )
         schema = NodeSchema(
@@ -551,20 +564,39 @@ def test_native_partner_references_bind_exact_uploads_and_submission() -> None:
                 Input("mask", TypeExpr.asset_of(TypeExpr.concrete(MASK_TYPE))),
             ),
         )
-        operation = BoundPartnerOperation(
+
+        def reference(kind: str, value: object) -> Value:
+            wrapped = registry.wrap(kind, value)
+            if not deferred:
+                return wrapped
+            spec = registry.spec(kind)
+            data = spec.encode(value)
+
+            async def read(_profile: object) -> bytes:
+                return data
+
+            return replace(
+                wrapped,
+                payload=EncodedPayload.from_deferred(
+                    kind, kind, "image-worker", len(data), spec.decode, read, lambda: None
+                ),
+            )
+
+        operation = await _PartnerRun.bind(
             run,
             Invocation(
                 "invocation",
                 "image",
                 schema.node_type,
                 {
-                    "images": registry.wrap(f"list<{IMAGE_TYPE}>", [image]),
-                    "mask": registry.wrap(MASK_TYPE, mask),
+                    "images": registry.wrap(f"list<{IMAGE_TYPE}>", [reference(IMAGE_TYPE, image)]),
+                    "mask": reference(MASK_TYPE, mask),
                 },
                 schema,
+                job_ref=run.run_id,
             ),
-            "step",
         )
+        assert operation is not None
         expected = {"images": [render_image_png(image)], "mask": render_mask_png(mask)}
         descriptors = {
             name: [

@@ -100,7 +100,7 @@ def test_partner_operations_bind_to_the_actual_isolated_invocation(tmp_path: Pat
         )
         seen: list[tuple[str, str]] = []
 
-        def bind(invocation: Invocation):
+        async def bind(invocation: Invocation):
             async def operation(name: str, document: Mapping[str, object], payload: bytes = b""):
                 assert name == "read" and document == {"offset": 3} and payload == b""
                 seen.append((invocation.job_ref or "", invocation.node_id))
