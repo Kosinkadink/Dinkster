@@ -491,7 +491,9 @@ def _start_engine(
     }
     environment = dict(os.environ)
     # Windows CUDA treats an empty value as unrestricted visibility.
-    environment["CUDA_VISIBLE_DEVICES"] = ",".join(gpus) or ("-1" if sys.platform == "win32" else "")
+    environment["CUDA_VISIBLE_DEVICES"] = ",".join(gpus) or (
+        "-1" if sys.platform == "win32" else ""
+    )
     base_manifest = target / "base-manifest.json"
     if (
         sys.platform == "linux"
