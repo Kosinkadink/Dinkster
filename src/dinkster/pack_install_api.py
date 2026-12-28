@@ -12,15 +12,17 @@ from typing import cast
 import aiohttp
 from aiohttp import web
 from dinkster_server import PathRedactor, principal_for
-from dinkster_server.routes.packs import (
+from dinkster_shared_routes.pack_jobs import (
     INSTALL_KEY,
+    PATH,
     ApplyBody,
     InstallControls,
+    PackJobManager,
+    PackJobRequest,
     PreparationBody,
     PrepareBody,
     install_routes_group,
 )
-from dinkster_shared_routes.pack_jobs import PATH, PackJobManager, PackJobRequest
 from dinkster_store.http_endpoints import EndpointError, Handler, install_routes
 from dinkster_store.machine_authority import (
     CALLER_KEY,

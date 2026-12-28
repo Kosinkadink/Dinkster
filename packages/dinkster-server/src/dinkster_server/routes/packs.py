@@ -16,7 +16,6 @@ from dinkster_store.http_endpoints import EndpointError, JsonBody, Routes
 from ..app import PACK_SETTINGS_KEY, STATE_KEY, PackInfo
 
 routes = Routes("packs", error_headers={"Cache-Control": "no-store"})
-install_routes_group = Routes("packs", error_headers={"Cache-Control": "no-store"})
 activation_routes = Routes("packs", error_headers={"Cache-Control": "no-store"})
 reload_routes = Routes("packs", error_headers={"Cache-Control": "no-store"})
 
@@ -27,56 +26,8 @@ class PackParams:
 
 
 @dataclass(frozen=True)
-class PackSelection:
-    pack: str
-    version: str
-
-
-@dataclass(frozen=True)
-class PrepareBody:
-    packs: list[PackSelection]
-    project: str
-    revision: int
-    scope: str
-
-    def __post_init__(self) -> None:
-        if not 1 <= len(self.packs) <= 64:
-            raise ValueError("packs must contain 1 to 64 exact selections")
-        if not self.project or self.revision < 1:
-            raise ValueError("Supply an explicit project and its observed revision")
-        if self.scope not in {"every-project", "only-project"}:
-            raise ValueError("Choose the project scope")
-
-
-@dataclass(frozen=True)
-class PreparationBody:
-    preparation: str
-
-
-@dataclass(frozen=True)
-class ApplyBody:
-    preparation: str
-    confirmation: str
-    scope: str
-
-    def __post_init__(self) -> None:
-        if not self.preparation or not self.confirmation or not self.confirmation.isascii():
-            raise ValueError("Supply the preparation and its reviewed confirmation")
-        if self.scope not in {"every-project", "only-project"}:
-            raise ValueError("Confirm the reviewed project scope")
-
-
-@dataclass(frozen=True)
 class ActivationBody:
     generation: int | None = None
-
-
-@dataclass(frozen=True)
-class InstallControls:
-    prepare: Callable[[web.Request, PrepareBody], Awaitable[web.Response]]
-    status: Callable[[web.Request, PreparationBody], Awaitable[web.Response]]
-    cancel: Callable[[web.Request, PreparationBody], Awaitable[web.Response]]
-    apply: Callable[[web.Request, ApplyBody], Awaitable[web.Response]]
 
 
 @dataclass(frozen=True)
@@ -91,7 +42,6 @@ class ReloadControls:
     remove: Callable[[web.Request, PackParams], Awaitable[web.Response]]
 
 
-INSTALL_KEY: web.AppKey[InstallControls] = web.AppKey("pack_install_controls")
 ACTIVATION_KEY: web.AppKey[ActivationControls] = web.AppKey("pack_activation_controls")
 RELOAD_KEY: web.AppKey[ReloadControls] = web.AppKey("pack_reload_controls")
 
@@ -168,58 +118,6 @@ async def update_settings(
             500, "pack-settings-unavailable", f"pack settings could not be persisted: {error}"
         ) from error
     return web.json_response(_settings_wire(params.pack_id, info, schema, values))
-
-
-@install_routes_group.post(
-    "/api/packs/install/prepare",
-    audience={"frontend"},
-    capability="settings:write",
-    operator=True,
-    person_only=True,
-    body=PrepareBody,
-    strict=True,
-)
-async def prepare(request: web.Request, *, body: PrepareBody) -> web.Response:
-    return await request.app[INSTALL_KEY].prepare(request, body)
-
-
-@install_routes_group.post(
-    "/api/packs/install/preparation/status",
-    audience={"frontend"},
-    capability="settings:write",
-    operator=True,
-    person_only=True,
-    body=PreparationBody,
-    strict=True,
-)
-async def preparation_status(request: web.Request, *, body: PreparationBody) -> web.Response:
-    return await request.app[INSTALL_KEY].status(request, body)
-
-
-@install_routes_group.post(
-    "/api/packs/install/preparation/cancel",
-    audience={"frontend"},
-    capability="settings:write",
-    operator=True,
-    person_only=True,
-    body=PreparationBody,
-    strict=True,
-)
-async def preparation_cancel(request: web.Request, *, body: PreparationBody) -> web.Response:
-    return await request.app[INSTALL_KEY].cancel(request, body)
-
-
-@install_routes_group.post(
-    "/api/packs/install/apply",
-    audience={"frontend"},
-    capability="settings:write",
-    operator=True,
-    person_only=True,
-    body=ApplyBody,
-    strict=True,
-)
-async def apply(request: web.Request, *, body: ApplyBody) -> web.Response:
-    return await request.app[INSTALL_KEY].apply(request, body)
 
 
 @activation_routes.get("/api/install/activation", audience={"operator"}, capability="settings:read")
