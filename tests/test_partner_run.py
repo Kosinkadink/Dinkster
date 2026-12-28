@@ -306,6 +306,110 @@ def test_partner_media_is_private_and_reads_only_owned_verified_bytes() -> None:
     run_scenario(scenario())
 
 
+def test_native_partner_references_bind_exact_uploads_and_submission() -> None:
+    import numpy as np
+    from dinkster_inference_wire.media_wire import register_media_types
+    from dinkster_values import IMAGE_TYPE, MASK_TYPE
+    from dinkster_values.image_codec import annotate_mask, render_image_png, render_mask_png
+
+    async def scenario() -> None:
+        registry = TypeRegistry()
+        register_media_types(registry)
+        image = np.array([[[1, 0, 0], [0, 0.5, 1]]], dtype=np.float32)
+        mask = annotate_mask(
+            np.array([[0.25, 0.75]], dtype=np.float32),
+            polarity="coverage",
+            semantic="selection",
+        )
+        base, job_id = "http://127.0.0.1:1", str(uuid4())
+        uploaded: dict[str, bytes] = {}
+
+        async def gateway_request(
+            method: str, path: str, *args: object, **kwargs: object
+        ) -> object:
+            if path == "/v1/uploads":
+                data = cast(bytes, kwargs["payload"])
+                digest = digest_bytes(data)
+                uploaded[digest] = data
+                return {"digest": digest}
+            return {"job": {"jobId": job_id}}
+
+        run = cast(
+            _PartnerRun,
+            SimpleNamespace(
+                run_id=str(uuid4()),
+                services=Services("test", base, base, base, "gateway"),
+                require_live=lambda: None,
+                gateway_request=gateway_request,
+                _manifest={"steps": [{"id": "step", "schema_signature": "schema"}]},
+            ),
+        )
+        schema = NodeSchema(
+            "dinkster.remote.references",
+            body=(
+                Input(
+                    "images", TypeExpr.asset_of(TypeExpr.concrete(IMAGE_TYPE)), accepts_list=True
+                ),
+                Input("mask", TypeExpr.asset_of(TypeExpr.concrete(MASK_TYPE))),
+            ),
+        )
+        operation = BoundPartnerOperation(
+            run,
+            Invocation(
+                "invocation",
+                "image",
+                schema.node_type,
+                {
+                    "images": registry.wrap(f"list<{IMAGE_TYPE}>", [image]),
+                    "mask": registry.wrap(MASK_TYPE, mask),
+                },
+                schema,
+            ),
+            "step",
+        )
+        expected = {"images": [render_image_png(image)], "mask": render_mask_png(mask)}
+        descriptors = {
+            name: [
+                {
+                    "digest": digest_bytes(data),
+                    "name": f"{name}.png",
+                    "size": len(data),
+                    "mediaType": "image/png",
+                }
+                for data in (values if isinstance(values, list) else [values])
+            ]
+            for name, values in expected.items()
+        }
+        inputs = {"images": descriptors["images"], "mask": descriptors["mask"][0]}
+        submission = {
+            "nodeType": schema.node_type,
+            "schemaVersion": schema.version,
+            "schemaSignature": "schema",
+            "inputs": inputs,
+            "routing": {"mode": "pooled"},
+            "resultDelivery": "client",
+        }
+        request = {"gateway": base, "submission": submission}
+        with pytest.raises(AccountError, match="actual invocation"):
+            await operation("submit", request)
+        for values in expected.values():
+            for data in values if isinstance(values, list) else [values]:
+                upload = {"gateway": base, "digest": digest_bytes(data), "offset": 0, "final": True}
+                await operation("upload", upload, data)
+                with pytest.raises(AccountError, match="retry changed bytes"):
+                    await operation("upload", upload, bytes([data[0] ^ 1]) + data[1:])
+        assert uploaded == {
+            digest_bytes(data): data
+            for values in expected.values()
+            for data in (values if isinstance(values, list) else [values])
+        }
+        with pytest.raises(AccountError, match="actual invocation"):
+            await operation("submit", {**request, "submission": {**submission, "inputs": {}}})
+        assert (await operation("submit", request))[0] == {"job": {"jobId": job_id}}
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize(
     "delivery",
     [

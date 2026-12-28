@@ -17,6 +17,9 @@ from dinkster_protocol.partner_operations import (
     PARTNER_MEDIA_BYTES,
     validate_partner_message,
 )
+from dinkster_schema import TypeExpr
+from dinkster_values import IMAGE_TYPE, MASK_TYPE
+from dinkster_values.image_codec import render_image_png, render_mask_png
 
 from .account import AccountError
 
@@ -24,7 +27,9 @@ if TYPE_CHECKING:
     from .partner_run import _PartnerRun
 
 
-def _inputs(value: object, assets: dict[str, AssetRef]) -> object:
+def _inputs(
+    value: object, assets: dict[str, AssetRef], expected: TypeExpr | None = None, name: str = ""
+) -> object:
     if isinstance(value, AssetRef):
         assets[value.digest] = value
         return {
@@ -36,9 +41,17 @@ def _inputs(value: object, assets: dict[str, AssetRef]) -> object:
     if isinstance(value, Mapping):
         return {key: _inputs(child, assets) for key, child in value.items()}
     if isinstance(value, list | tuple):
-        return [_inputs(child, assets) for child in value]
+        element = expected.element if expected is not None and expected.kind == "list" else expected
+        return [_inputs(child, assets, element, name) for child in value]
     if value is None or isinstance(value, str | int | float | bool):
         return value
+    if expected is not None and expected.kind == "asset" and expected.element is not None:
+        kind = expected.element.runtime_type_id()
+        if kind in (IMAGE_TYPE, MASK_TYPE):
+            # Bind renderer-derived bytes before trusting any worker upload or submission.
+            data = render_mask_png(value) if kind == MASK_TYPE else render_image_png(value)
+            asset = AssetRef(digest_bytes(data), f"{name}.png", len(data), "image/png")
+            return _inputs(asset, assets)
     raise AccountError("Partner inputs must be JSON or asset references")
 
 
@@ -51,7 +64,13 @@ class BoundPartnerOperation:
         self.invocation_id = str(uuid5(UUID(run.run_id), invocation.node_id))
         self.assets: dict[str, AssetRef] = {}
         self.inputs = {
-            name: _inputs(value.resolve(), self.assets) for name, value in invocation.inputs.items()
+            name: _inputs(
+                value.resolve(),
+                self.assets,
+                spec.type if (spec := invocation.effective_schema.input(name)) else None,
+                name,
+            )
+            for name, value in invocation.inputs.items()
         }
         self.job_id: str | None = None
         self.submission: dict[str, object] | None = None
