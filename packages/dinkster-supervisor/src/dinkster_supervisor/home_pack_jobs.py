@@ -7,7 +7,8 @@ import json
 import secrets
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
+from contextlib import ExitStack
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import cast
 
@@ -41,6 +42,7 @@ from dinkster_store.machine_authority import (
     credential_verifier,
 )
 from dinkster_store.primitives import read_text
+from dinkster_store.run_selection import hold_selection
 
 from .environment_runtime import engine_connection
 from .environment_state import read_environment_identity
@@ -49,13 +51,24 @@ from .home_setup import SetupJobs, SetupRefused
 _ROOT_KEY: web.RequestKey[Path] = web.RequestKey("pack_job_installation")
 
 
-@dataclass(frozen=True)
+@dataclass
 class _PackTarget:
     root: Path
     project: str
     origin: str
     installation: str
     issuer: str | None
+    home_id: str = field(default_factory=lambda: secrets.token_hex(16))
+    epoch: int = 0
+    instance: str | None = None
+    selection: ExitStack = field(default_factory=ExitStack)
+    watcher: asyncio.Task[None] | None = None
+
+    def retire(self) -> None:
+        self.selection.close()
+        self.instance = None
+        if self.watcher is not None and self.watcher is not asyncio.current_task():
+            self.watcher.cancel()
 
 
 class PackJobs:
@@ -433,7 +446,7 @@ class PackJobs:
                     basePath=TARGET_PREFIX + key[2],
                     installationId=target.installation,
                     engine="main",
-                    instance=task.result()["instance"],
+                    instance=target.instance or task.result()["instance"],
                     authentication="target-required",
                 )
         return result
@@ -526,6 +539,7 @@ class PackJobs:
         if state["state"] != "available":
             raise EndpointError(503, "target-unavailable", "The installed engine is not available.")
         if await asyncio.to_thread(read_environment_identity, target.root) != target.installation:
+            target.retire()
             raise EndpointError(409, "installation-changed", "The reviewed sibling changed.")
         connection = await self._target_connection(key, caller)
         # This assertion only restricts routing. The target must authenticate
@@ -536,11 +550,32 @@ class PackJobs:
             target_project=target.project,
             target_issuer=target.issuer,
         )
+        headers = self._authority.forward_context(restricted, body.method, body.path, body.verifier)
+        if body.path.partition("?")[0] in {
+            "/api/environment",
+            "/api/project-runs",
+            "/api/workflows/check",
+        }:
+            headers.update(
+                {
+                    "X-Dinkster-Home": target.home_id,
+                    "X-Dinkster-Selection": str(target.epoch),
+                }
+            )
         return {
             "url": connection["url"],
-            "headers": self._authority.forward_context(
-                restricted, body.method, body.path, body.verifier
-            ),
+            "instance": connection["instance"],
+            "headers": headers,
+            "selection": {
+                "role": "home",
+                "homeId": target.home_id,
+                "selectionEpoch": target.epoch,
+                "open": {
+                    "root": str(target.root),
+                    "engine": "main",
+                    "installationId": target.installation,
+                },
+            },
         }
 
     async def _target_connection(
@@ -563,8 +598,40 @@ class PackJobs:
             ):
                 if response.status != 200 or response.headers.get(TARGET_CONTEXT_HEADER) != "1":
                     raise ValueError("Target authentication context is unsupported")
+            async with self._lock:
+                if target.instance != connection["instance"]:
+                    target.retire()
+                    target.epoch += 1
+                    target.selection.enter_context(
+                        hold_selection(target.home_id, target.epoch, independent=True)
+                    )
+                    target.instance = connection["instance"]
+
+                    async def watch() -> None:
+                        try:
+                            while True:
+                                await asyncio.sleep(0.5)
+                                observed = await asyncio.to_thread(
+                                    engine_connection, target.root, "main"
+                                )
+                                if (
+                                    observed != connection
+                                    or await asyncio.to_thread(
+                                        read_environment_identity, target.root
+                                    )
+                                    != target.installation
+                                ):
+                                    return
+                        except (OSError, ValueError):
+                            pass
+                        finally:
+                            if target.watcher is asyncio.current_task():
+                                target.retire()
+
+                    target.watcher = asyncio.create_task(watch())
             return connection
         except (OSError, ValueError, aiohttp.ClientError, TimeoutError):
+            target.retire()
             raise EndpointError(
                 503,
                 "target-unavailable",
@@ -572,11 +639,17 @@ class PackJobs:
             ) from None
 
     async def close(self) -> None:
-        tasks = tuple(self._reconnecting.values())
+        watchers = tuple(
+            target.watcher for target in self._targets.values() if target.watcher is not None
+        )
+        for target in self._targets.values():
+            target.retire()
+        tasks = (*self._reconnecting.values(), *watchers)
         for task in tasks:
             if not task.done():
                 task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*self._reconnecting.values(), return_exceptions=True)
+        await asyncio.gather(*watchers, return_exceptions=True)
         async with self._lock:
             self._capabilities.clear()
             self._bindings.clear()

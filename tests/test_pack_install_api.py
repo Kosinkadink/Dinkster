@@ -316,6 +316,8 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
 
         @probe.post("/api/target-edit", audience={"frontend"}, capability="assets:write")
         async def edit(request: web.Request) -> web.Response:
+            assert "X-Dinkster-Home" not in request.headers
+            assert "X-Dinkster-Selection" not in request.headers
             edits.append("saved")
             return web.json_response({"saved": True})
 
@@ -351,6 +353,13 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
                         )
                         return {
                             "url": str(managed.make_url("")).rstrip("/"),
+                            "instance": "target-supervisor",
+                            "selection": {
+                                "role": "home",
+                                "homeId": "retained-target",
+                                "selectionEpoch": 1,
+                                "open": {"root": str(tmp_path), "engine": "main"},
+                            },
                             "headers": home.machine_authority.forward_context(
                                 caller, body.method, body.path, body.verifier
                             ),
@@ -359,6 +368,12 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
                     home_app[TARGET_RESOLVER_KEY] = resolve
                     async with TestClient(TestServer(home_app)) as client:
                         prefix = "/api/packs/install/targets/reviewed"
+                        response = await client.get(prefix + "/supervisor/status")
+                        status = await response.json()
+                        assert status["state"] == "ready"
+                        assert status["homeId"] == "retained-target"
+                        assert status["open"]["root"] == str(tmp_path)
+                        assert status["instance"] == "target-supervisor"
                         for credential, expected in (
                             (None, 401),
                             ("other", 401),
@@ -375,7 +390,12 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
                         )
                         assert response.status == 403, await response.text()
                         response = await client.post(
-                            prefix + "/api/target-edit", headers={"Authorization": "Bearer owner"}
+                            prefix + "/api/target-edit",
+                            headers={
+                                "Authorization": "Bearer owner",
+                                "x-dinkster-home": "forged",
+                                "X-DINKSTER-SELECTION": "100",
+                            },
                         )
                         assert response.status == 200, await response.text()
                         assert await response.json() == {"saved": True}

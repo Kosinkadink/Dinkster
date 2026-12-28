@@ -339,6 +339,11 @@
   target and resume without reinstalling. Its browser cookie stays scoped to the
   target path, and opening it does not change Home's shared engine selection or
   disconnect unrelated editors. Target sign-out or expiry ends its editing access.
+  Each retained target holds an independent server-owned Run selection. Its status
+  identifies the opened installation, and its authenticated environment supplies
+  the current Run destination. Project, identity and permission rechecks still
+  apply. Retiring that target invalidates its queued runs without retiring Home's
+  ordinary selection or another retained target.
   Native/WSL bridge requests refuse.
   Remote, agent and delegated callers cannot use these routes. Authenticated
   loopback callers require a nondelegated human with settings-write authority.
