@@ -343,6 +343,19 @@
   asset reads its editor needs under existing permissions. Records, history, jobs
   and events stay project-specific; unrelated projects, private local bindings,
   unrecorded inventory and machine-wide administration refuse through this path.
+  Run journals and result offers require live or durable initiating-project
+  provenance; a missing history record never grants access to a retired run.
+  The editor can cancel its own account sign-in and read immutable modules from
+  the active extension snapshot. Model presence and folder/resource reads keep
+  their existing permissions and project selection. Omitted project on folder
+  listings means the initiating project, not the default project; explicit other
+  projects refuse. Retained folder listings exclude pending machine settings and
+  cannot administer mounts. Opaque workflow uploads stage immutable bytes in the
+  authorized scope; saving a library record binds them to the initiating project.
+  Classified additions require that project explicitly. Generic node lookups,
+  node-function calls and pack HTTP routes have no project-safe dispatch contract
+  here and refuse, as do private trash, local-upload proof routes and broad
+  composition/diagnostic/settings reads.
   Each retained target holds an independent server-owned Run selection. Its status
   identifies the opened installation, and its authenticated environment supplies
   the current Run destination. Project, identity and permission rechecks still

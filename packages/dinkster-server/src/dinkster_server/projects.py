@@ -189,6 +189,27 @@ async def validate_project(
         raise web.HTTPServiceUnavailable(text=str(error)) from error
 
 
+async def validate_run_project(request: web.Request, scope: str, identifier: str) -> None:
+    target = retained_project(request)
+    if target is None:
+        return
+    from .app import STATE_KEY
+    from .history import HISTORY_KEY
+
+    job = request.app[STATE_KEY].queue.job_for_run(identifier)
+    if job is not None:
+        if job.scope == scope and job.project == target:
+            return
+    else:
+        history = request.app.get(HISTORY_KEY)
+        if (
+            history is not None
+            and await asyncio.to_thread(history.get, scope, identifier, project=target) is not None
+        ):
+            return
+    raise EndpointError(404, "unknown-run", "No such project run.")
+
+
 async def validate_record_project(request: web.Request, scope: str, identifier: str) -> None:
     if retained_project(request) is None:
         return

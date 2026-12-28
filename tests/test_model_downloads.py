@@ -538,10 +538,18 @@ def test_individual_model_hiding_is_project_scoped_and_revision_bound(
 def test_declared_model_plan_pins_metadata_without_downloading_and_respects_folders(
     tmp_path: Path, provenance: ProvenanceStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from aiohttp.test_utils import TestClient, TestServer
+    import time
+
+    from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
     from dinkster_assets import MountTable, huggingface
     from dinkster_server import create_app
     from dinkster_server.auth import Principal, StaticBearerAuthenticator
+    from dinkster_store.machine_authority import (
+        MachineAuthority,
+        MachineCaller,
+        credential_verifier,
+        install_machine_receiver,
+    )
 
     from dinkster.model_downloads import ModelDownloads, shared_model_mounts
     from dinkster.model_downloads_api import add_model_download_routes
@@ -605,6 +613,8 @@ def test_declared_model_plan_pins_metadata_without_downloading_and_respects_fold
 
     async def scenario() -> None:
         app = create_app(make_engine, SCHEMAS, authenticator=auth)
+        authority = MachineAuthority()
+        install_machine_receiver(app, authority.public_key)
         add_model_download_routes(app, downloads)
         client = TestClient(TestServer(app), headers={"Authorization": "Bearer operator"})
         await client.start_server()
@@ -747,6 +757,27 @@ def test_declared_model_plan_pins_metadata_without_downloading_and_respects_fold
                 "status": "folder-disabled",
                 "disabledLocations": ["studio"],
                 "detail": "Folder not enabled for this project",
+                "name": body["name"],
+                "kind": body["kind"],
+            }
+            path = "/api/models/presence"
+            forwarded = authority.forward_context(
+                MachineCaller(
+                    True, time.time() + 30, target_person="owner", target_project="other"
+                ),
+                "POST",
+                path,
+                credential_verifier(
+                    make_mocked_request("POST", path, headers={"Authorization": "Bearer operator"})
+                ),
+            )
+            response = await client.post(
+                path, json={**presence, "project": "other"}, headers=forwarded
+            )
+            assert response.status == 200, await response.text()
+            assert (await response.json())["models"][0] == {
+                "status": "missing",
+                "plannable": True,
                 "name": body["name"],
                 "kind": body["kind"],
             }

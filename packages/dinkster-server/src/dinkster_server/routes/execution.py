@@ -21,7 +21,7 @@ from ..auth import LOCAL_PRINCIPAL, principal_for, resolve_scope
 from ..execution_journal import EXECUTION_JOURNAL_KEY
 from ..history import HISTORY_KEY
 from ..paging import decode_cursor, encode_cursor
-from ..projects import retained_project
+from ..projects import retained_project, validate_run_project
 from ..queue import Job
 
 routes = Routes("execution")
@@ -418,6 +418,7 @@ async def delete_history_record(
     request: web.Request, *, params: RunParams, query: ScopeQuery
 ) -> web.Response:
     scope = _scope(request, query.scope, "jobs:cancel")
+    await validate_run_project(request, scope, params.run_id)
     deleted = (
         await asyncio.to_thread(request.app[HISTORY_KEY].delete, scope, params.run_id)
         if _scope_allowed(request, scope, "jobs:cancel")
@@ -477,6 +478,7 @@ class JournalQuery(ScopeQuery):
 )
 async def journal(request: web.Request, *, params: RunParams, query: JournalQuery) -> web.Response:
     scope = _scope(request, query.scope, "jobs:read")
+    await validate_run_project(request, scope, params.run_id)
     page = (
         await asyncio.to_thread(
             request.app[EXECUTION_JOURNAL_KEY].read_scoped,

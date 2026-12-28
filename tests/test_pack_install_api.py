@@ -11,11 +11,18 @@ import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from dinkster_assets import AssetVault, LibraryStore
+from dinkster_assets import AssetVault, LibraryStore, MountDef, MountTable, ProvenanceStore
 from dinkster_graph import Graph
 from dinkster_library import LibraryClient
 from dinkster_registry import InstallError, Lockfile
-from dinkster_server import HistoryStore, PathRedactor, ServerLibrary, create_app
+from dinkster_server import (
+    ExecutionJournal,
+    HistoryStore,
+    JournalStore,
+    PathRedactor,
+    ServerLibrary,
+    create_app,
+)
 from dinkster_server.app import STATE_KEY
 from dinkster_server.auth import Principal, StaticBearerAuthenticator
 from dinkster_server.history import record_from_job
@@ -35,6 +42,9 @@ from dinkster_supervisor.home import Home, OpenTarget, create_home_app
 import dinkster.pack_install_api as routes
 from dinkster.compose import ServingComposer
 from dinkster.installer import Installer, lock_local_pack
+from dinkster.model_downloads import ModelDownloads
+from dinkster.model_downloads_api import add_model_download_routes
+from dinkster.mounts_api import MountService, add_mount_routes
 from tests.async_scenarios import run_scenario
 
 
@@ -300,12 +310,14 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
         helper.call("references.engine.attach", engine="12" * 16)
         library = ServerLibrary(AssetVault(tmp_path / "vault"), LibraryStore(helper))
         history = HistoryStore(helper, accepted_path=tmp_path / "accepted.sqlite")
+        journal = ExecutionJournal(JournalStore(tmp_path / "journal.sqlite"))
         app = create_app(
             composition.make_engine,
             composition.schemas,
             allow_origins=["*"],
             library=library,
             history=history,
+            execution_journal=journal,
             authenticator=StaticBearerAuthenticator(
                 {
                     "owner": Principal(
@@ -318,6 +330,7 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
                                     "assets:write",
                                     "jobs:submit",
                                     "jobs:read",
+                                    "jobs:cancel",
                                     "history:read",
                                     "settings:read",
                                     "settings:write",
@@ -346,6 +359,18 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
         )
         routes.add_pack_install_routes(app, manager_path=None, redactor=PathRedactor())
         add_project_routes(app, helper, engine_version="0.0.21")
+        table = MountTable(index_root=tmp_path / "indexes")
+        for project in ("film", "sibling"):
+            folder = tmp_path / (project + "-folder")
+            folder.mkdir()
+            (folder / "source.txt").write_text(project)
+            table.add(MountDef(project + "-folder", folder))
+            table.scan(project + "-folder")
+        mounts = MountService(table, tmp_path / "mounts.toml", allow_changes=True)
+        for project in ("film", "sibling"):
+            mounts.update_project(project, [project + "-folder"], None)
+        add_mount_routes(app, mounts)
+        add_model_download_routes(app, ModelDownloads(mounts, ProvenanceStore(helper)))
         home = Home(installations=lambda: frozenset({tmp_path}))
         authority.bind_entry(home.machine_authority.public_key)
         try:
@@ -381,6 +406,7 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
                 state.queue.pause()
                 client_id = "dinkster-editor:/api/packs/install/targets/reviewed"
                 jobs = {}
+                run_resources = []
                 for project in ("film", "sibling"):
                     job = state.queue.submit(
                         client_id, project, Graph(nodes={}), (), project=project
@@ -395,6 +421,32 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
                         project=project,
                         record=dict(document, assetDigests=[]),
                     )
+                    for run_id in (job.run_id, "retired-" + job.run_id):
+                        if run_id != job.run_id:
+                            helper.call(
+                                "history.append",
+                                scope="local",
+                                project=project,
+                                record=dict(document, runId=run_id, jobRef=run_id, assetDigests=[]),
+                            )
+                        journal.observe(
+                            {"type": "job_state", "jobRef": run_id, "state": "completed"},
+                            scope="local",
+                        )
+                        offer = library.store.offer_result_assets(
+                            "local", run_id, 1, "n", "out", 1, [], complete=True
+                        )
+                        library.store.publish_terminal_result(
+                            "local",
+                            run_id,
+                            1,
+                            [offer.token],
+                            state="completed",
+                            identity={"clientId": client_id, "jobId": project},
+                            artifacts_complete=True,
+                        )
+                        run_resources.append((project, run_id, offer.token))
+                await journal.flush()
                 target = create_supervisor_app(
                     EngineLink(state="ready", base_url=str(engine.make_url("")).rstrip("/")),
                     machine_authority=authority,
@@ -470,9 +522,27 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
                             prefix + "/api/history?scope=local", headers=owner_headers
                         )
                         assert response.status == 200, await response.text()
-                        assert [
+                        assert {
                             record["jobRef"] for record in (await response.json())["records"]
-                        ] == [jobs["film"].run_id]
+                        } == {jobs["film"].run_id, "retired-" + jobs["film"].run_id}
+                        for project, run_id, token in run_resources:
+                            expected = 200 if project == "film" else 404
+                            for suffix, key in (
+                                ("/api/runs/" + run_id + "/journal?scope=local", "records"),
+                                (
+                                    "/api/library/terminal-results/" + run_id + "?scope=local",
+                                    "jobRef",
+                                ),
+                                ("/api/library/result-offers/" + token + "?scope=local", "jobRef"),
+                            ):
+                                response = await client.get(prefix + suffix, headers=owner_headers)
+                                assert response.status == expected, (suffix, await response.text())
+                                if expected == 200:
+                                    value = (await response.json())[key]
+                                    if key == "records":
+                                        assert value[0]["payload"]["jobRef"] == run_id
+                                    else:
+                                        assert value == run_id
                         for project, expected in (("film", 200), ("sibling", 404)):
                             for suffix in (
                                 "/api/jobs/" + quote(client_id, safe="") + "/" + project,
@@ -503,10 +573,50 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
                             "/api/assets/catalog?project=sibling",
                             "/api/assets/catalog?source=unrecorded",
                             "/api/projects",
-                            "/api/mounts",
+                            "/api/mounts?project=sibling",
+                            "/api/mounts?project=default",
+                            "/api/mounts/locations?project=sibling",
+                            "/api/composition",
                         ):
                             response = await client.get(prefix + suffix, headers=owner_headers)
                             assert response.status == 403, (suffix, await response.text())
+                        for suffix in ("/api/mounts", "/api/mounts/locations"):
+                            response = await client.get(prefix + suffix, headers=owner_headers)
+                            assert response.status == 200, await response.text()
+                            folders = await response.json()
+                            assert [row["id"] for row in folders["mounts"]] == ["film-folder"]
+                            assert "sibling-folder" not in str(folders)
+                            assert "pendingRemovals" not in folders
+                            assert folders["mountChangesAllowed"] is False
+                        for project, expected in (("film", 200), ("sibling", 403)):
+                            response = await client.get(
+                                prefix + "/api/mounts/entries?project=" + project,
+                                headers=owner_headers,
+                            )
+                            assert response.status == expected, await response.text()
+                            response = await client.post(
+                                prefix + "/api/models/presence",
+                                headers=owner_headers,
+                                json={
+                                    "scope": "local",
+                                    "project": project,
+                                    "models": [{"name": "missing.bin", "kind": "model/vae"}],
+                                },
+                            )
+                            assert response.status == expected, await response.text()
+                            if expected == 200:
+                                assert (await response.json())["models"][0]["status"] == "missing"
+                            response = await client.post(
+                                prefix + "/api/mounts/locations",
+                                headers=owner_headers,
+                                json={"scope": "local", "project": project, "digests": [digest]},
+                            )
+                            assert response.status == expected, await response.text()
+                        response = await client.get(
+                            prefix + "/api/mounts/sibling-folder/entries?project=film",
+                            headers=owner_headers,
+                        )
+                        assert response.status == 403, await response.text()
                         response = await client.patch(
                             prefix + "/api/library/" + records["sibling"]["id"],
                             headers=owner_headers,
@@ -518,6 +628,15 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
                         )
                         assert response.status == 200, await response.text()
                         assert await response.read() == b"shared bytes"
+                        response = await client.post(
+                            prefix + "/api/assets/access",
+                            headers=owner_headers,
+                            json={"scope": "local", "digests": [digest]},
+                        )
+                        assert response.status == 200, await response.text()
+                        assert (await response.json())["assets"] == [
+                            {"digest": digest, "status": "available"}
+                        ]
                         response = await client.post(
                             prefix + "/api/assets",
                             data=b"film addition",
@@ -566,6 +685,22 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
                                 )
                             event = await socket.receive_json(timeout=5)
                             assert event["jobRef"] == jobs["film"].run_id
+                        for project, expected in (("sibling", 404), ("film", 204)):
+                            retired = "retired-" + jobs[project].run_id
+                            response = await client.delete(
+                                prefix + "/api/history/" + retired + "?scope=local",
+                                headers=owner_headers,
+                            )
+                            assert response.status == expected, await response.text()
+                        # Removing durable provenance cannot expose the remaining log/result.
+                        for suffix in (
+                            "/api/runs/retired-" + jobs["film"].run_id + "/journal?scope=local",
+                            "/api/library/terminal-results/retired-"
+                            + jobs["film"].run_id
+                            + "?scope=local",
+                        ):
+                            response = await client.get(prefix + suffix, headers=owner_headers)
+                            assert response.status == 404, await response.text()
                         target_project = "default"
                         response = await client.get(
                             prefix + "/api/assets/catalog?project=default", headers=owner_headers
@@ -594,6 +729,7 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
                         assert response.status == 503
         finally:
             await home.close()
+            await mounts.close()
             await composer.close()
             helper.close()
 

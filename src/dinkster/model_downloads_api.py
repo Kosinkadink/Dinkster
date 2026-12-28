@@ -25,6 +25,7 @@ from dinkster_server import STATE_KEY
 from dinkster_server.auth import principal_for, resolve_scope
 from dinkster_server.library import ASSET_GRANTS_KEY
 from dinkster_server.lookups import announce_asset_kinds
+from dinkster_server.projects import retained_project, validate_project
 from dinkster_server.routes.models import (
     MODEL_DOWNLOAD_KEY,
     ModelCredentialBody,
@@ -250,7 +251,12 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
         return principal.principal_id, resolve_scope(principal, capability, scope)
 
     def local_status(
-        name: str, kind: str, project: str, asset: AssetRef | None = None
+        name: str,
+        kind: str,
+        project: str,
+        asset: AssetRef | None = None,
+        *,
+        include_disabled: bool = True,
     ) -> dict[str, object] | None:
         """Read project-granted local identity or name bindings without a source lookup."""
         mounts = downloads.mounts
@@ -292,7 +298,11 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
                         "hiddenIdentities": sorted(hidden),
                         "detail": "Model hidden for this project; unhide it in model settings",
                     }
-                disabled = downloads.disabled_locations(asset.digest, project, kind=kind)
+                disabled = (
+                    downloads.disabled_locations(asset.digest, project, kind=kind)
+                    if include_disabled
+                    else ()
+                )
                 if disabled:
                     return {
                         "status": "folder-disabled",
@@ -312,7 +322,7 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
                     "hiddenIdentities": list(identities),
                     "detail": "Model hidden for this project; unhide it in model settings",
                 }
-            disabled = downloads.disabled_name_locations(name, kind)
+            disabled = downloads.disabled_name_locations(name, kind) if include_disabled else ()
             if disabled:
                 return {
                     "status": "folder-disabled",
@@ -384,11 +394,13 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
             authority(request, "assets:read", body.scope)
         except (ValueError, MountsError) as exc:
             raise EndpointError(400, "invalid-request", str(exc)) from exc
+        await validate_project(request, project)
+        include_disabled = retained_project(request) is None
 
         def read() -> list[dict[str, object]]:
             result: list[dict[str, object]] = []
             for name, kind in wanted:
-                found = local_status(name, kind, project)
+                found = local_status(name, kind, project, include_disabled=include_disabled)
                 if found is not None:
                     found.pop("hiddenIdentities", None)
                     result.append({**found, "name": name, "kind": kind})

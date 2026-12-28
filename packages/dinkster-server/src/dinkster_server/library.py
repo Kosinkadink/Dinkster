@@ -1733,9 +1733,12 @@ async def available_assets(
 
 
 async def handle_asset_access(request: web.Request, body: AccessBody) -> web.Response:
+    from .projects import retained_project
     from .routes.trash import media_sources
 
     scope = resolve_scope(principal_for(request), "assets:read", body.scope)
+    if retained_project(request) is not None and any(d.startswith("trash:") for d in body.digests):
+        raise EndpointError(403, "target-route-unavailable", "Private trash is unavailable here.")
     library = request.app[LIBRARY_KEY]
     copies = await media_sources(
         request, scope, [d for d in body.digests if d.startswith("trash:")]
@@ -2558,6 +2561,9 @@ async def handle_result_asset_offer(
         return _json_error(503, "result offer state is unavailable")
     if offer is None:
         return _json_error(404, "no such result offer")
+    from .projects import validate_run_project
+
+    await validate_run_project(request, scope, offer.job_ref)
     return web.json_response(offer.to_wire(), headers={"Cache-Control": "no-store"})
 
 
@@ -2566,6 +2572,9 @@ async def handle_terminal_result(
 ) -> web.Response:
     scope = resolve_scope(principal_for(request), "assets:read", query.scope)
     resolve_scope(principal_for(request), "history:read", scope)
+    from .projects import validate_run_project
+
+    await validate_run_project(request, scope, params.job_ref)
     try:
         result = await asyncio.to_thread(
             request.app[LIBRARY_KEY].store.terminal_result,

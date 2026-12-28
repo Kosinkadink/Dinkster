@@ -1488,10 +1488,20 @@ def test_browser_account_native_flow_cancel_profile_and_local_logout(identity, t
 
 
 async def _browser_account_native_flow(identity, tmp_path):
+    from aiohttp.test_utils import make_mocked_request
+    from dinkster_store.machine_authority import (
+        MachineAuthority,
+        MachineCaller,
+        credential_verifier,
+        install_machine_receiver,
+    )
+
     legacy = bool(identity.get("scope"))
     services = resolve_services(identity_base=identity["base"], catalog_base=identity["base"])
     session = AccountSession(services, home=tmp_path)
     app = web.Application()
+    authority = MachineAuthority()
+    install_machine_receiver(app, authority.public_key)
     install_auth(app)
     add_account_routes(app, session)
 
@@ -1541,7 +1551,26 @@ async def _browser_account_native_flow(identity, tmp_path):
         assert fields["nonce"]
         duplicate = await client.post("/api/account/sign-in", json={})
         assert (await duplicate.json())["authorizationUrl"] == pending["authorizationUrl"]
-        cancelled = await client.delete("/api/account/sign-in")
+        cancel_path = "/api/account/sign-in"
+        cancel_headers = {
+            "Cookie": client.session.cookie_jar.filter_cookies(client.make_url("/"))
+            .output(header="", sep=";")
+            .strip()
+        }
+        cancel_headers.update(
+            authority.forward_context(
+                MachineCaller(
+                    True, time.time() + 30, target_person="account-id", target_project="film"
+                ),
+                "DELETE",
+                cancel_path,
+                credential_verifier(
+                    make_mocked_request("DELETE", cancel_path, headers=cancel_headers)
+                ),
+            )
+        )
+        cancelled = await client.delete(cancel_path, headers=cancel_headers)
+        assert cancelled.status == 200, await cancelled.text()
         assert (await cancelled.json())["signIn"] == {"state": "idle"}
         assert not session.state_path.exists()
         assert not session.token_path.exists()
