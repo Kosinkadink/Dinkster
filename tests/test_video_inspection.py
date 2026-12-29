@@ -10,6 +10,7 @@ from contextlib import closing, contextmanager
 from fractions import Fraction
 from threading import Event
 
+import av
 import numpy as np
 import pytest
 from dinkster_assets import AssetRef, AssetVault, digest_bytes
@@ -27,6 +28,48 @@ from PIL import Image
 from tests.test_video_runtime import _source
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux descriptor containment")
+
+
+def test_bounded_inspection_of_4k_video_keeps_picture_and_repeat_reads(tmp_path):
+    pixels = np.zeros((2160, 3840, 3), dtype=np.uint8)
+    pixels[:, :1920, 0] = 220
+    pixels[:, 1920:, 2] = 180
+    pixels[:1080, :, 1] = 90
+    encoded = io.BytesIO()
+    with av.open(encoded, "w", format="mp4") as output:
+        stream = output.add_stream("libx264", rate=1)
+        stream.width, stream.height = 3840, 2160
+        stream.pix_fmt = "yuv420p"
+        stream.codec_context.thread_count = 1
+        frame = av.VideoFrame.from_ndarray(pixels, format="rgb24")
+        for packet in (*stream.encode(frame), *stream.encode(None)):
+            output.mux(packet)
+    data = encoded.getvalue()
+    vault = AssetVault(tmp_path / "vault")
+    digest = digest_bytes(data)
+    with vault.writer(digest) as writer:
+        writer.write(data)
+        writer.commit()
+    value = video_from_source(AssetRef(digest, "4k.mp4", len(data), resolver=vault))
+    with closing(FrameInspection()) as inspection:
+        first = inspection.inspect(value, {"frame": "0"})
+        assert first is not None
+        repeated = inspection.inspect(value, {"frame": "0"})
+        assert repeated is not None and repeated.data == first.data
+    assert (first.frame_index, first.frame_time) == (0, 0)
+    with Image.open(io.BytesIO(first.data)) as picture:
+        assert picture.size == (1024, 576)
+        bounded = np.asarray(picture)
+        assert bounded[72, 128, 0] > 200
+        assert 75 < bounded[72, 128, 1] < 105
+        assert bounded[504, 896, 2] > 160
+        assert bounded[504, 896, 0] < 20
+        assert bounded[504, 896, 1] < 20
+    with Image.open(io.BytesIO(render_source_frame(value, {"frame": "0"}).data)) as source:
+        assert source.size == (3840, 2160)
+        original = np.asarray(source)
+        assert original[270, 480, 0] > 200
+        assert original[1890, 3360, 2] > 160
 
 
 @pytest.mark.parametrize("representation", ["file", "edited", "components"])

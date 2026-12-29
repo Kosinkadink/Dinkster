@@ -469,6 +469,7 @@ def _apply_case(
             schema_signature=schema_signature(schemas[target_type]),
             automatic_inputs=frozenset(automatic_inputs[local_id] & run_inputs),
             fixed_seed_inputs=tuple(sorted(fixed_seeds[local_id] & run_inputs)),
+            generate_policy=source.generate_policy,
         )
     target_ids = {target_id for target_id, _ in targets.values()}
     for key, node in tuple(nodes.items()):

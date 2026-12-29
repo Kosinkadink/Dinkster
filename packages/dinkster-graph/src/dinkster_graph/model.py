@@ -82,6 +82,12 @@ class GraphNode:
     """Materialized run inputs that were automatic, rather than authored values."""
     fixed_seed_inputs: tuple[str, ...] = ()
     """Seed inputs lowered from outside a frame and not derived per round."""
+    generate_policy: Literal["everyRun"] | None = None
+    """Explicit fresh generation; absence uses the host's generation reuse policy."""
+
+    def __post_init__(self) -> None:
+        if self.generate_policy is not None and self.generate_policy != "everyRun":
+            raise ValueError("generate_policy must be everyRun or absent")
 
 
 PORTS_NODE_ID = "$region"
@@ -293,6 +299,7 @@ def snapshot_graph(graph: Graph) -> Graph:
             schema_signature=node.schema_signature,
             automatic_inputs=frozenset(node.automatic_inputs),
             fixed_seed_inputs=tuple(node.fixed_seed_inputs),
+            generate_policy=node.generate_policy,
         )
 
     return Graph(

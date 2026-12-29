@@ -251,6 +251,8 @@ def graph_to_wire(graph: Graph) -> JsonObject:
             entry["automaticInputs"] = sorted(node.automatic_inputs)
         if node.fixed_seed_inputs:
             entry["fixedSeedInputs"] = list(node.fixed_seed_inputs)
+        if node.generate_policy is not None:
+            entry["generatePolicy"] = node.generate_policy
         nodes[node_id] = entry
     document: JsonObject = {"nodes": nodes}
     if graph.seed_fields:
@@ -377,6 +379,8 @@ def graph_from_wire(wire: Any) -> Graph:
         signature = entry.get("schemaSignature", "")
         if not isinstance(signature, str) or ("schemaSignature" in entry and not signature):
             raise GraphWireError(f"node {node_id}: 'schemaSignature' must be a non-empty string")
+        if "generatePolicy" in entry and entry["generatePolicy"] != "everyRun":
+            raise GraphWireError(f"node {node_id}: 'generatePolicy' must be everyRun or absent")
         inputs_wire = _as_object(entry.get("inputs", {}), f"node {node_id}: 'inputs'")
         automatic_wire = entry.get("automaticInputs", [])
         if not isinstance(automatic_wire, list) or not all(
@@ -417,6 +421,7 @@ def graph_from_wire(wire: Any) -> Graph:
             fixed_seed_inputs=_str_list(
                 entry.get("fixedSeedInputs", []), f"node {node_id}: 'fixedSeedInputs'"
             ),
+            generate_policy=cast('Literal["everyRun"] | None', entry.get("generatePolicy")),
         )
     fields: dict[str, SeedField] = {}
     for key, raw in _as_object(document.get("seedFields", {}), "'seedFields'").items():

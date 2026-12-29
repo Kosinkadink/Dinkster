@@ -267,6 +267,7 @@ from dinkster_graph import (
 )
 from dinkster_graph.model import placement_nodes
 from dinkster_graph.numeric import NUMERIC_OPERATIONS
+from dinkster_graph.validate import native_asset_diagnostics
 from dinkster_image_document import IMAGE_DOCUMENT_MEDIA_TYPE, InvalidDocument, decode_document
 from dinkster_library import LibraryClient
 from dinkster_memory import (
@@ -349,6 +350,7 @@ from dinkster_values import (
     TypeRegistry,
     UnresolvablePayload,
     Value,
+    asset_type_id,
     iter_value_tree,
     list_children,
 )
@@ -404,6 +406,7 @@ from .pack_functions import PackFunctionDispatch, install_pack_functions
 from .pack_settings import PackSettingsStore
 from .pack_surfaces import FrontendModuleRead, PackRouteDispatch, install_pack_surfaces
 from .paging import decode_cursor, encode_cursor
+from .partner_runs import PartnerRunService, partner_call_plan
 from .preflight import (
     ModelLicenseRequired,
     asset_preflight,
@@ -418,6 +421,7 @@ from .preflight import (
 )
 from .queue import TERMINAL_STATES, Job, JobGraphAdmissionError, JobQueue, JobState
 from .redaction import PathRedactor
+from .run_consent import RUN_CONSENT_KEY
 from .secrets import (
     SECRETS_KEY,
     SecretStore,
@@ -1274,6 +1278,7 @@ class ServerState:
             contextlib.nullcontext
         ),
         prepare_job: Callable[[Job], Awaitable[None]] | None = None,
+        finish_run: Callable[[str], Awaitable[None]] | None = None,
         complete_result: Callable[[Job, RunResult], Awaitable[RunResult]] | None = None,
         settle_job: Callable[[Job, JobState], Awaitable[None]] | None = None,
         job_context: (
@@ -1415,6 +1420,7 @@ class ServerState:
             redactor=self.redactor,
             store=history,
             prepare_job=prepare_job,
+            finish_run=finish_run,
             complete_result=complete_result,
             settle_job=settle_job,
             job_context=job_context,
@@ -2583,6 +2589,8 @@ def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str,
         # attaches pack ids at collection, so a node cannot claim a pack.
         # The key is always present ("core" included) by frontend contract.
         entry["pack"] = pack_id
+        if native_inputs := execution.native_asset_inputs.get(type_id):
+            entry["nativeAssetInputs"] = dict(native_inputs)
         if (pack_id, type_id) in documented_nodes:
             entry["hasDocs"] = True
         entry["executionArms"] = list(state.execution_arms[type_id])
@@ -3246,12 +3254,6 @@ async def handle_submit(
         raise invalid_request("request body must be an object")
     body = cast("dict[str, Any]", payload)
     principal = principal_for(request)
-    scope = resolve_scope(
-        principal,
-        "jobs:submit",
-        None if principal.local else body.get("scope"),
-    )
-    allow_local = scope == "local" and principal.allows_in(scope, "assets:read")
     client_id = body.get("clientId")
     job_id = body.get("jobId")
     if not isinstance(client_id, str) or not client_id:
@@ -3351,6 +3353,17 @@ async def handle_submit(
     project_uid = await validate_project(
         request, project, expected=body.get("expectedEnvironmentId")
     )
+    consent_host = request.app.get(RUN_CONSENT_KEY)
+    requested_scope = None if principal.local else body.get("scope")
+    if (
+        consent_host is not None
+        and (consent_host.requires_browser or "X-Dinkster-Run-Tab" in request.headers)
+        and not principal.local
+        and requested_scope is None
+    ):
+        requested_scope = await consent_host.project_scope(request, project, project_uid)
+    scope = resolve_scope(principal, "jobs:submit", requested_scope)
+    allow_local = scope == "local" and principal.allows_in(scope, "assets:read")
     check_destination = None
     if guarded or "destination" in body:
         check_destination = guard_run(request, body, project_uid, scope)
@@ -3539,6 +3552,10 @@ async def handle_submit(
             raise invalid_request(str(exc)) from exc
         graph = lowered.graph
         targets = list(lowered.targets)
+        if native_problems := native_asset_diagnostics(
+            graph, execution.schemas, targets, execution.native_asset_inputs
+        ):
+            raise EndpointError(400, "native-asset-encoder", native_problems[0].message)
         # Facts and FILE_3D binding read source bytes, so admission must precede both.
         remote_inputs: dict[str, list[AssetNeed]] = {}
         try:
@@ -3815,6 +3832,19 @@ async def handle_submit(
         )
         if await validate_project(request, project) != project_uid:
             raise invalid_request("project is unavailable")
+        consent = request.app.get(RUN_CONSENT_KEY)
+        admitted = None
+        if consent is not None and execution.schemas is not None:
+            plan = partner_call_plan(
+                preflight_graph,
+                targets,
+                execution.schemas,
+                native_asset_inputs=execution.native_asset_inputs,
+            )
+            if plan["calls"] and (
+                consent.requires_browser or "X-Dinkster-Run-Tab" in request.headers
+            ):
+                admitted = await consent.admit(request, project, project_uid, scope)
         if check_destination is not None:
             check_destination()
         # No await between this check and submit: preparation must not race an upload.
@@ -3849,8 +3879,11 @@ async def handle_submit(
             )
         except JobGraphAdmissionError as exc:
             raise EndpointError(400, "selector-admission", str(exc)) from exc
+        wire = job_to_wire(job, None, state.engine.registry)
+        if admitted is not None:
+            wire["runConsent"] = admitted(job)
         return web.json_response(
-            job_to_wire(job, None, state.engine.registry),
+            wire,
             status=202,
         )
 
@@ -3950,6 +3983,7 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Stream
             return _value_unavailable(410, "evicted", f"outputs of node {node_id!r} were evicted")
         value = held
 
+    video = value.type_id in (VIDEO_TYPE, asset_type_id(VIDEO_TYPE))
     playback = query.playback is not None
     if playback and (
         query.playback != "original-or-preview-v1"
@@ -4040,7 +4074,7 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Stream
         return _rendition_problem(400, "invalid_rendition_request", "offset requires a video frame")
 
     def unavailable(error: RenditionUnavailable) -> web.Response:
-        if value.type_id == VIDEO_TYPE and spec.kind == "preview":
+        if video and spec.kind == "preview":
             state.on_engine_event(
                 EngineEvent(
                     "node_event",
@@ -4101,7 +4135,7 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Stream
                     lambda digest=digest, library=library: library.asset_available(digest)
                 ):
                     available = False
-            if value.type_id == VIDEO_TYPE and library is not None and offer is not None:
+            if video and library is not None and offer is not None:
                 available = available and await run_owned_thread(
                     lambda library=library, offer=offer: library.store.result_source_available(
                         job.scope,
@@ -4111,10 +4145,10 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Stream
                     )
                 )
         except (web.HTTPException, EndpointError):
-            if value.type_id == VIDEO_TYPE:
+            if video:
                 await run_owned_thread(lambda: state.inspection.retire(inspection_ownership))
             raise
-        if not available and value.type_id == VIDEO_TYPE:
+        if not available and video:
             await run_owned_thread(lambda: state.inspection.retire(inspection_ownership))
         return available
 
@@ -4182,7 +4216,7 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Stream
         )
 
     async def _render_value() -> Rendition:
-        if value.type_id != VIDEO_TYPE:
+        if not video:
             return await _produce_value()
 
         if spec.kind == "frame":
@@ -4316,7 +4350,7 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Stream
     except RenditionUnavailable as error:
         return unavailable(error)
     except (AssetError, InvalidDocument):
-        if value.type_id == VIDEO_TYPE:
+        if video:
             await run_owned_thread(lambda: state.inspection.retire(inspection_ownership))
         return _rendition_problem(404, "rendition_unavailable", "rendition source is unavailable")
     except _ResidentValueGone:
@@ -4332,7 +4366,7 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Stream
         ) from None
     finally:
         admission.close()
-    if value.type_id == VIDEO_TYPE and not await sources_available():
+    if video and not await sources_available():
         return _rendition_problem(404, "rendition_unavailable", "rendition source is unavailable")
     if playback:
         from .video_stream import completed_video
@@ -4737,6 +4771,7 @@ def create_app(
     prepare_project_run: Callable[[str], Awaitable[None]] | None = None,
     prepare_remote_run: Callable[[str, Mapping[str, object] | None], Awaitable[None]] | None = None,
     finish_remote_run: Callable[[str], Awaitable[None]] | None = None,
+    partner_runs: PartnerRunService | None = None,
     federated_asset_paths: Mapping[str, str] | None = None,
     federated_asset_store: ResolutionStore | None = None,
     federated_asset_sources: Sequence[AcquisitionSource] = (),
@@ -4759,6 +4794,10 @@ def create_app(
     """
     if library is not None and make_library is not None:
         raise ValueError("supply a library or its factory, not both")
+    if partner_runs is not None and (
+        prepare_remote_run is not None or finish_remote_run is not None
+    ):
+        raise ValueError("partner runs cannot share legacy remote credentials")
     has_library = library is not None or make_library is not None
     export_grants = (
         LibraryStore(":memory:") if asset_export is not None and not has_library else None
@@ -5147,12 +5186,21 @@ def create_app(
         project = await project_for_run(app, job.project, project_uid=job.project_uid)
         if prepare_project_run is not None:
             await prepare_project_run(job.project)
+        if partner_runs is not None:
+            link = (
+                cast("Mapping[str, object] | None", project["accountProject"]) if project else None
+            )
+            await partner_runs.prepare_run(job, link)
         if prepare_remote_run is not None:
             link = (
                 cast("Mapping[str, object] | None", project["accountProject"]) if project else None
             )
             await prepare_remote_run(job.run_id, link)
-        if prepare_project_run is not None or prepare_remote_run is not None:
+        if (
+            prepare_project_run is not None
+            or prepare_remote_run is not None
+            or partner_runs is not None
+        ):
             await project_for_run(app, job.project, project_uid=job.project_uid)
 
     def prepare_engine(on_event: EventListener) -> Engine:
@@ -5218,6 +5266,7 @@ def create_app(
         execution_journal=execution_journal,
         full_free=full_free,
         prepare_job=prepare_job,
+        finish_run=partner_runs.finish_run if partner_runs is not None else None,
         complete_result=complete_result if has_library else None,
         settle_job=settle_job,
         job_context=job_context if has_library else None,
@@ -5306,8 +5355,14 @@ def create_app(
     set_body_limits(app, {WORKFLOW_BODY_LIMIT.name: workflow_body_limit})
     install_routes(app, health_routes.routes)
     add_principal_routes(app, authenticator, permission_store)
+    if not runtime_offline and services is not None:
+        base = services.get("gatewayBase", "")
+        environment = services.get("environment", "")
+        if base and environment in {"qa", "production"}:
+            app[catalog_routes.ESTIMATE_SERVICES_KEY] = (base, environment)
     install_routes(app, catalog_routes.routes)
     install_routes(app, catalog_routes.choice_routes)
+    install_routes(app, catalog_routes.estimate_routes)
     install_routes(app, pack_routes.routes)
     if state.settings.features["templates"]["enabled"]:
         install_routes(app, catalog_routes.template_routes)

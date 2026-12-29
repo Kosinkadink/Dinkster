@@ -33,6 +33,7 @@ from ..auth import (
     principal_for,
 )
 from ..machines import INSTALL_ACCOUNT_KEY, MACHINES_KEY, InstallAccount, MachineTrustStore
+from ..run_consent import RUN_CONSENT_KEY
 from ..secrets import SECRETS_KEY, SecretStoreError
 
 _HEADERS = {"Cache-Control": "no-store"}
@@ -40,6 +41,20 @@ auth_routes = Routes("identity", error_headers=_HEADERS)
 principal_routes = Routes("identity", error_headers=_HEADERS)
 secret_routes = Routes("identity", error_headers=_HEADERS)
 machine_routes = Routes("identity", error_headers=_HEADERS)
+run_consent_private_routes = Routes("identity", error_headers=_HEADERS)
+
+
+@dataclass(frozen=True)
+class RunCurrent:
+    ticket: str
+    nonce: str
+
+
+@run_consent_private_routes.post(
+    "/v1/run-consent/current", audience={"operator"}, capability=None, body=RunCurrent
+)
+async def run_current(request: web.Request, *, body: RunCurrent) -> web.Response:
+    return await request.app[RUN_CONSENT_KEY].current(request, body.ticket, body.nonce)
 
 
 @auth_routes.post("/api/auth/ws-ticket", audience={"frontend"}, capability=None)

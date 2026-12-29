@@ -100,8 +100,12 @@ project output. Home checks the startup grant against live settings and project
 membership before submission and again before dispatch. Restart the engine
 after changing the writable grant.
 
-With `DINKSTER_SERVICES=qa` and `DINKSTER_ACCOUNT_MACHINE_CLIENT_ID` set, the
-main loopback Home accepts same-origin `POST /api/account/home-setup`. Open
+With `DINKSTER_SERVICES=qa`, the registered machine client is selected only for
+the hosted QA Identity issuer. Custom Identity issuers and production do not
+inherit that client. `DINKSTER_ACCOUNT_MACHINE_CLIENT_ID` explicitly overrides
+the selection, including an empty value to disable it. With a machine client
+selected, the main loopback Home accepts same-origin
+`POST /api/account/home-setup`. Open
 the dedicated installation's main engine first. Its setup window requires a
 fresh machine sign-in without gateway permission. The session is in memory,
 separate from the editor. It cannot read workflow documents, files or jobs.
