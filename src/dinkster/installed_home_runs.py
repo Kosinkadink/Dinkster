@@ -118,7 +118,7 @@ class InstalledRuns:
         from .shared_compute import dispatch_compute
 
         relay.compute = lambda operation, message: dispatch_compute(
-            relay, home, app[STATE_KEY], operation, message, app.get(LIBRARY_KEY)
+            relay, home, app[STATE_KEY], operation, message, app.get(LIBRARY_KEY), self.library
         )
         reader = DevelopmentWorkflow(relay, self.library) if acl is not None else None
         self.relay = relay

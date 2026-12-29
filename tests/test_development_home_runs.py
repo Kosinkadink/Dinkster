@@ -131,6 +131,36 @@ def test_installed_binding_ends_on_consent_loss_or_supervisor_shutdown(tmp_path,
             assert remote_home.main([*args, uid]) == 0
             principal = load_authenticator(acl).principal(subject)
             assert principal and set(principal.grants) == {"project:" + uid}
+            grant = str(uuid4())
+            sent = []
+
+            def share(self, session, home_id, *, document):
+                sent.append(document)
+                return {"id": grant}
+
+            monkeypatch.setattr(remote_home.AccountSession, "compute_request", share)
+            compute = [
+                "share-compute",
+                "--root",
+                str(active),
+                "--home",
+                record["id"],
+                "--email",
+                "guest@example.org",
+                "--team",
+                str(uuid4()),
+                "--node",
+                "offline",
+                "--model-digest",
+                digest_bytes(b"model"),
+            ]
+            assert remote_home.main(compute) == 1
+            assert remote_home.main([*compute, "--project", "film", "--uid", "old"]) == 1
+            assert not sent
+            assert remote_home.main([*compute, "--project", "film", "--uid", uid]) == 0
+            local = json.loads((active / "remote-compute" / grant).read_text())
+            assert (local["project"], local["uid"]) == ("film", uid)
+            assert set(sent[0]) == {"team", "email", "compute", "installation", "label"}
             home.remote_access.set_enabled(False)
             assert home.enrollment.active(record["identity"]) is None
             assert remote_home.main([*args, uid]) == 1
@@ -142,10 +172,27 @@ def test_installed_binding_ends_on_consent_loss_or_supervisor_shutdown(tmp_path,
     run_scenario(scenario())
 
 
-def test_compute_rechecks_local_consent_before_releasing_a_result(tmp_path, monkeypatch):
+@pytest.mark.parametrize("pixels", [False, True])
+def test_compute_checks_estimates_before_execution_and_consent_before_release(
+    tmp_path, monkeypatch, pixels
+):
     import hashlib
 
+    import numpy as np
+    from dinkster_api.v1 import (
+        CORE_INT,
+        IMAGE_TYPE,
+        Input,
+        Node,
+        NodeSchema,
+        Output,
+        TypeExpr,
+        register_media_types,
+    )
+    from dinkster_caches import MemoryLRUCache
+    from dinkster_engine import Engine
     from dinkster_schema import elaborate, schema_signature
+    from dinkster_workers import InProcessWorker
 
     from dinkster.shared_compute import dispatch_compute, installation_pin
     from tests.test_engine import make_engine as compute_engine
@@ -182,13 +229,47 @@ def test_compute_rechecks_local_consent_before_releasing_a_result(tmp_path, monk
             grant = str(uuid4())
             approval = active / "remote-compute" / grant
             approval.parent.mkdir()
-            node = "dev.execution.add"
-            approval.write_text(json.dumps({"pin": pin, "nodes": [node]}))
             engine = compute_engine()
+            started = []
+
+            class Canvas(Node):
+                @classmethod
+                def define_schema(cls):
+                    return NodeSchema(
+                        "test.canvas",
+                        body=(
+                            Input("side", TypeExpr.concrete(CORE_INT)),
+                            Input("width", TypeExpr.concrete(CORE_INT)),
+                            Output("result", TypeExpr.concrete(IMAGE_TYPE)),
+                        ),
+                        tables={
+                            "shared_compute_v1": {
+                                "scratch": "0",
+                                "outputs": {"result": "side * 512 * 12"},
+                            }
+                        },
+                    )
+
+                @classmethod
+                def execute(cls, *, side, width):
+                    started.append(side)
+                    return cls.outputs(result=np.zeros((1, 512, side, 3), dtype=np.float32))
+
+            node = "dev.execution.add"
+            if pixels:
+                node = Canvas.schema().node_type
+                register_media_types(engine.registry)
+                engine = Engine(
+                    schemas={node: Canvas.schema()},
+                    registry=engine.registry,
+                    worker=InProcessWorker({node: Canvas}, engine.registry),
+                    cache=MemoryLRUCache(),
+                )
+            approval.write_text(json.dumps({"pin": pin, "nodes": [node]}))
             schemas = engine.pin_execution().schemas
             assert schemas is not None
             state = create_app(lambda _: engine, {node: schemas[node]})[STATE_KEY]
-            inputs = {"value": 13, "amount": -5}
+            inputs = {"side": 1024, "width": 1} if pixels else {"value": 13, "amount": -5}
             signature = schema_signature(elaborate(schemas[node], inputs))
             work = dict(
                 installation=pin,
@@ -202,9 +283,19 @@ def test_compute_rechecks_local_consent_before_releasing_a_result(tmp_path, monk
                 return message
 
             monkeypatch.setattr(relay, "mailbox", check)
-            assert await dispatch_compute(relay, installed, state, "first", message) == {
-                "outputs": {"value": 8}
-            }
+            if pixels:
+                with pytest.raises(EndpointError, match="Shared computation unavailable"):
+                    await dispatch_compute(relay, installed, state, "large", message)
+                assert not started
+                inputs["side"] = 1023
+                inputs["width"] = 0
+                result = await dispatch_compute(relay, installed, state, "fits", message)
+                assert cast(dict, result["outputs"])["result"] and started == [1023]
+                inputs["side"] = 2
+            else:
+                assert await dispatch_compute(relay, installed, state, "first", message) == {
+                    "outputs": {"value": 8}
+                }
             original = state.engine.pin_execution().worker.invoke
 
             async def withdraw(invocation):

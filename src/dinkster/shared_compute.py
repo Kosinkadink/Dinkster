@@ -22,6 +22,7 @@ from dinkster_assets.integrity import digest_file_with_record
 from dinkster_engine import Engine, ExecutionRuntime, ExecutionSelection
 from dinkster_graph import Graph, GraphNode, Link, resolve_hierarchical_placement
 from dinkster_graph.model import placement_nodes
+from dinkster_library import LibraryClient
 from dinkster_protocol import (
     AttentionPolicyConfig,
     Invocation,
@@ -29,7 +30,8 @@ from dinkster_protocol import (
     NodeError,
     OnInvocationEvent,
 )
-from dinkster_schema import AssetWidget, NodeSchema, elaborate, schema_signature
+from dinkster_schema import AssetWidget, NodeSchema, NumberWidget, elaborate, schema_signature
+from dinkster_schema.formula import FormulaScope, FormulaValues, parse_formula
 from dinkster_server.app import ServerState, WorkerInfo
 from dinkster_server.auth import LOCAL_PRINCIPAL
 from dinkster_server.library import ServerLibrary
@@ -41,6 +43,8 @@ from dinkster_values import (
     CORE_BOOLEAN,
     CORE_FLOAT,
     CORE_INT,
+    IMAGE_TYPE,
+    MASK_TYPE,
     MOUNT_TYPE,
     SAVE_TARGET_TYPE,
     TypeRegistry,
@@ -48,12 +52,15 @@ from dinkster_values import (
     decode_image_array,
     encode_image_array,
 )
-from dinkster_values.asset_folders import use_asset_folders
+from dinkster_values.asset_folders import AssetFolderContext, use_asset_folders
+from dinkster_values.limits import MEDIA_MATERIALIZE_LIMIT_BYTES
 from dinkster_values.model import PyObjPayload, ValueMeta
+from dinkster_values.storage import storage_dtype
 from dinkster_workers.routing import RoutingWorker
 
 from .account import AccountError, AccountResponseLost, AccountSession
 from .development_home_runs import DevelopmentHomeRuns, InstalledHome
+from .remote_home import _check_project
 
 
 def installation_pin(root: Path, record: Mapping[str, str], home: str, epoch: int) -> str:
@@ -135,6 +142,97 @@ def _schema_hash(schema: NodeSchema, registry: TypeRegistry, residents: frozense
     return hashlib.sha256(schema_signature(schema).encode()).hexdigest()
 
 
+_TRANSFER_BYTES = 8 * 1024 * 1024 - 2048  # Leave room for the relay envelope.
+
+
+def _admit(
+    base: NodeSchema,
+    schema: NodeSchema,
+    inputs: Mapping[str, Value],
+    residents: frozenset[str],
+    held: int,
+) -> int:
+    """Evaluate only the installed pack's table, never a request-supplied estimate."""
+    declaration = cast("Mapping[str, Any]", base.tables["shared_compute_v1"])
+    outputs = cast("Mapping[str, str]", declaration["outputs"])
+    if set(outputs) != {port.id for port in schema.outputs}:
+        raise ValueError("Incomplete shared compute estimate")
+    facts: dict[str, object] = {}
+    for port in schema.inputs:
+        key = port.id
+        value = inputs[key]
+        if value.type_id in residents:
+            metadata = cast("Mapping[str, object]", value.meta.get("sharedComputeFacts"))
+            if not metadata:
+                raise ValueError("Missing resident estimate")
+            for name, fact in metadata.items():
+                if type(fact) is not int or fact < 1:
+                    raise ValueError("Invalid resident estimate")
+                facts[f"{key}.{name}"] = fact
+            continue
+        raw = value.resolve()
+        if isinstance(raw, AssetRef):
+            facts[f"{key}.bytes"] = raw.size
+        elif value.type_id in (IMAGE_TYPE, MASK_TYPE):
+            shape = tuple(cast(Any, raw).shape)
+            image = value.type_id == IMAGE_TYPE
+            if (
+                len(shape) != (4 if image else 3)
+                or min(shape) < 1
+                or (image and shape[-1] not in (1, 3, 4))
+                or storage_dtype(raw) not in ("fp32", "fp16", "bf16", "uint8", "uint16")
+            ):
+                raise ValueError("Unsupported shared pixels")
+            pixels = math.prod(shape[:3])
+            channels = shape[-1] if image else 1
+            facts[f"{key}.pixels"] = pixels
+            facts[f"{key}.channels"] = channels
+            held += pixels * channels * 4
+        else:
+            if type(raw) not in (int, float, bool):
+                raise ValueError("Unsupported estimate input")
+            widget = port.widget
+            if isinstance(widget, NumberWidget):
+                low, high = widget.min, widget.max
+                number = cast(int | float, raw)
+                if low is not None and (not isinstance(low, int | float) or number < low):
+                    raise ValueError("Number below declared bounds")
+                if high is not None and (not isinstance(high, int | float) or number > high):
+                    raise ValueError("Number above declared bounds")
+            facts[key] = raw
+    scope = FormulaScope(names={key: type(value).__name__ for key, value in facts.items()})
+    values = FormulaValues(values=facts)
+
+    def size(text: str) -> int:
+        answer = parse_formula(text, scope).evaluate(values)
+        if type(answer) is not int or answer < 0:
+            raise ValueError("Unknown shared compute estimate")
+        return answer
+
+    working = held + size(declaration["scratch"])
+    transfer = len(json.dumps(dict.fromkeys(outputs, "")))
+    retained = 0
+    for port in schema.outputs:
+        kind = port.type.runtime_type_id()
+        count = size(outputs[port.id])
+        if not count:
+            raise ValueError("Missing output size")
+        working += count
+        if kind in residents:
+            retained += count
+        elif kind in (IMAGE_TYPE, MASK_TYPE):
+            # Bounded dense arrays have a 128-byte NPY header. Reserve the
+            # optional semantics trailer (magic, length and up to 4096 bytes).
+            transfer += 4 * ((count + 128 + 19 + 4096 + 2) // 3)
+        elif kind in (CORE_INT, CORE_FLOAT, CORE_BOOLEAN):
+            transfer += count
+        else:
+            raise ValueError("Unsupported output estimate")
+    if working > MEDIA_MATERIALIZE_LIMIT_BYTES or transfer > _TRANSFER_BYTES:
+        raise ValueError("Shared compute estimate exceeds budget")
+    return retained
+
+
 def _encode(values: Mapping[str, Value]) -> dict[str, object]:
     result: dict[str, object] = {}
     for name, value in values.items():
@@ -148,7 +246,7 @@ def _encode(values: Mapping[str, Value]) -> dict[str, object]:
             if not data.startswith(b"\x93NUMPY"):
                 raise ValueError("Shared compute requires materialized pixels")
             result[name] = base64.b64encode(data).decode("ascii")
-    if len(json.dumps(result, allow_nan=False)) > 8 * 1024 * 1024 - 2048:
+    if len(json.dumps(result, allow_nan=False)) > _TRANSFER_BYTES:
         raise ValueError("Shared compute transfer too large")
     return result
 
@@ -192,21 +290,45 @@ def _decode(
     return values
 
 
-def _approved_asset(library: ServerLibrary, schema: NodeSchema, kind: str, digest: str) -> AssetRef:
+def _model_folders(
+    projects: LibraryClient,
+    library: ServerLibrary,
+    project: str,
+    uid: str,
+    models: Mapping[str, _ModelSelection],
+) -> AssetFolderContext:
+    if not project or not uid or not library.project_folders_for:
+        raise ValueError("No lending project")
+    _check_project(projects, project, uid)
+    folders = library.project_folders_for(project)
+    for model in models.values():
+        if (
+            model.digest in folders.hidden_models
+            or (library.hidden_model and library.hidden_model(model.digest, project))
+            or (
+                library.disabled_model_locations
+                and library.disabled_model_locations(model.digest, project)
+            )
+        ):
+            raise ValueError("Model not available")
+    return folders
+
+
+def _approved_asset(
+    library: ServerLibrary, schema: NodeSchema, kind: str, digest: str, folders: AssetFolderContext
+) -> AssetRef:
     table = library.local_resolver
-    if (
-        not isinstance(table, MountTable)
-        or (library.hidden_model and library.hidden_model(digest, "default"))
-        or (
-            library.disabled_model_locations and library.disabled_model_locations(digest, "default")
-        )
-    ):
+    if not isinstance(table, MountTable):
         raise ValueError("Model not available")
     roots = table.roots_for_kind(kind)
-    for mount in table.mounts_for_kind(kind):
-        for entry in table.entries(mount):
-            if entry.digest != digest:
-                continue
+    mounts = set(table.mounts_for_kind(kind))
+    candidates = {
+        row.mount_id: row.refs
+        for row in table.ready_snapshot(digest=digest)
+        if row.mount_id in mounts and row.refs
+    }
+    for mount in folders.mounts:
+        for entry in candidates.get(mount, ()):
             asset = table.ref(entry.virtual_path)
             path = asset.local_path().resolve(strict=True)
             if asset.digest != digest or not any(
@@ -230,6 +352,7 @@ async def dispatch_compute(
     operation: str,
     message: dict[str, object],
     library: ServerLibrary | None = None,
+    projects: LibraryClient | None = None,
 ) -> dict[str, object]:
     """Construct a fresh local invocation. Never deserialize job, context or worker authority."""
     try:
@@ -238,13 +361,16 @@ async def dispatch_compute(
         approval = root / "remote-compute" / str(UUID(str(message["shareId"])))
         node = str(work["node"])
         models: dict[str, _ModelSelection] = {}
+        folders: AssetFolderContext | None = None
+        allowed = json.loads(read_text(approval))
 
         async def check() -> None:
+            nonlocal folders
             if await relay.mailbox(f"/operations/{operation}/check") != message:
                 raise ValueError("Compute ended")
-            allowed = json.loads(read_text(approval))
             if (
-                not home.ready()
+                json.loads(read_text(approval)) != allowed
+                or not home.ready()
                 or not home.enrollment.permits(relay.record)
                 or node not in allowed["nodes"]
                 or any(
@@ -256,6 +382,15 @@ async def dispatch_compute(
                 != installation_pin(root, relay.record, home.home_id, home.selection_epoch)
             ):
                 raise ValueError("Compute selection changed")
+            if models:
+                if not library or not projects:
+                    raise ValueError("No installed model library")
+                current = await asyncio.to_thread(
+                    _model_folders, projects, library, allowed["project"], allowed["uid"], models
+                )
+                if folders is not None and folders != current:
+                    raise ValueError("Lending project folders changed")
+                folders = current
 
         await check()
         engine = state.engine
@@ -274,31 +409,22 @@ async def dispatch_compute(
             for key, value in inputs.items()
             if isinstance(raw := value.resolve(), _ModelSelection)
         }
-        # Bound allocation requests before starting a worker, not only the reply size.
-        pixels = 1
-        for key in ("width", "height", "batch_size", "frames"):
-            if key in inputs:
-                extent = inputs[key].resolve()
-                if type(extent) is not int or extent < 1:
-                    raise ValueError("Invalid image dimensions")
-                pixels *= extent
-        if pixels > 512 * 1024:
-            raise ValueError("Image exceeds compute transfer budget")
-        folders = None
+        if "shared_compute_v1" not in schemas[node].tables:
+            raise ValueError("No shared compute estimate")
+        if not models:
+            _admit(schemas[node], schema, inputs, residents, 0)
         loaders: dict[str, tuple[str, NodeSchema, str]] = {}
         nodes: dict[str, GraphNode] = {}
         arguments: dict[str, object] = {}
         if models:
             await check()
-            if not library or not library.project_folders_for:
-                raise ValueError("No installed model library")
-            folders = await asyncio.to_thread(library.project_folders_for, "default")
             for key, selection in models.items():
                 base = schemas[selection.loader]
                 loader = elaborate(base, [port.id for port in base.inputs])
                 kind = _loader_kind(loader, residents)
                 if (
                     not kind
+                    or "shared_compute_v1" not in base.tables
                     or _schema_hash(loader, engine.registry, residents) != selection.signature
                     or loader.outputs[0].type.runtime_type_id() != inputs[key].type_id
                 ):
@@ -355,17 +481,18 @@ async def dispatch_compute(
         await runtime.worker.prepare([*(m.loader for m in models.values()), node])
         async with asyncio.timeout(300):
             with use_asset_folders(folders):
+                held = 0
                 for key, (source, loader, kind) in loaders.items():
-                    assert library is not None
+                    assert library is not None and folders is not None
                     asset = await asyncio.to_thread(
-                        _approved_asset, library, loader, kind, models[key].digest
+                        _approved_asset, library, loader, kind, models[key].digest, folders
                     )
-                    loaded = await invoke(
-                        source,
-                        loader,
-                        {loader.inputs[0].id: engine.registry.wrap(ASSET_TYPE, asset)},
-                    )
+                    assets = {loader.inputs[0].id: engine.registry.wrap(ASSET_TYPE, asset)}
+                    held += _admit(schemas[loader.node_type], loader, assets, residents, held)
+                    loaded = await invoke(source, loader, assets)
                     inputs[key] = loaded[loader.outputs[0].id]
+                if models:
+                    _admit(schemas[node], schema, inputs, residents, held)
                 outputs = _encode(await invoke(call, schema, inputs))
         await check()
         return {"outputs": outputs}
