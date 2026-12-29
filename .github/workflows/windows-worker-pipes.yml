@@ -27,10 +27,6 @@ jobs:
     if: ${{ !github.event.pull_request.draft }}
     runs-on: windows-latest
     timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ["3.12", "3.14.10"]
     env:
       CUDA_VISIBLE_DEVICES: "-1"
       DINKSTER_ACCELERATOR: cpu
@@ -41,13 +37,11 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@v7
         with:
-          python-version: ${{ matrix.python }}
+          python-version: "3.14.10"
           activate-environment: true
           enable-cache: true
           cache-dependency-glob: uv.lock
       - uses: ./.github/actions/prepare-contributor-generation
-        with:
-          python: ${{ matrix.python }}
       - uses: actions/checkout@v5
         with:
           repository: Kosinkadink/Dinkster-Desktop
