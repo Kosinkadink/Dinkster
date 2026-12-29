@@ -352,10 +352,26 @@
   projects refuse. Retained folder listings exclude pending machine settings and
   cannot administer mounts. Opaque workflow uploads stage immutable bytes in the
   authorized scope; saving a library record binds them to the initiating project.
-  Classified additions require that project explicitly. Generic node lookups,
-  node-function calls and pack HTTP routes have no project-safe dispatch contract
-  here and refuse, as do private trash, local-upload proof routes and broad
-  composition/diagnostic/settings reads.
+  Classified additions require that project explicitly. Declared node lookups,
+  button functions and pack HTTP handlers execute in a fresh hardened worker per
+  call, including lookup answers needed for saved-workflow preparation. Equal
+  lookups share work only within the same person, session and project authority.
+  These workers receive exact read-only project files and permitted shared files,
+  filtered resolver indexes and private temporary scratch. Project folder
+  preferences narrow existing byte grants; they never authorize a new file.
+  Workers receive no installation-wide vault, private local bindings, inherited
+  credentials, network or GPU grants, and never fall back to ordinary workers.
+  Embedding prompt completion reads only the projected selected-folder index.
+  An available index with no visible embedding names returns an empty list;
+  no selected available index fails the lookup instead of reporting empty success.
+  This does not grant tokenizer execution or an embedding directory.
+  Calls requiring other unavailable resources fail. Session expiry, permission or
+  folder revocation, project replacement and pack retirement interrupt running
+  calls; cancellation kills their process before cleanup. Existing declaration,
+  type, time, size, budget, secret and answer-field checks still apply.
+  Private trash, local-upload proof and broad composition/diagnostic/settings
+  reads remain refused. Immutable frontend module delivery does not itself grant
+  custom queries or node-button calls additional access.
   Each retained target holds an independent server-owned Run selection. Its status
   identifies the opened installation, and its authenticated environment supplies
   the current Run destination. Project, identity and permission rechecks still

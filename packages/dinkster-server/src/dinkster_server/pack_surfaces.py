@@ -21,6 +21,8 @@ from dinkster_store.http_endpoints import (
     install_routes,
 )
 
+from .pack_call_context import pack_call_context
+
 PackRouteDispatch = Callable[
     [str, PackRoute, Mapping[str, object], str], Awaitable[dict[str, object]]
 ]
@@ -78,6 +80,7 @@ def install_pack_surfaces(
     async def route(request: web.Request, params: RouteParams, body: JsonBody) -> web.Response:
         pack, declaration, digest = request[selected_key]
         assert dispatch is not None
+        context = pack_call_context(request)
         try:
             payload = declaration.request.validate(body.value)
         except ValueError:
@@ -88,7 +91,9 @@ def install_pack_surfaces(
             ) from None
         try:
             async with asyncio.timeout(PACK_ROUTE_TIMEOUT):
-                result = await dispatch(pack, declaration, payload, digest)
+                result = await (context.route if context is not None else dispatch)(
+                    pack, declaration, payload, digest
+                )
             return web.json_response(
                 declaration.response.validate(result),
                 headers={"X-Dinkster-Extension-Snapshot": digest},

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from collections.abc import Iterator, Mapping
@@ -10,7 +11,7 @@ from pathlib import Path
 
 from dinkster_values.asset_folders import use_asset_folders
 
-from .declared import MOUNTS_ENV, mount_roots_for_kind
+from .declared import MOUNTS_ENV, PROJECTED_INDEX_KINDS_ENV, mount_roots_for_kind
 from .identity import AssetError
 from .model import AssetRef, LocalAssetRef, ModelHidden, model_ref_is_hidden
 from .mounts import MountSnapshotResolver
@@ -144,6 +145,9 @@ def asset_selection_names(kind: str, *, env: Mapping[str, str] | None = None) ->
     snapshot = environment.get(MOUNTS_ENV)
     resolver = MountSnapshotResolver(snapshot) if snapshot else None
     if kind == "model/embedding":
+        projected = environment.get(PROJECTED_INDEX_KINDS_ENV)
+        if projected is not None and kind not in json.loads(projected):
+            raise AssetError("Embedding completion requires an available project embedding index")
         if resolver is None:
             return ()
         return tuple(
