@@ -339,19 +339,46 @@ def encode_latent(value: object) -> bytes:
     return encode_latent_for_cas(value, {})[0]
 
 
+def _frame_digest(head: bytes, blobs: list[bytes | memoryview], type_id: str | None = None) -> str:
+    # Match stable_hash([type_id, frame]) or stable_hash([frame]). The entire
+    # frame is one part, even when its tensor bytes are read through views.
+    digest = hashlib.blake2b(digest_size=20)
+    if type_id is not None:
+        tag = type_id.encode("utf-8")
+        digest.update(len(tag).to_bytes(8, "big"))
+        digest.update(tag)
+    digest.update((len(head) + sum(map(len, blobs))).to_bytes(8, "big"))
+    digest.update(head)
+    for blob in blobs:
+        digest.update(blob)
+    return digest.hexdigest()
+
+
+def _tensor_byte_length(dtype: str, shape: Sequence[object]) -> int:
+    if any(type(n) is not int or n < 0 for n in shape):
+        raise ValueError("latent frame contains an invalid tensor shape")
+    item_size = _DTYPE_SIZES.get(dtype)
+    if item_size is None:
+        raise ValueError("latent frame tensor byte length does not match dtype and shape")
+    return math.prod(cast("Sequence[int]", shape)) * item_size
+
+
+def latent_tensor_fingerprint(type_id: str, value: object) -> str:
+    tensor = _tensor_view(value)
+    if tensor is None:
+        raise ValueError(f"{type_id} must contain a tensor")
+    if len(tensor.data) != _tensor_byte_length(tensor.dtype, tensor.shape):
+        raise ValueError("latent frame tensor byte length does not match dtype and shape")
+    head, blobs = _prepare_latent_parts({"samples": tensor})
+    return _frame_digest(head, blobs, type_id)
+
+
 def encode_latent_for_cas(value: object, retained: Mapping[str, bytes]) -> tuple[bytes, str | None]:
     head, blobs = _prepare_latent_parts(value)
     if not blobs:
         return head, None
     if retained:
-        # Match stable_hash([body]) without joining mutable tensor views. Only
-        # the verified immutable snapshot can escape this synchronous read.
-        digest = hashlib.blake2b(digest_size=20)
-        digest.update((len(head) + sum(map(len, blobs))).to_bytes(8, "big"))
-        digest.update(head)
-        for blob in blobs:
-            digest.update(blob)
-        key = digest.hexdigest()
+        key = _frame_digest(head, blobs)
         if (body := retained.get(key)) is not None:
             return body, key
     return b"".join((head, *blobs)), None
@@ -396,14 +423,8 @@ def _decode_tree(
         shape = mapping.get("shape")
         if type(dtype) is not str or not isinstance(shape, list):
             raise ValueError("latent frame contains an invalid tensor record")
-        shape_items = cast("list[object]", shape)
-        if any(type(n) is not int or n < 0 for n in shape_items):
-            raise ValueError("latent frame contains an invalid tensor shape")
-        shape_values = cast("list[int]", shape_items)
-        item_size = _DTYPE_SIZES.get(dtype)
-        if item_size is None:
-            raise ValueError("latent frame tensor byte length does not match dtype and shape")
-        expected_size = math.prod(shape_values) * item_size
+        expected_size = _tensor_byte_length(dtype, cast("list[object]", shape))
+        shape_values = cast("list[int]", shape)
         if binary_stream is not None:
             if set(mapping) != {"$", "blob", "byte_length", "dtype", "shape"}:
                 raise ValueError("latent frame contains an invalid tensor record")
@@ -628,10 +649,18 @@ def validate_latent_encoded(
     meta: Mapping[str, object],
     *,
     require_samples: bool = True,
+    single_tensor: bool = False,
 ) -> None:
     del meta
     with memoryview(data) as view, ExitStack() as validation:
-        _read_latent(view, require_samples, validation=validation)
+        frame = cast(
+            "Mapping[str, object]", _read_latent(view, require_samples, validation=validation)
+        )
+        if single_tensor and (
+            set(frame) != {"samples"}
+            or not isinstance(frame["samples"], (_TensorView, EncodedLatentTensor))
+        ):
+            raise ValueError("latent frame must contain only a samples tensor")
 
 
 def validate_latent_encoded_buffer(
@@ -740,6 +769,7 @@ __all__ = [
     "latent_fingerprint",
     "latent_meta",
     "latent_storage_meta",
+    "latent_tensor_fingerprint",
     "prepare_latent_encoding",
     "validate_latent_encoded",
     "validate_latent_encoded_buffer",

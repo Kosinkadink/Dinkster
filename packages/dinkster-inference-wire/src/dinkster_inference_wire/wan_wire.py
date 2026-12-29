@@ -14,15 +14,18 @@ from dinkster_values import (
     TypeSpec,
     decode_latent,
     encode_latent,
+    latent_storage_meta,
     stable_hash,
+    validate_latent_encoded,
 )
+from dinkster_values.latent_codec import latent_tensor_fingerprint
 
 _AUDIO_ENCODER_LEGACY_FIELDS = frozenset(
     {"encoded_audio", "encoded_audio_all_layers", "audio_samples"}
 )
 
 
-def _decode(data: bytes, *, type_id: str) -> object:
+def _decode(data: bytes | memoryview, *, type_id: str) -> object:
     frame = cast("dict[str, object]", decode_latent(data))
     if set(frame) != {"samples"}:
         raise ValueError(f"{type_id} frame must contain only samples")
@@ -60,23 +63,39 @@ def _decode(data: bytes, *, type_id: str) -> object:
 
 def _encode(value: object, *, type_id: str) -> bytes:
     data = encode_latent({"samples": value})
-    _decode(data, type_id=type_id)
+    _validate(data, {}, type_id=type_id)
     return data
 
 
 def _fingerprint(value: object, *, type_id: str) -> str:
+    if type_id == WAN_CAMERA_EMBEDDING_TYPE:
+        return latent_tensor_fingerprint(type_id, value)
     return stable_hash([type_id.encode("utf-8"), _encode(value, type_id=type_id)])
 
 
-def _validate(data: bytes, _metadata: Mapping[str, object], *, type_id: str) -> None:
+def _validate(data: bytes | memoryview, metadata: Mapping[str, object], *, type_id: str) -> None:
+    if type_id == WAN_CAMERA_EMBEDDING_TYPE:
+        validate_latent_encoded(data, metadata, single_tensor=True)
+        return
     _decode(data, type_id=type_id)
 
 
+def _camera_meta(value: object) -> Mapping[str, object]:
+    # Other array-like inputs rely on the wire round trip to become tensor records.
+    if not isinstance(value, EncodedLatentTensor) and not hasattr(value, "detach"):
+        return {}
+    return latent_storage_meta(value)
+
+
 def register_wan_type(registry: TypeRegistry, type_id: str) -> TypeSpec:
+    camera = type_id == WAN_CAMERA_EMBEDDING_TYPE
+    validate = partial(_validate, type_id=type_id)
     return registry.register(
         type_id,
         encode=partial(_encode, type_id=type_id),
         decode=partial(_decode, type_id=type_id),
         fingerprint=partial(_fingerprint, type_id=type_id),
-        validate_encoded=partial(_validate, type_id=type_id),
+        meta=_camera_meta if camera else None,
+        validate_encoded=validate,
+        validate_encoded_buffer=validate if camera else None,
     )

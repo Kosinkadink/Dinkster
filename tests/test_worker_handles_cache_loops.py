@@ -50,6 +50,7 @@ from dinkster_inference_wire.conditioning_wire import (
     make_conditioning_carrier,
 )
 from dinkster_inference_wire.media_wire import register_media_types
+from dinkster_inference_wire.wan_wire import register_wan_type
 from dinkster_library.produced_scratch import (
     ProducedScratchLease,
     claim_inactive_produced_scratch,
@@ -74,6 +75,7 @@ from dinkster_values import (
     LATENT_TYPE,
     MASK_TYPE,
     TRANSPORT_NETWORK_COMPACT,
+    WAN_CAMERA_EMBEDDING_TYPE,
     EncodedLatentTensor,
     EncodedPayload,
     TypeRegistry,
@@ -694,10 +696,14 @@ def iso_registry() -> TypeRegistry:
     return registry
 
 
-def test_latent_edit_leaves_cached_input_and_sibling_resident() -> None:
+@pytest.mark.parametrize("type_id", [LATENT_TYPE, WAN_CAMERA_EMBEDDING_TYPE])
+def test_latent_edit_leaves_cached_input_and_sibling_resident(type_id: str) -> None:
     torch = cast("Any", pytest.importorskip("torch"))
-    latent_type = TypeExpr.concrete(LATENT_TYPE)
+    latent_type = TypeExpr.concrete(type_id)
     seen: list[tuple[float, int]] = []
+
+    def tensor(value: Any) -> Any:
+        return value["samples"] if type_id == LATENT_TYPE else value
 
     class Consumer(Node):
         @classmethod
@@ -708,8 +714,8 @@ def test_latent_edit_leaves_cached_input_and_sibling_resident() -> None:
             )
 
         @classmethod
-        def execute(cls, latent: dict[str, Any]) -> Mapping[str, object]:
-            samples = latent["samples"]
+        def execute(cls, latent: Any) -> Mapping[str, object]:
+            samples = tensor(latent)
             seen.append((samples.item(), samples.const_data_ptr()))
             if len(seen) == 1:
                 samples.fill_(7)
@@ -718,10 +724,14 @@ def test_latent_edit_leaves_cached_input_and_sibling_resident() -> None:
     async def scenario() -> None:
         registry = TypeRegistry()
         register_media_types(registry)
+        register_wan_type(registry, WAN_CAMERA_EMBEDDING_TYPE)
         worker = InProcessWorker(build_node_types([Consumer]), registry)
         cache = MemoryLRUCache()
         samples = torch.ones(1)
-        original = registry.wrap(LATENT_TYPE, {"samples": samples})
+        original = registry.wrap(
+            type_id, {"samples": samples} if type_id == LATENT_TYPE else samples
+        )
+        assert original.meta.get("storage_bytes") == samples.nbytes
         await cache.put("source", {"latent": original})
         schema = worker.schemas["test.consume_latent"]
         results = []
@@ -735,10 +745,10 @@ def test_latent_edit_leaves_cached_input_and_sibling_resident() -> None:
         assert seen == [(1, samples.const_data_ptr())] * 2
         hit = await cache.get("source")
         assert hit is not None
-        assert cast(Any, hit["latent"].resolve())["samples"].item() == 1
-        assert cast(Any, edited.resolve())["samples"].item() == 7
+        assert tensor(hit["latent"].resolve()).item() == 1
+        assert tensor(edited.resolve()).item() == 7
         assert edited.fingerprint != original.fingerprint
-        assert edited.fingerprint == registry.wrap(LATENT_TYPE, edited.resolve()).fingerprint
+        assert edited.fingerprint == registry.wrap(type_id, edited.resolve()).fingerprint
         assert forwarded.resolve() is original.resolve()
         assert forwarded.fingerprint == original.fingerprint
 
