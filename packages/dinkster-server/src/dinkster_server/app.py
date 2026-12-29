@@ -240,6 +240,7 @@ from dinkster_assets import (
     is_digest,
 )
 from dinkster_assets.acquisition_plan import AcquisitionSource
+from dinkster_assets.records import ResultAssetOffer
 from dinkster_assets.resolution import ResolutionStore
 from dinkster_assets.value import value_asset_references
 from dinkster_caches import DiskCacheStore, LayeredCache, clear_disk_cache
@@ -4866,7 +4867,7 @@ def create_app(
                     attempt=job.attempt,
                     scope=job.scope,
                 )
-            offers: dict[str, dict[str, object]] = {}
+            offers: list[ResultAssetOffer] = []
             for output_id, value in outputs.items():
                 complete = True
                 try:
@@ -4879,19 +4880,19 @@ def create_app(
                         references = value_asset_references({output_id: value})
                     except AssetError:
                         references = {}
-                publication = cast(int, previous.get(output_id, {}).get("publication", 0)) + 1
-                offer = store.offer_result_assets(
+                offer = ResultAssetOffer.create(
                     job.scope,
                     job.run_id,
                     job.attempt,
                     node_id,
                     output_id,
-                    publication,
+                    cast(int, previous.get(output_id, {}).get("publication", 0)) + 1,
                     list(references),
                     complete=complete,
                 )
-                offers[output_id] = offer.to_wire()
-            return offers
+                offers.append(offer)
+            offers = store.record_result_offers(job.scope, offers)
+            return {offer.output_id: offer.to_wire() for offer in offers}
 
         job.result_offers[node_id] = await run_owned_thread(persist)
 
@@ -4938,12 +4939,12 @@ def create_app(
             )
 
             def persist_artifacts() -> list[dict[str, object]]:
-                offers: list[dict[str, object]] = []
+                offers: list[ResultAssetOffer] = []
                 for index, artifact in enumerate(artifacts):
                     roots = [artifact.digest]
                     if artifact.preview is not None:
                         roots.append(artifact.preview.digest)
-                    offer = store.offer_result_assets(
+                    offer = ResultAssetOffer.create(
                         job.scope,
                         job.run_id,
                         job.attempt,
@@ -4954,8 +4955,8 @@ def create_app(
                         complete=True,
                         artifact={**_artifact_wire(artifact), "index": index},
                     )
-                    offers.append(offer.to_wire())
-                return offers
+                    offers.append(offer)
+                return [offer.to_wire() for offer in store.record_result_offers(job.scope, offers)]
 
             job.artifact_offers = await run_owned_thread(persist_artifacts)
             job.artifacts = artifacts

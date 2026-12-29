@@ -225,6 +225,45 @@ class ResultAssetOffer:
     complete: bool
     artifact_json: str | None = None
 
+    @classmethod
+    def create(
+        cls,
+        scope: str,
+        job_ref: str,
+        attempt: int,
+        node_id: str,
+        output_id: str,
+        publication: int,
+        digests: list[str],
+        *,
+        complete: bool,
+        artifact: Mapping[str, object] | None = None,
+    ) -> ResultAssetOffer:
+        """Prepare an offer; its token is not visible until the store records it."""
+        scope = _clean_scope(scope)
+        if not job_ref or not node_id or (not output_id if artifact is None else output_id != ""):
+            raise AssetError("result offer source identity is invalid")
+        if any(type(version) is not int or version < 1 for version in (attempt, publication)):
+            raise AssetError("result offer source version is invalid")
+        if type(complete) is not bool:
+            raise AssetError("result offer completeness must be a boolean")
+        roots = _canonical_digests(digests)
+        artifact_json = (
+            _artifact_offer_json(artifact, node_id, roots) if artifact is not None else None
+        )
+        return cls(
+            uuid.uuid4().hex,
+            scope,
+            job_ref,
+            attempt,
+            node_id,
+            output_id,
+            publication,
+            roots,
+            complete and len(roots) <= 4096,
+            artifact_json,
+        )
+
     def to_wire(self) -> dict[str, object]:
         return {
             "token": self.token,
@@ -480,53 +519,68 @@ class LibraryStore:
         artifact: Mapping[str, object] | None = None,
     ) -> ResultAssetOffer:
         """Persist the source's roots before exposing its token to a consumer."""
-        scope = _clean_scope(scope)
-        if not job_ref or not node_id or (not output_id if artifact is None else output_id != ""):
-            raise AssetError("result offer source identity is invalid")
-        if any(type(version) is not int or version < 1 for version in (attempt, publication)):
-            raise AssetError("result offer source version is invalid")
-        if type(complete) is not bool:
-            raise AssetError("result offer completeness must be a boolean")
-        roots = _canonical_digests(digests)
-        artifact_json = (
-            _artifact_offer_json(artifact, node_id, roots) if artifact is not None else None
-        )
-        offer = ResultAssetOffer(
-            uuid.uuid4().hex,
+        offer = ResultAssetOffer.create(
             scope,
             job_ref,
             attempt,
             node_id,
             output_id,
             publication,
-            roots,
-            complete and len(roots) <= 4096,
-            artifact_json,
+            digests,
+            complete=complete,
+            artifact=artifact,
         )
-        if self._helper is not None:
-            return _offer_from_wire(
-                self._call("results.offers.put", scope=scope, offer=offer.to_wire())["offer"]
+        return self.record_result_offers(scope, [offer])[0]
+
+    def record_result_offers(
+        self, scope: str, offers: Sequence[ResultAssetOffer]
+    ) -> list[ResultAssetOffer]:
+        """Persist one publication before exposing any of its tokens."""
+        scope = _clean_scope(scope)
+        if any(offer.scope != scope for offer in offers):
+            raise AssetError("result offer scope does not match its publisher")
+        capabilities = self._helper.hello.get("capabilities") if self._helper is not None else None
+        if (
+            len(offers) > 1
+            and isinstance(capabilities, list)
+            and "results.offers.put_many" in capabilities
+        ):
+            result = self._call(
+                "results.offers.put_many", scope=scope, offers=[offer.to_wire() for offer in offers]
             )
-        with self._lock, self._conn:
-            self._conn.execute(
-                "INSERT INTO asset_result_offers "
-                "(token, scope, job_ref, attempt, node_id, output_id, "
-                "publication, digests, complete, artifact) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    offer.token,
-                    scope,
-                    job_ref,
-                    attempt,
-                    node_id,
-                    output_id,
-                    publication,
-                    json.dumps(roots),
-                    int(offer.complete),
-                    artifact_json,
-                ),
-            )
-        return offer
+            return [_offer_from_wire(raw) for raw in cast(list[object], result["offers"])]
+        recorded: list[ResultAssetOffer] = []
+        for offer in offers:
+            if self._helper is not None:
+                recorded.append(
+                    _offer_from_wire(
+                        self._call("results.offers.put", scope=scope, offer=offer.to_wire())[
+                            "offer"
+                        ]
+                    )
+                )
+                continue
+            with self._lock, self._conn:
+                self._conn.execute(
+                    "INSERT INTO asset_result_offers "
+                    "(token, scope, job_ref, attempt, node_id, output_id, "
+                    "publication, digests, complete, artifact) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        offer.token,
+                        scope,
+                        offer.job_ref,
+                        offer.attempt,
+                        offer.node_id,
+                        offer.output_id,
+                        offer.publication,
+                        json.dumps(offer.digests),
+                        int(offer.complete),
+                        offer.artifact_json,
+                    ),
+                )
+            recorded.append(offer)
+        return recorded
 
     def result_asset_offer(self, scope: str, token: str) -> ResultAssetOffer | None:
         if self._helper is not None:
