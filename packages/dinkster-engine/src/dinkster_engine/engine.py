@@ -321,6 +321,8 @@ class ExecutionRuntime:
     """Host authority check on resolved inputs, before dispatch or cache reuse."""
     secret_account_id: str | None = None
     """Host-authenticated account partition for secret-node results, never a credential."""
+    shared_compute: bool = False
+    """Borrowed worker runs never receive project gateway credentials."""
     secret_deployment_allowed: bool = False
     """Deployment authority at admission, so limited callers cannot reuse its results."""
     resolve_secret: Callable[[str], str | None] | None = field(

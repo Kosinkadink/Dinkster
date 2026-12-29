@@ -74,6 +74,39 @@ def _owner(args: argparse.Namespace, account: AccountSession) -> None:
         or opened.get("engine") != "main"
     ):
         raise AccountError("Open the dedicated Home installation first")
+    if args.operation == "share-compute":
+        from dinkster_assets import is_digest
+        from dinkster_supervisor.environment_stores import installation_name
+
+        from .shared_compute import installation_pin
+
+        if not args.team or not args.email or not args.node or str(args.home) != enrollment["id"]:
+            raise AccountError(
+                "Choose the enrolled --home, --team, --email and trusted --node types"
+            )
+        if not all(is_digest(digest) for digest in args.model_digest):
+            raise AccountError("Choose an exact model digest")
+        pin = installation_pin(
+            root, enrollment, str(status["homeId"]), cast(int, status["selectionEpoch"])
+        )
+        approval_dir = root / "remote-compute"
+        approval_dir.mkdir(mode=0o700, exist_ok=True)
+        result = account.compute_request(
+            identity[0],
+            args.home,
+            document={
+                "team": str(args.team),
+                "email": args.email,
+                "compute": args.node,
+                "installation": pin,
+                "label": installation_name(root) or "Installation",
+            },
+        )
+        grant = str(UUID(str(result["id"])))
+        approval = {"pin": pin, "nodes": args.node, "models": args.model_digest}
+        atomic_write(approval_dir / grant, json.dumps(approval), mode=0o600)
+        print(json.dumps(result))
+        return
     if args.operation == "allow-project":
         if not args.project or not args.uid:
             raise AccountError("Choose --project and its exact --uid")
@@ -128,7 +161,14 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] in {"status", "enable", "revoke"}:
         return consent_main(argv)
     parser = argparse.ArgumentParser(description=__doc__)
-    owner = ("allow-project", "pending-run", "approve-run", "withdraw-run")
+    owner = (
+        "allow-project",
+        "pending-run",
+        "approve-run",
+        "withdraw-run",
+        "share-compute",
+        "withdraw-compute",
+    )
     sharing = ("selected", "share", "shares", "unshare", "run-shared", "shared-result")
     parser.add_argument("operation", choices=("enroll", "list", *owner, *sharing))
     parser.add_argument("--project")
@@ -137,6 +177,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--revision", type=int)
     parser.add_argument(
         "--node", action="append", help="trusted offline node type; repeat as needed"
+    )
+    parser.add_argument(
+        "--model-digest",
+        action="append",
+        default=[],
+        help="allow this installed model; repeat as needed",
     )
     parser.add_argument(
         "--target", action="append", help="ordered target node ID; repeat as needed"
@@ -151,6 +197,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--job", type=UUID, help="job from run-shared, for shared-result")
     args = parser.parse_args(argv)
     try:
+        if args.operation == "withdraw-compute":
+            if not args.share_id:
+                raise AccountError("Choose --share-id")
+            root = args.root.resolve(strict=True)
+            (root / "remote-compute" / str(args.share_id)).unlink(missing_ok=True)
+            print("Local compute approval withdrawn. Use unshare to remove the directory entry.")
+            return 0
         services = resolve_services(
             os.environ.get("DINKSTER_SERVICES", "production"),
             identity_base=os.environ.get("DINKSTER_ACCOUNT_IDENTITY_BASE"),

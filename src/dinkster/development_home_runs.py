@@ -8,7 +8,7 @@ import json
 import re
 import secrets
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -119,6 +119,7 @@ class DevelopmentHomeRuns:
         self.job_for_run = job_for_run
         self.offline_nodes = offline_nodes
         self.workflow: DevelopmentWorkflow | None = None
+        self.compute: Callable[[str, dict[str, object]], Awaitable[dict[str, object]]] | None = None
         self.bearer = secrets.token_hex(32)
         self.operations: dict[tuple[str, str], Submission] = {}
 
@@ -218,11 +219,16 @@ class DevelopmentHomeRuns:
                 return None
         return None
 
-    async def mailbox(self, path: str, body: dict[str, object] | None = None) -> dict[str, object]:
+    async def mailbox(
+        self, path: str, body: dict[str, object] | None = None, *, media: bool = False
+    ) -> dict[str, object]:
+        headers = {"Authorization": "Bearer " + self.credential}
+        if media:
+            headers["Content-Type"] = "application/json; profile=compute"
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
             async with session.post(
                 self.identity + path,
-                headers={"Authorization": "Bearer " + self.credential},
+                headers=headers,
                 json=body,
                 allow_redirects=False,
             ) as response:
@@ -475,12 +481,22 @@ class DevelopmentHomeRuns:
 
     async def step(self, workflow: DevelopmentWorkflow | None = None) -> str | None:
         """Return the verified discovery grant for a separate, local owner selection."""
-        self.principal()
+        if not self.compute:
+            self.principal()
         message = await self.mailbox("/next")
         if not message:
             return None
         operation = str(message.pop("operation"))
         try:
+            if "compute" in message:
+                if not self.compute:
+                    raise EndpointError(403, "compute-unavailable", "Compute unavailable")
+                output = await self.compute(operation, message)
+                await self.mailbox(
+                    f"/operations/{operation}/reply", {"status": 200, "body": output}, media=True
+                )
+                return None
+            self.principal()
             shared = None
             if "share" in message:
                 if (

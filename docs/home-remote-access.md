@@ -196,3 +196,43 @@ granted. The owner removes access with `dinkster remote-access unshare --root
 ROOT --home HOME_ID --share-id SHARE_ID`. Removal blocks queued dispatch and
 further reads; it cannot recall results or stop work already dispatched.
 Leaving the team deletes access. Reselecting the workflow requires a new share.
+
+## Lend compute instead of sharing a saved workflow (QA)
+
+On the dedicated Home, sign in as the enrolled owner, open the installation
+and choose an existing teammate. Use `shares` to find the team ID. A teammate
+can have one grant per Home. Remove any previous share before changing it.
+
+```
+dinkster remote-access share-compute --root ROOT --home HOME_ID --team TEAM_ID --email EMAIL --node TYPE --node OTHER_TYPE
+```
+
+Only approve trusted, offline nodes. The teammate controls their numeric and
+pixel inputs and can consume resources on this installation. The owner can see
+those inputs. Identity temporarily holds the encrypted requests and replies;
+each must fit in 8 MiB including JSON and base64. The two machines need matching
+node interfaces. Files, models, credentials and paid services cannot be sent.
+
+Keep the borrower's clock within one minute of Identity. A compute call uses
+a timestamped UUIDv7 and can start only within that window. Its reply remains
+available for up to five minutes. Identity clears payloads on acknowledgment
+or expiry and keeps the key for two more minutes before cleanup. Saved workflow
+submission keys remain durable.
+
+To lend a model already indexed on this installation, approve both its loader
+and its consumer with `--node` and add `--model-digest blake3:...` for each
+exact file. Without a digest no model is approved. The workflow must select
+the same digest, not just a filename. A loader with one model input and one
+resident output runs alongside its consumer on the lending Home. The Home
+checks its default project's model folders, license permissions and actual
+file contents. Missing or changed files fail without download or staging.
+
+The teammate signs in on their own ordinary QA installation, opens their local
+project and picks the shared worker in the Run menu. Select one worker for all
+compute nodes. Save nodes write locally. The job, project and history stay on
+the teammate's machine. An unavailable worker fails the run without fallback.
+
+Use `unshare` as above to revoke access and remove the listing. If offline,
+run `dinkster remote-access withdraw-compute --root ROOT --share-id SHARE_ID`
+to withdraw local approval immediately, then unshare when online. A changed
+Home selection or installed generation also invalidates local approval.
