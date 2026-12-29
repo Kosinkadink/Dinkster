@@ -17,6 +17,7 @@ from dinkster_api.v1 import (
     NodeSchema,
     Output,
     TypeExpr,
+    audio_input,
     materialize_audio,
 )
 from dinkster_graph import Graph, GraphNode, Link
@@ -24,6 +25,7 @@ from dinkster_values.audio_codec import (
     AudioSourceUnavailableError,
     audio_from_source,
     audio_window,
+    coerce_audio,
     render_audio_wav,
 )
 from dinkster_values.audio_lazy import AUDIO_WINDOW_LIMIT
@@ -104,7 +106,7 @@ def test_materialize_audio_reads_known_wav_extent_and_refuses_unbounded_whole_au
         materialize_audio(over_budget)
 
 
-def test_materialize_audio_refuses_unavailable_lazy_source() -> None:
+def test_unavailable_audio_source_requires_binding_only_at_materialization() -> None:
     samples = np.zeros((1, 1, 8), dtype=np.float32)
     lazy = audio_from_source(render_audio_wav({"waveform": samples, "sample_rate": 8000}))
     portable = {
@@ -112,8 +114,10 @@ def test_materialize_audio_refuses_unavailable_lazy_source() -> None:
         "probe": lazy["probe"],
         "edits": [],
     }
+    source = coerce_audio(portable)
+    assert audio_input(source) is source
     with pytest.raises(AudioSourceUnavailableError, match="no local asset binding"):
-        materialize_audio(portable)
+        materialize_audio(source)
 
 
 class AudioSource(Node):

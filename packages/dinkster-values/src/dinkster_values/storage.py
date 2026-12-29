@@ -179,8 +179,13 @@ def image_storage_input(obj: object) -> object:
 
 
 def audio_input(obj: object) -> object:
-    """Normalize PCM16 while leaving produced float32 audio unchanged."""
+    """Normalize legacy PCM16 without requesting a lazy waveform."""
     value = cast(Mapping[str, object], obj)
+    if "waveform" not in value and "source" in value:
+        from .audio_lazy import coerce_audio
+
+        coerce_audio(value)
+        return obj
     waveform = value["waveform"]
     if storage_dtype(waveform) != "int16":
         return obj
