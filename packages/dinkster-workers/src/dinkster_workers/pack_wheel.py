@@ -68,6 +68,11 @@ def installed_pack_manifests(
         else importlib.metadata.distributions()
     )
     for distribution in distributions:
+        # Distribution.files can stat every installed file. Keep its path checks
+        # and legacy metadata fallback, but skip wheels with no pack manifest.
+        record = distribution.read_text("RECORD")
+        if record and MANIFEST_FILENAME not in record:
+            continue
         for file in distribution.files or ():
             if file.name == MANIFEST_FILENAME and len(file.parts) == 2:
                 yield distribution, Path(str(distribution.locate_file(file))).resolve()

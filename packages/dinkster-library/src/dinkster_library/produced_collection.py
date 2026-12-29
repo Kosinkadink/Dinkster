@@ -8,7 +8,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import cast
 
-from .asset_identity import AssetError, digest_file
+from .asset_identity import CHUNK_SIZE, AssetError, digest_file
 from .client import LibraryError
 from .produced_assets import ProducedAssetInventory
 from .produced_scratch import (
@@ -217,7 +217,10 @@ def retire_reserved_scratch(
                         or is_link_or_junction(path)
                         or not stat.S_ISREG(path.stat(follow_symlinks=False).st_mode)
                         or path.stat().st_size != size
-                        or digest_file(path, progress=progress) != digest
+                        # Retirement blocks the next library request. Hash large chunks in
+                        # parallel, but keep reporting progress and tolerate external truncation.
+                        or digest_file(path, progress=progress, parallel=size >= CHUNK_SIZE)
+                        != digest
                     ):
                         raise AssetError("durable publication disagrees with scratch")
                 state.retire(reclaimed, progress=progress)

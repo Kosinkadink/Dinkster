@@ -12,10 +12,12 @@ record, never from a schema's own claims.
 from __future__ import annotations
 
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 
+from dinkster_registry import validate_artifact_digest
+from dinkster_schema import NodeSchema
 from dinkster_server import (
     PackBlueprintAsset,
     PackDocAsset,
@@ -28,6 +30,7 @@ from dinkster_server import (
     PackTemplateAsset,
 )
 from dinkster_store.primitives import read_text
+from dinkster_values import IMAGE_TYPE, MASK_TYPE
 from dinkster_workers import (
     PackBlueprint,
     PackManifest,
@@ -61,6 +64,54 @@ def first_party_pack_metadata() -> dict[str, tuple[str, str]]:
         if name in result:
             raise ValueError(f"duplicate installed pack identity: {name}")
         result[name] = (pack["entry"]["nodes"].partition(":")[0], distribution_name)
+    return result
+
+
+def native_asset_inputs(
+    manifest: PackManifest, schemas: Mapping[str, NodeSchema], info: PackInfo, *, trusted: bool
+) -> dict[str, dict[str, str]]:
+    """Expose only installed first-party remote PNG encoders, never schema claims."""
+    if not (
+        trusted
+        and manifest.name == "dinkster-nodes-remote"
+        and manifest.publisher == info.publisher == "dinkster"
+        and validate_artifact_digest(info.artifact_digest) is None
+        and manifest.node_source == "remote-gateway-catalog"
+        and any(
+            cap.id == "remote.native-png-inputs" and cap.version == "1.0.0"
+            for cap in manifest.capabilities
+        )
+    ):
+        return {}
+    sockets = {
+        "dinkster.remote.nanobanana3.image": {"images": IMAGE_TYPE, "mask": MASK_TYPE},
+        "dinkster.remote.kling45.video": {"first_frame": IMAGE_TYPE, "last_frame": IMAGE_TYPE},
+        "dinkster.remote.seedance26.video": {
+            "first_frame": IMAGE_TYPE,
+            "last_frame": IMAGE_TYPE,
+            "reference_images": IMAGE_TYPE,
+        },
+    }
+    result: dict[str, dict[str, str]] = {}
+    for node_type, inputs in sockets.items():
+        schema = schemas.get(node_type)
+        if schema is None:
+            continue
+        accepted: dict[str, str] = {}
+        for name, native in inputs.items():
+            spec = schema.input(name)
+            target = spec.type if spec is not None else None
+            if target is not None and target.kind == "list":
+                target = target.element
+            if (
+                target is not None
+                and target.kind == "asset"
+                and target.element is not None
+                and target.element.runtime_type_id() == native
+            ):
+                accepted[name] = native
+        if accepted:
+            result[node_type] = accepted
     return result
 
 

@@ -104,6 +104,7 @@ from dinkster_protocol.pack_surfaces import (
     PackRoute,
     pack_surfaces_to_wire,
 )
+from dinkster_protocol.partner_operations import PARTNER_OPERATIONS_VERSION
 from dinkster_schema import (
     Node,
     NodeSchema,
@@ -133,6 +134,8 @@ from dinkster_values import (
     stamp_resource_producer_arm,
     value_resource_ids,
 )
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 from .aimdo_bootstrap import bootstrap_aimdo
 from .blobs import BlobTransfer, attribute_moved_wire
@@ -339,6 +342,20 @@ def parse_comfy_args(entry: str) -> tuple[str, ...]:
     if not all(isinstance(item, str) for item in items):
         raise argparse.ArgumentTypeError("expected a JSON array of strings")
     return tuple(cast("list[str]", items))
+
+
+def configure_comfy_args(arguments: Sequence[str]) -> None:
+    """Enable inference parsing only after replacing the worker entry point's CLI."""
+    sys.argv[:] = [sys.argv[0], *arguments]
+    if not arguments:
+        return
+    try:
+        options = importlib.import_module("dinkster_inference.options")
+    except ModuleNotFoundError as exc:
+        if exc.name != "dinkster_inference":
+            raise
+        return  # Non-inference packs need no inference installation.
+    options.enable_args_parsing()
 
 
 def _node_classes(entry: str, value: object) -> list[type[Node]]:
@@ -1028,6 +1045,20 @@ async def serve_many(
                 )
             )
 
+    # Finish device setup once, after AIMDO and worker arguments are applied,
+    # before any member can accept a job. Model weights stay lazy.
+    if any(
+        canonicalize_name(req.name) == "dinkster-inference"
+        and (req.marker is None or req.marker.evaluate())
+        for manifest, *_ in loaded
+        for req in map(Requirement, manifest.requires)
+    ):
+        from dinkster_inference_wire.process import initialize_inference_process
+
+        initialize_inference_process()
+        if any(manifest.name == "dinkster-models" for manifest, *_ in loaded):
+            importlib.import_module("dinkster_inference.sd")
+
     registries = [item[1][1] for item in loaded]
     for registry in registries:
         for peer_registry in registries:
@@ -1363,6 +1394,7 @@ async def serve_connection(
         "residentTypes": list(worker.resident_types),
         "lazyStatus": True,
         "imageStorageFloat16": True,
+        "partnerOperations": PARTNER_OPERATIONS_VERSION,
         **({"softHandles": True} if use_soft_handles else {}),
         # This process lifetime's identity: the same token resident codecs
         # stamp as RESOURCE_OWNER_META_KEY on the envelopes they produce, so
@@ -1817,6 +1849,13 @@ async def serve_connection(
             )
             run_contexts[invocation_id] = run_context
             invocation = replace(invocation, run_control=run_context)
+            if "partnerOperations" in header:
+                if (
+                    type(header["partnerOperations"]) is not int
+                    or header["partnerOperations"] != PARTNER_OPERATIONS_VERSION
+                ):
+                    raise BoundaryError("Unsupported partner operation version")
+                invocation = replace(invocation, partner_operation=run_context.partner_operation)
             started = time.perf_counter()
             with (
                 use_conversion_reservations(reserve_conversion),
@@ -3698,7 +3737,7 @@ def main() -> None:
     # arguments. This happens after this host parsed its own CLI and applies
     # even to the empty tuple, so no ambient worker argument can leak into
     # ComfyUI's import-time parser.
-    sys.argv[:] = [sys.argv[0], *args.comfy_args_json]
+    configure_comfy_args(args.comfy_args_json)
     if len(args.endpoint) == 1 and not args.group:
         asyncio.run(
             serve(

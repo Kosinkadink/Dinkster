@@ -14,8 +14,38 @@ from dinkster_schema import AssetWidget, NodeSchema
 from .preflight import graph_asset_names, graph_model_assets
 
 if TYPE_CHECKING:
-    from .app import WorkerInfo
+    from .app import ServerState, WorkerInfo
     from .library import ServerLibrary
+
+
+async def selected_placement(
+    state: ServerState,
+    graph: Graph,
+    selected: Graph,
+    schemas: Mapping[str, NodeSchema],
+    placement: dict[str, str],
+    *,
+    local: bool,
+) -> tuple[dict[str, str], WorkerInfo | None]:
+    # Drop overrides for branches removed by selectors, but keep unknown paths
+    # so validation still rejects malformed requests.
+    if placement and selected is not graph:
+        for path in placement_nodes(graph).keys() - placement_nodes(selected).keys():
+            placement.pop(path, None)
+    if "auto" in placement.values():
+        placement = await automatic_placement(selected, schemas, placement, state.workers())
+    shared = None
+    if (
+        state.shared_workers
+        and local
+        and placement
+        and set(placement.values()).difference(w.name for w in state.workers())
+    ):
+        shared = next(
+            (w for w in await state.shared_workers() if w.name in placement.values()), None
+        )
+    state.validate_placement(selected, placement, shared)
+    return placement, shared
 
 
 async def automatic_placement(

@@ -12,6 +12,7 @@ from contextlib import nullcontext
 from functools import wraps
 from typing import Any, cast
 
+from dinkster_memory import DEFAULT_INFERENCE_RESERVE_BYTES
 from dinkster_schema import Node
 
 _initialization_lock = threading.Lock()
@@ -55,25 +56,42 @@ def inference_nodes(nodes: tuple[type[Node], ...]) -> tuple[type[Node], ...]:
     return nodes
 
 
+def _extra_reserved_memory() -> int | float:
+    """Read the live physical base, excluding working and other jobs' reserves."""
+    base = os.environ.get("DINKSTER_ACCELERATOR_HEADROOM_BYTES")
+    if base is not None:
+        return int(base)
+    management = importlib.import_module("dinkster_inference.model_management")
+    return cast("int | float", management.EXTRA_RESERVED_VRAM)
+
+
+def _minimum_inference_memory() -> int | float:
+    management = importlib.import_module("dinkster_inference.model_management")
+    return DEFAULT_INFERENCE_RESERVE_BYTES + cast("int | float", management.extra_reserved_memory())
+
+
 def initialize_inference_process() -> None:
     """Select device policy before the runtime's first device probe.
 
-    Existing initialized inference state belongs to its process and is never
-    reconfigured. Importing this helper does not load Torch or inference.
+    Preserve initialized device and allocator state. Managed NVIDIA reserves
+    follow the live physical base. Importing this helper does not load Torch or inference.
     """
     with _initialization_lock:
-        if sys.modules.get("dinkster_inference.model_management") is not None:
-            return
-        torch = importlib.import_module("torch")
+        initialized = sys.modules.get("dinkster_inference.model_management") is not None
         cli_args = importlib.import_module("dinkster_inference.cli_args")
-        if os.environ.get("DINKSTER_ACCELERATOR", "auto") == "cpu" or not (
-            torch.cuda.is_available()
-            or torch.xpu.is_available()
-            or torch.backends.mps.is_available()
-        ):
-            cli_args.args.cpu = True
+        if not initialized:
+            torch = importlib.import_module("torch")
+            if os.environ.get("DINKSTER_ACCELERATOR", "auto") == "cpu" or not (
+                torch.cuda.is_available()
+                or torch.xpu.is_available()
+                or torch.backends.mps.is_available()
+            ):
+                cli_args.args.cpu = True
         management = importlib.import_module("dinkster_inference.model_management")
-        if os.environ.get("COMFY_AIMDO_ARM") not in ("auto", "on"):
+        if not cli_args.args.cpu and management.is_nvidia():
+            cast("Any", management).extra_reserved_memory = _extra_reserved_memory
+            cast("Any", management).minimum_inference_memory = _minimum_inference_memory
+        if initialized or os.environ.get("COMFY_AIMDO_ARM") not in ("auto", "on"):
             return
         args = cli_args.args
         if args.cpu or args.highvram or args.gpu_only or args.novram or not management.is_nvidia():

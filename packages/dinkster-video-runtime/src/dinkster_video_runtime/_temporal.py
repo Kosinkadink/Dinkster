@@ -294,7 +294,9 @@ def _base_timed_frames(
                         pkt_dur -= t - Fraction(frame.pts) * frame.time_base
                     if end is not None and pkt_dur is not None:
                         pkt_dur = min(pkt_dur, end - t)
-                    pixels = True if timing_only else frame if raw else transform.apply(frame)
+                    pixels = (
+                        True if timing_only else frame if raw else transform.apply_pixels(frame)
+                    )
                     yield offset + t - segment.start, pkt_dur, pixels
             if segment.duration is not None:
                 offset += segment.duration
@@ -848,7 +850,9 @@ def deferred_frame_converter(
             )
         if not remaining and not rgb_pipeline:
             return frame
-        pixels = base_transform.apply(frame) if rgb_pipeline else frame.to_ndarray(format="rgb24")
+        pixels = (
+            base_transform.apply_pixels(frame) if rgb_pipeline else frame.to_ndarray(format="rgb24")
+        )
         for edit, converter in zip(remaining, converters, strict=True):
             pixels = copy_media_semantics(
                 pixels, _apply_single_spatial(pixels, edit, depth, scale_converter=converter)

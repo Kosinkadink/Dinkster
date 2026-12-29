@@ -110,6 +110,52 @@ def test_fingerprint_separates_type_dtype_shape_content() -> None:
     assert fingerprint(array) != fingerprint(array + 1.0)
 
 
+def test_strided_fingerprints_preserve_digest_with_bounded_working_memory() -> None:
+    import tracemalloc
+
+    from blake3 import blake3
+    from dinkster_values.model import stable_hash
+
+    pixels = np.arange(2 * 3 * 5 * 7, dtype=np.float32).reshape(2, 3, 5, 7)
+    layouts = [
+        pixels.transpose(0, 2, 3, 1),
+        np.asfortranarray(pixels),
+        pixels[::-1, :, ::-2, 1::2],
+        np.broadcast_to(pixels[0, :1, :1, :], (3, 5, 7)),
+        pixels.astype(">f4")[:, :, ::2, :],
+        np.arange(30, dtype=np.uint16).view([("bfloat16", "<u2")])[::-2],
+        pixels[:0],
+        np.array(3.25, dtype=np.float32),
+    ]
+    fingerprint = image_array_fingerprint("IMAGE")
+    for array in layouts:
+        contiguous = np.ascontiguousarray(array)
+        expected = stable_hash(
+            [
+                b"pixels:blake3",
+                b"IMAGE",
+                str(contiguous.dtype).encode(),
+                repr(contiguous.shape).encode(),
+                blake3(contiguous.tobytes()).digest(),
+            ]
+        )
+        assert fingerprint(array) == fingerprint(FakeTensor(array)) == expected
+        assert fingerprint(contiguous) == expected
+
+    # A channels-last view of planar storage must not copy the whole video.
+    video = np.arange(3 * 1025 * 4099, dtype=np.float32).reshape(3, 1025, 4099)
+    video = video.transpose(1, 2, 0)
+    expected = fingerprint(np.ascontiguousarray(video))
+    tracemalloc.start()
+    try:
+        actual = fingerprint(video)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert actual == expected
+    assert peak < video.nbytes // 2
+
+
 def test_empty_batch_fingerprints_preserve_media_identity() -> None:
     for type_id, shape in (("IMAGE", (0, 7, 9, 3)), ("MASK", (0, 7, 9))):
         array = np.empty(shape, dtype=np.float32)

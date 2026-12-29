@@ -39,6 +39,8 @@ from dinkster_values import (
     CORE_FLOAT,
     CORE_INT,
     CORE_STRING,
+    IMAGE_TYPE,
+    MASK_TYPE,
     parse_list_type_id,
 )
 
@@ -518,6 +520,26 @@ def region_interface(
     return dict(regions["$"].interface)
 
 
+def native_asset_input_accepted(
+    source: str, expected: TypeExpr, allowed: str | None, accepts_list: bool | str = False
+) -> bool | None:
+    """Judge only native media into asset sockets, using host-pinned encoder authority."""
+    source_element = parse_list_type_id(source)
+    native = source_element or source
+    target = expected.element if expected.kind == "list" else expected
+    if native not in (IMAGE_TYPE, MASK_TYPE) or target is None or target.kind != "asset":
+        return None
+    return (
+        allowed == native
+        and target.element is not None
+        and target.element.runtime_type_id() == native
+        and (
+            (source_element is not None) == (expected.kind == "list")
+            or (source_element is not None and expected.kind != "list" and accepts_list is True)
+        )
+    )
+
+
 @dataclass(frozen=True)
 class _Level:
     """One graph level's resolution context: the top document, or a region
@@ -530,6 +552,9 @@ class _Level:
     ports: Mapping[str, TypeExpr] | None
     prefix: str
     known_types: Container[str] | None
+    native_asset_inputs: Mapping[str, Mapping[str, str]] = field(
+        default_factory=dict[str, Mapping[str, str]]
+    )
     output_types: Mapping[str, Mapping[str, TypeExpr]] = field(
         default_factory=dict[str, Mapping[str, TypeExpr]]
     )
@@ -547,6 +572,7 @@ def _check_input_value(
     *,
     asset_stamp_required: bool = False,
     accepts_list: bool | str = False,
+    native_asset_type: str | None = None,
 ) -> None:
     """Every per-input check, shared by node inputs and region inputs:
     producer resolution, maybe-absent, cardinality (authoritative), advisory
@@ -699,6 +725,20 @@ def _check_input_value(
         # result, which fits by construction. Missing providers are errors
         # when a registry is at hand (mirrors typed-literal unknown-type).
         out_runtime = out_type.runtime_type_id()
+        if out_runtime is not None:
+            native = native_asset_input_accepted(out_runtime, expected, native_asset_type)
+            if native is not None:
+                if not native:
+                    diags.append(
+                        Diagnostic(
+                            "error",
+                            "native-asset-encoder",
+                            "Native media requires a matching host-approved asset encoder",
+                            where,
+                            input_id,
+                        )
+                    )
+                return
         if out_runtime is not None and not expected.accepts_concrete(out_runtime):
             if numeric_conversion(out_runtime, expected):
                 return
@@ -774,6 +814,25 @@ def _check_input_value(
             expected = TypeExpr.list_of(
                 TypeExpr.concrete(accepts_list) if isinstance(accepts_list, str) else expected
             )
+        native = (
+            native_asset_input_accepted(value.type_id, expected, native_asset_type)
+            if expected is not None
+            else None
+        )
+        if native is not None:
+            if not native:
+                diags.append(
+                    Diagnostic(
+                        "error",
+                        "native-asset-encoder",
+                        "Native media requires a matching host-approved asset encoder",
+                        where,
+                        input_id,
+                    )
+                )
+            else:
+                _check_typed_literal(level, node_id, input_id, value, None, diags)
+            return
         _check_typed_literal(level, node_id, input_id, value, expected, diags)
         return
     if expected is None:
@@ -1046,6 +1105,7 @@ def validate(
     known_types: Container[str] | None = None,
     ports: Mapping[str, TypeExpr] | None = None,
     loop_pairs: Mapping[str, LoopPair] | None = None,
+    native_asset_inputs: Mapping[str, Mapping[str, str]] | None = None,
 ) -> list[Diagnostic]:
     """Structural validation over the elaborated document.
 
@@ -1086,12 +1146,27 @@ def validate(
         ports=ports,
         prefix="",
         known_types=known_types,
+        native_asset_inputs=native_asset_inputs or {},
     )
     _validate_level(level, diags)
     if not any(diag.code == "cycle" for diag in diags):
         _, loop_diags = validate_loops(graph, targets, loop_pairs)
         diags.extend(loop_diags)
     return diags
+
+
+def native_asset_diagnostics(
+    graph: Graph,
+    schemas: Mapping[str, NodeSchema],
+    targets: Sequence[str],
+    encoders: Mapping[str, Mapping[str, str]],
+) -> list[Diagnostic]:
+    """Check scoped encoder admission without making other advisory types strict."""
+    return [
+        diag
+        for diag in validate(graph, schemas, targets, native_asset_inputs=encoders)
+        if diag.code == "native-asset-encoder"
+    ]
 
 
 def _validate_level(level: _Level, diags: list[Diagnostic]) -> None:
@@ -1475,6 +1550,7 @@ def _validate_region(
         ports=region.ports,
         prefix=f"{level.prefix}{node_id}/",
         known_types=level.known_types,
+        native_asset_inputs=level.native_asset_inputs,
         counts=level.counts,
     )
     _validate_level(body_level, diags)
@@ -1540,6 +1616,7 @@ def _validate_graph_node(
             spec.absent_policy(),
             diags,
             accepts_list=spec.accepts_list,
+            native_asset_type=level.native_asset_inputs.get(node.node_type, {}).get(input_id),
             asset_stamp_required=(
                 (
                     (

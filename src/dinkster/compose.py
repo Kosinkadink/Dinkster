@@ -268,7 +268,7 @@ from .extension_assets import read_module, resolve_frontend_modules
 from .lazy_worker import CatalogTypeRegistry, LazyWorker
 from .native_policy import NativeDispatchPolicy, select_resident_producer
 from .pack_spec import PackSpec, shared_process_refusal
-from .packs import first_party_pack_metadata, pack_info_from_manifest
+from .packs import first_party_pack_metadata, native_asset_inputs, pack_info_from_manifest
 from .remotes import RemoteSpec
 from .scoped_pack_calls import ScopedPackResources, ScopedPackWorker, scoped_pack_worker
 
@@ -1725,6 +1725,7 @@ class ServingComposer:
         native_policy: NativeDispatchPolicy | None = None,
         runtime_worker_settings: Callable[[], tuple[str, int, Mapping[str, int], tuple[str, ...]]]
         | None = None,
+        runtime_pack_settings: Callable[[PackSpec], PackSpec] | None = None,
         headroom_base: int = 256 * MEBIBYTE,
         registry: TypeRegistry | None = None,
         tenant_registry: ModelTenantRegistry | None = None,
@@ -1777,6 +1778,7 @@ class ServingComposer:
         self._engine_instance_id = uuid.uuid4().hex
         self._native_policy = native_policy
         self._runtime_worker_settings = runtime_worker_settings
+        self._runtime_pack_settings = runtime_pack_settings
         self._tenant_registry = tenant_registry
         self._torch_capable = torch_capable or _probe_torch_capability
         self._runtime_versions = runtime_versions or (
@@ -2018,6 +2020,7 @@ class ServingComposer:
             telemetry=self._telemetry,
             native_policy=self._native_policy,
             runtime_worker_settings=self._runtime_worker_settings,
+            runtime_pack_settings=self._runtime_pack_settings,
             headroom_base=self._headroom_base,
             registry=self._base_registry.copy(),
             tenant_registry=self._tenant_registry,
@@ -3892,6 +3895,18 @@ class ServingComposer:
         self._runtime_seat.publish(
             ExecutionRuntime(
                 worker=worker,
+                native_asset_inputs=MappingProxyType(
+                    {
+                        node_type: MappingProxyType(inputs)
+                        for record in self._records.values()
+                        for node_type, inputs in native_asset_inputs(
+                            record.manifest,
+                            record.worker.schemas,
+                            record.delta.packs.get(record.manifest.name, PackInfo(display_name="")),
+                            trusted=record.spec.trust_reserved,
+                        ).items()
+                    }
+                ),
                 node_unavailability={
                     node_type: reason
                     for record in self._records.values()
@@ -5355,6 +5370,8 @@ class ServingComposer:
     async def _add_pack_locked(self, entry: PackSpec | Path | str) -> PackDelta:
         composition = self.composition
         spec = entry if isinstance(entry, PackSpec) else PackSpec(manifest=entry)
+        if self._runtime_pack_settings is not None:
+            spec = self._runtime_pack_settings(spec)
         # Each check below names every manifest of the pack's worker group.
         read = _ManifestsReadOnce(self._startup_manifests)
         self.validate_specs((spec,), read=read)
@@ -6619,6 +6636,8 @@ class ServingComposer:
             composition = self.composition
             if spec is None:
                 spec = record.spec
+            if self._runtime_pack_settings is not None:
+                spec = self._runtime_pack_settings(spec)
             if spec.runtime_settings and self._runtime_worker_settings is not None:
                 aimdo, reserve_vram, memory_budgets, comfy_args = self._runtime_worker_settings()
                 spec = replace(

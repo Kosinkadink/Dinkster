@@ -173,8 +173,12 @@ class AccountSession:
         timeout: float = 15,
         method: str | None = None,
         response_limit: int = 1024 * 1024,
+        request_headers: Mapping[str, str] | None = None,
+        with_status: bool = False,
     ) -> object:
         headers = {"Accept": "application/json"}
+        if request_headers is not None:
+            headers.update(request_headers)
         data = None
         if token is not None:
             headers["Authorization"] = f"Bearer {token}"
@@ -192,10 +196,13 @@ class AccountSession:
                 raw = response.read(response_limit + 1)
                 if len(raw) > response_limit:
                     raise AccountError("Identity response exceeds the account response limit")
-                return json.loads(raw)
+                value = json.loads(raw)
+                return (response.status, value) if with_status else value
         except HTTPError as exc:
             # The body or redirect location may contain credentials. Never log either.
             exc.close()
+            if with_status and exc.code == 409:
+                return 409, {}
             raise AccountError(f"Identity refused the account request (HTTP {exc.code})") from None
         except (OSError, URLError, ValueError, HTTPException) as exc:
             if isinstance(exc, AccountError):
@@ -308,6 +315,66 @@ class AccountSession:
                 return None
             document = self._object("/userinfo", token=self._oauth(state))
             return _text(state, "session_id"), _text(document, "sub")
+
+    def run_consent_request(
+        self, path: str, payload: Mapping[str, object], session_id: str | None
+    ) -> tuple[int, dict[str, object], str]:
+        """Use the machine grant only at Identity; never forward its bearer to a worker."""
+        if path not in {
+            "/v1/run-consent/login/start",
+            "/v1/run-consent/login/redeem",
+            "/v1/run-consent/login/current",
+            "/v1/run-consent/private",
+            "/v1/run-consent/machine/register",
+            "/v1/run-consent/machine/poll",
+            "/v1/run-consent/machine/snapshot",
+        }:
+            raise AccountError("Invalid machine run channel")
+        with hold_lock(self.lock_path, timeout=20):
+            state = self._read()
+            current = _text(state, "session_id")
+            if (
+                session_id is not None
+                and session_id != current
+                or "machines:manage" not in str(state.get("scope", "")).split()
+            ):
+                raise AccountError("The signed-in machine changed")
+            nonce, issued = secrets.token_hex(32), str(int(time.time()))
+            raw = json.dumps(payload).encode()
+            message = json.dumps(
+                {
+                    "method": "POST",
+                    "path": path,
+                    "body": hashlib.sha256(raw).hexdigest(),
+                    "nonce": nonce,
+                    "issued": issued,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("ascii")
+            signature = _base64url(self._machine_key().sign(b"dinkster-run-channel-v1\n" + message))
+            token = self._oauth(state)
+        # Delivery waits for fresh outbound liveness proofs. Do not hold the
+        # account lock while that other request needs the same machine session.
+        result = self._request(
+            path,
+            token=token,
+            document=payload,
+            with_status=True,
+            request_headers={
+                "X-Dinkster-Machine-Nonce": nonce,
+                "X-Dinkster-Machine-Time": issued,
+                "X-Dinkster-Machine-Signature": signature,
+            },
+        )
+        with hold_lock(self.lock_path, timeout=20):
+            if _text(self._read(), "session_id") != current:
+                raise AccountError("The signed-in machine changed during delivery")
+        status, value = cast("tuple[int, object]", result)
+        if not isinstance(value, dict):
+            raise AccountError("Invalid machine run response")
+        return status, value, current
 
     def homes(self) -> dict[str, object]:
         """Discover owned and explicitly shared Homes; credentials stay at Identity."""

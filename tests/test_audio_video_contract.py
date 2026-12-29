@@ -18,6 +18,7 @@ from dinkster_api.v1 import (
     NodeSchema,
     Output,
     TypeExpr,
+    image_input,
 )
 from dinkster_assets import (
     AssetRef,
@@ -169,6 +170,18 @@ def test_source_video_audio_is_lazy_and_aligned_to_stream_origins(
         audio_window(rebound, 0, last - first)["waveform"], pcm[..., first:last]
     )
     assert decoded_audio_samples
+
+
+def test_image_only_extraction_needs_no_published_audio_source() -> None:
+    data, _ = _encoded_video_audio(samples=14400)
+    video = video_from_source(data)
+    # An inline soundtrack cannot be extracted without publishing the clip.
+    with pytest.raises(ValueError, match="requires a published source"):
+        disassemble_video(video, deferred=True)
+    parts = disassemble_video(video, audio=False, deferred=True)
+    assert "audio" not in parts
+    assert np.asarray(image_input(parts["images"])).shape == (3, 16, 16, 3)
+    assert parts["fps"] == 10
 
 
 @pytest.mark.parametrize("storage", ["asset", "inline"])

@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 
 import aiohttp
 from aiohttp import WSMsgType, web
+from dinkster_server.auth import AUTHENTICATED_FRONTEND_KEY
 from dinkster_store.http_endpoints import install_fallback
 from dinkster_store.http_policy import FrontendFileResponse
 from yarl import URL
@@ -118,6 +119,7 @@ def install_frontend(
     *,
     bundle: Path | None = None,
     development_url: str | None = None,
+    authenticated: bool = False,
 ) -> None:
     """Install the final catch-all route for a static bundle or Vite proxy."""
     if (bundle is None) == (development_url is None):
@@ -184,6 +186,8 @@ def install_frontend(
                 )
 
         app.cleanup_ctx.append(proxy_context)
+        if authenticated:
+            app[AUTHENTICATED_FRONTEND_KEY] = proxy
         install_fallback(app, proxy)
         return
 
@@ -204,4 +208,6 @@ def install_frontend(
             asset, headers={"Content-Type": content_type or "application/octet-stream"}
         )
 
+    if authenticated:
+        app[AUTHENTICATED_FRONTEND_KEY] = static
     install_fallback(app, static)

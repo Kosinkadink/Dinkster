@@ -17,7 +17,9 @@ import sys
 import tarfile
 import time
 import zipfile
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -3934,16 +3936,17 @@ def test_channel_update_refuses_local_generation_before_reading_channel(tmp_path
     assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == before
 
 
-def test_selective_update_activates_only_approved_runtime_and_pack_choices(
+@contextmanager
+def _selective_update_installation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+) -> Iterator[SimpleNamespace]:
     from dinkster_library import LibraryClient
     from dinkster_registry import LockedPack, artifact_digest
     from dinkster_supervisor.environment_runtime import stop_engine
     from dinkster_supervisor.environment_state import Generation
     from dinkster_workers.boundary import PROTOCOL_VERSION
     from dinkster_workers.pack_lock import PackLock
-    from test_installer import _serve_artifacts, _static_indexes, _static_release, venv_python
+    from test_installer import _serve_artifacts, _static_indexes, _static_release
 
     from dinkster.pack_archive import build_pack_archive
     from dinkster.registries import NamedRegistry, RegistryConfig, read_registry_pack_locks
@@ -4046,14 +4049,36 @@ def test_selective_update_activates_only_approved_runtime_and_pack_choices(
         stop_engine(root, "main")
         with LibraryClient(tmp_path / "library") as helper:
             helper.call("projects.list")
-        original = Generation.read(root / "builds/1/build.json")
+        yield SimpleNamespace(
+            root=root,
+            store=store,
+            original=Generation.read(root / "builds/1/build.json"),
+            channel=mirror / "channels/nightly.json",
+            update=Path(fixture["updatedChannel"]).read_bytes(),
+            files=files,
+            releases=releases,
+            requests=requests,
+        )
+    finally:
+        stop_engine(root, "main")
+        server.shutdown()
+        server.server_close()
+
+
+def test_selective_update_reviews_compatible_choices_without_downloading_packs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_installer import _static_indexes
+
+    with _selective_update_installation(tmp_path, monkeypatch) as installation:
+        root, store = installation.root, installation.store
+        files, releases, requests = installation.files, installation.releases, installation.requests
         files.update(_static_indexes([row for row in releases if row["version"] == "1.0"]))
         code, unchanged = _run(root, "update", "--plan")
         assert code == 0 and unchanged["availableChangeCount"] == 0, unchanged
         assert unchanged["selected"] == []
         files.update(_static_indexes(releases))
-        channel = mirror / "channels/nightly.json"
-        channel.write_bytes(Path(fixture["updatedChannel"]).read_bytes())
+        installation.channel.write_bytes(installation.update)
         before = {path: content_digest(path) for path in store.rglob("*") if path.is_file()}
         requests.clear()
         code, all_updates = _run(root, "update", "--plan")
@@ -4079,7 +4104,7 @@ def test_selective_update_activates_only_approved_runtime_and_pack_choices(
         assert code == 0, selected
         assert selected["selectedChangeCount"] == 1 and selected["restartRequired"]
         assert selected["approval"] != all_updates["approval"]
-        assert selected["engineRelease"] == original.engine_release
+        assert selected["engineRelease"] == installation.original.engine_release
         assert selected["plan"][0].startswith("update engine 1.0 ")
         assert not any(line.startswith("artifact payload size ") for line in selected["plan"])
         assert not any(path.endswith(".whl") for path, _ in requests)
@@ -4093,6 +4118,19 @@ def test_selective_update_activates_only_approved_runtime_and_pack_choices(
             root, "update", "--select", "pack:beta", "--approve", selected["approval"], "--yes"
         )
         assert code == 1 and refused["errorCode"] == "plan-changed", refused
+
+
+def test_selective_update_activates_only_approved_runtime_and_pack_choices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_supervisor.environment_state import Generation
+    from test_installer import _static_indexes, venv_python
+
+    with _selective_update_installation(tmp_path, monkeypatch) as installation:
+        root, original = installation.root, installation.original
+        installation.channel.write_bytes(installation.update)
+        code, selected = _run(root, "update", "--select", "pack:alpha", "--plan")
+        assert code == 0, selected
         code, applied = _run(
             root, "update", "--select", "pack:alpha", "--approve", selected["approval"], "--yes"
         )
@@ -4133,16 +4171,16 @@ def test_selective_update_activates_only_approved_runtime_and_pack_choices(
         assert code == 0 and last["availableChangeCount"] == 1, last
         assert last["selected"] == ["pack:beta"]
         # A changed dependency binding invalidates approval before activation.
-        beta = next(row for row in releases if row["name"] == "beta" and row["version"] == "2.0")
+        beta = next(
+            row
+            for row in installation.releases
+            if row["name"] == "beta" and row["version"] == "2.0"
+        )
         beta["installLocks"]["fixture-cpu"]["baseId"] = "sha256:" + "0" * 64
-        files.update(_static_indexes(releases))
+        installation.files.update(_static_indexes(installation.releases))
         code, refused = _run(root, "update", "--approve", last["approval"], "--yes")
         assert code == 1, refused
         assert (root / "current").read_text().strip() == str(applied["current"])
-    finally:
-        stop_engine(root, "main")
-        server.shutdown()
-        server.server_close()
 
 
 def test_channel_switch_requires_exact_review_and_preserves_selection_on_changed_feed(

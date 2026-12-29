@@ -179,6 +179,7 @@ from .frontend import discover_frontend_bundle, install_frontend
 from .generation_api import GenerationModel, GenerationService, add_generation_routes
 from .generation_packs import load_generation_packs
 from .guess_api import add_guess_routes
+from .installed_run_consent import InstalledRunConsent
 from .installer import Installer
 from .machine_identity import IdentityMachineIssuer
 from .model_downloads import QUICKSTART_CHECKPOINT, ModelDownloads, shared_model_mounts
@@ -187,10 +188,12 @@ from .model_licenses_api import add_model_license_routes
 from .mounts_api import MountService, add_mount_routes
 from .pack_install_api import add_pack_install_routes
 from .pack_spec import shared_process_refusal
+from .partner_run import PartnerRuns
 from .reload_api import add_reload_routes, apply_reload
 from .remote_reconnect import RemoteReconnectSupervisor
 from .remotes import RemotesError, RemoteSpec, load_remotes
 from .resolver_api import add_resolver_index_routes
+from .run_consent import EngineRunConsent, RunConsentConfig
 from .services import Services, resolve_services
 from .setup import ensure_default_mounts
 from .storelock import hold_lock
@@ -502,13 +505,16 @@ def _with_remote_config(
     token_file: str | None = None,
     token_directory: Path | None = None,
     run_token_directory: Path | None = None,
+    partner_operations: bool = False,
     partner_mode: str | None = None,
     fake_outcome: str | None = None,
 ) -> PackSpec:
     catalog_base, gateway_base = services.catalog_base, services.gateway_base
     if poll_interval is None:
         poll_interval = float(os.environ.get(_REMOTE_CATALOG_POLL_INTERVAL_ENV, "3600"))
-    if token_file is None:
+    if partner_operations and run_token_directory is None:
+        token_file, token_directory, run_token_directory = "", None, None
+    elif token_file is None:
         token_file = os.environ.get(_REMOTE_AUTH_TOKEN_FILE_ENV, "")
     if partner_mode is None:
         partner_mode = os.environ.get(_REMOTE_PARTNER_MODE_ENV, "")
@@ -545,7 +551,11 @@ def _with_remote_config(
             "identity_base": services.identity_base,
             "catalog_base": catalog_base,
             "gateway_base": gateway_base,
-            "credentials": "project-run" if run_token_directory is not None else "token-file",
+            "credentials": "partner-run"
+            if partner_operations
+            else "project-run"
+            if run_token_directory is not None
+            else "token-file",
             "partner_mode": partner_mode,
             "fake_outcome": fake_outcome,
         },
@@ -851,7 +861,11 @@ def _resolve_pack_argument(value: str) -> Path:
     return Path(value).resolve()
 
 
-def main(argv: list[str] | None = None) -> None:
+def main(
+    argv: list[str] | None = None, *, run_consent_config: RunConsentConfig | None = None
+) -> None:
+    # Helpers and pack processes must never inherit private pairing authority.
+    pair_key = os.environ.pop("DINKSTER_RUN_PAIR_KEY", "")
     parser = argparse.ArgumentParser(
         description="Run a Dinkster server from its installed defaults plus configured packs",
         allow_abbrev=False,
@@ -953,6 +967,12 @@ def main(argv: list[str] | None = None) -> None:
         "--services",
         default=os.environ.get("DINKSTER_SERVICES", "production"),
         help="hosted account and remote-node services (default: production)",
+    )
+    parser.add_argument(
+        "--remote-partner-mode",
+        choices=("fake", "real"),
+        default=os.environ.get(_REMOTE_PARTNER_MODE_ENV, "") or None,
+        help="operator partner mode (default: fake for QA, real for production)",
     )
     parser.add_argument(
         "--account-root",
@@ -1547,6 +1567,8 @@ def main(argv: list[str] | None = None) -> None:
                 environment=environment,
                 engine_identity=engine_identity,
                 engine_lifetime=engine_lifetime,
+                run_consent_config=run_consent_config,
+                pair_key=pair_key,
             )
     except (LibraryInUse, LibraryCompatibilityError) as exc:
         raise SystemExit(str(exc)) from exc
@@ -1571,6 +1593,9 @@ def _serve(
     environment: str | None = None,
     engine_identity: str | None = None,
     engine_lifetime: EngineLifetime | None = None,
+    partner_runs: PartnerRuns | EngineRunConsent | None = None,
+    run_consent_config: RunConsentConfig | None = None,
+    pair_key: str = "",
 ) -> None:
     if library_helper is not None and (
         args.engine_state_root is None
@@ -1591,9 +1616,22 @@ def _serve(
             catalog_base=args.remote_catalog_base,
             gateway_base=args.remote_gateway_base,
             machine_client_id=args.account_machine_client_id,
+            partner_mode=args.remote_partner_mode,
         )
     except ValueError as exc:
         parser.error(str(exc))
+    if run_consent_config is not None:
+        if partner_runs is not None or engine_root is None or engine_identity is None:
+            parser.error("run pairing requires exclusive engine-owned state")
+        partner_runs = EngineRunConsent(
+            run_consent_config,
+            services,
+            engine_identity,
+            pair_key,
+            JournalStore(engine_root / "pending-runs.sqlite"),
+        )
+    if partner_runs is not None:
+        partner_runs.services = services
     if args.generation is not None:
         if not args.generation.is_absolute():
             parser.error("--generation requires an absolute path")
@@ -1712,7 +1750,8 @@ def _serve(
         )
     except ValueError as exc:
         parser.error(f"DINKSTER_ATTENTION_POLICY: {exc}")
-    remote_partner_mode = os.environ.pop(_REMOTE_PARTNER_MODE_ENV, "")
+    os.environ.pop(_REMOTE_PARTNER_MODE_ENV, None)
+    remote_partner_mode = services.partner_mode
     remote_fake_outcome = os.environ.pop(_REMOTE_FAKE_OUTCOME_ENV, "")
     pack_manager_path = os.environ.pop(MANAGER_PATH_ENV, "")
     # The plain launcher inherits the host environment. Capture service
@@ -2187,16 +2226,21 @@ def _serve(
     if security is not None:
         security.refresh()
     account: AccountSession | None = None
-    if services.catalog_base and services.gateway_base and not args.remote_auth_token_file:
+    if (
+        services.catalog_base
+        and services.gateway_base
+        and (partner_runs is not None or not args.remote_auth_token_file)
+    ):
         account_root = args.account_root or (
             args.generation.parent.parent if args.generation is not None else args.install_root
         )
         account = AccountSession(
             services, install_root=Path(account_root) if account_root else None
         )
-        account.run_token_directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if os.name != "nt":
-            account.run_token_directory.chmod(0o700)
+        if partner_runs is None:
+            account.run_token_directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if os.name != "nt":
+                account.run_token_directory.chmod(0o700)
         if library_helper is not None and environment is not None:
             try:
                 account.migrate_project_link(
@@ -2206,11 +2250,31 @@ def _serve(
                 core_logger("serve").warning(
                     "Legacy account link unavailable; link the project in account settings"
                 )
-    run_token_directory = account.run_token_directory if account is not None else None
+    native_runs = account is not None and partner_runs is None
+    run_token_directory = (
+        account.run_token_directory if native_runs and account is not None else None
+    )
+    if (
+        native_runs
+        and account is not None
+        and services.machine_client_id
+        and services.partner_mode == "real"
+        and not runtime_offline
+        and engine_root is not None
+        and engine_identity is not None
+    ):
+        partner_runs = InstalledRunConsent(
+            services, engine_identity, account, JournalStore(engine_root / "pending-runs.sqlite")
+        )
     token_directory = None
     external_token_source: Path | None = None
     external_token_directory: tempfile.TemporaryDirectory[str] | None = None
-    if args.remote_auth_token_file and account is None and args.sandbox_packs:
+    if (
+        partner_runs is None
+        and args.remote_auth_token_file
+        and account is None
+        and args.sandbox_packs
+    ):
         external_token_source = Path(args.remote_auth_token_file).expanduser().absolute()
         external_token_directory = tempfile.TemporaryDirectory(prefix="dinkster-gateway-bearer-")
         token_directory = Path(external_token_directory.name)
@@ -2256,6 +2320,22 @@ def _serve(
             runtime_settings=True,
         )
 
+    def with_remote_settings(spec: PackSpec) -> PackSpec:
+        manifest = load_manifest(resolve_manifest_path(spec.manifest), part=spec.part)
+        if manifest.name != "dinkster-nodes-remote":
+            return spec
+        return _with_remote_config(
+            spec,
+            services=services,
+            poll_interval=args.remote_catalog_poll_interval,
+            token_file=args.remote_auth_token_file,
+            token_directory=token_directory,
+            run_token_directory=run_token_directory,
+            partner_operations=partner_runs is not None,
+            partner_mode=remote_partner_mode,
+            fake_outcome=remote_fake_outcome,
+        )
+
     default_pack_failures: dict[str, Exception] = {}
     specs: list[PackSpec | str] = []
     live_pack_names: set[str] = set()
@@ -2268,16 +2348,7 @@ def _serve(
             ):
                 parser.error(f"expected an installed wheel named {pack_id!r}")
             if pack_id == "dinkster-nodes-remote":
-                spec = _with_remote_config(
-                    spec,
-                    services=services,
-                    poll_interval=args.remote_catalog_poll_interval,
-                    token_file=args.remote_auth_token_file,
-                    token_directory=token_directory,
-                    run_token_directory=run_token_directory,
-                    partner_mode=remote_partner_mode,
-                    fake_outcome=remote_fake_outcome,
-                )
+                spec = with_remote_settings(spec)
             else:
                 spec = with_inference_settings(
                     replace(spec, python=args.execution_python or sys.executable)
@@ -2310,16 +2381,7 @@ def _serve(
             args.watch_packs = bool(live_pack_names)
             for spec in generation_specs:
                 if spec.packs and "dinkster-nodes-remote" in spec.packs:
-                    spec = _with_remote_config(
-                        spec,
-                        services=services,
-                        poll_interval=args.remote_catalog_poll_interval,
-                        token_file=args.remote_auth_token_file,
-                        token_directory=token_directory,
-                        run_token_directory=run_token_directory,
-                        partner_mode=remote_partner_mode,
-                        fake_outcome=remote_fake_outcome,
-                    )
+                    spec = with_remote_settings(spec)
                 elif spec.worker_group is not None:
                     spec = with_inference_settings(spec)
                 specs.append(spec)
@@ -2550,6 +2612,7 @@ def _serve(
                 runtime_settings.memory_budgets,
                 runtime_settings.worker_comfy_args,
             ),
+            runtime_pack_settings=with_remote_settings if partner_runs is not None else None,
             headroom_base=runtime_settings.memory_headroom,
             remote_asset_endpoint=args.advertise_assets,
             remote_asset_token=remote_asset_token,
@@ -2849,6 +2912,7 @@ def _serve(
                 development_description=development_description,
                 services={
                     "name": services.name,
+                    "environment": services.environment,
                     "identityBase": services.identity_base,
                     "gatewayBase": services.gateway_base,
                 },
@@ -2901,13 +2965,14 @@ def _serve(
                 place_execution=composer.place_execution,
                 full_free=composer.full_free,
                 prepare_project_run=prepare_project_run,
+                partner_runs=partner_runs,
                 prepare_remote_run=installed_runs.prepare
                 if installed_runs
                 else prepare_remote_run
-                if account is not None
+                if native_runs and partner_runs is None
                 else None,
                 finish_remote_run=finish_remote_run
-                if account is not None and not installed_runs
+                if native_runs and not installed_runs and partner_runs is None
                 else None,
                 federated_asset_paths=(
                     _FEDERATED_ASSET_PATHS if resolution_store is not None else None
@@ -2948,6 +3013,8 @@ def _serve(
 
         install_routes(app, standalone_folder_routes)
         add_account_routes(app, account if installed_runs is None else None)
+        if isinstance(partner_runs, EngineRunConsent):
+            partner_runs.install(app)
         if (
             installed_runs is not None
             and services.environment == "qa"
@@ -3039,6 +3106,7 @@ def _serve(
                 app,
                 bundle=frontend_bundle,
                 development_url=args.frontend_dev or None,
+                authenticated=isinstance(partner_runs, EngineRunConsent),
             )
 
         state = app[STATE_KEY]
@@ -3137,7 +3205,7 @@ def _serve(
                     sync_external_token()
 
             async def start_credentials() -> None:
-                if account is not None:
+                if native_runs:
                     await refresh_account()
                     drive_tasks.append(asyncio.create_task(monitor_account()))
                 elif external_token_source is not None:
