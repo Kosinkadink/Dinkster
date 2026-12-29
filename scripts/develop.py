@@ -32,7 +32,7 @@ def main(argv: list[str] | None = None) -> int:
         "dinkster-supervisor",
         "--no-dev",
         "--python",
-        "3.12",
+        "3.14.10",
         "python",
         "-m",
         "dinkster_supervisor.environment",

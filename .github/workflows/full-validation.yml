@@ -54,7 +54,7 @@ jobs:
             const include = Array.from({length: windows ? 10 : 12}, (_, index) => ({
               os: platform,
               runner: platform,
-              'python-version': windows ? '3.14.10' : '3.12',
+              'python-version': '3.14.10',
               shard: index + 1,
               shard_name: `, shard ${index + 1}`,
               pytest_args: `-p tools.pytest_file_shard --file-shard ${index + 1}/${windows ? 10 : 12}`,
@@ -351,7 +351,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@v7
         with:
-          python-version: "3.12"
+          python-version: "3.14.10"
           activate-environment: true
           enable-cache: true
           cache-dependency-glob: uv.lock
@@ -442,7 +442,7 @@ jobs:
         run: bash scripts/setup_probe_jail.sh
       - uses: astral-sh/setup-uv@v7
         with:
-          python-version: "3.12"
+          python-version: "3.14.10"
           activate-environment: true
       - run: |
           uv run --no-project python scripts/develop.py setup --variant linux-cpu --yes
