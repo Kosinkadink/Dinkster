@@ -132,7 +132,7 @@ def test_inference_requires_dynamic_cuda_and_retries_failed_setup(
 @pytest.mark.parametrize(
     ("inference", "grad"), [(False, True), (False, False), (True, False), (True, True)]
 )
-def test_managed_weight_placement_tracks_inference_copies_and_preserves_explicit_grad(
+def test_model_placement_context_tracks_inference_copies_and_preserves_explicit_grad(
     inference: bool, grad: bool
 ) -> None:
     torch = cast("Any", pytest.importorskip("torch"))
@@ -153,12 +153,12 @@ def test_managed_weight_placement_tracks_inference_copies_and_preserves_explicit
     with ThreadPoolExecutor(max_workers=1) as pool:
         worker_modes = pool.submit(modes).result(timeout=10)
         with torch.inference_mode(inference), torch.set_grad_enabled(grad):
-            with management.managed_weight_placement():
+            with management.model_placement_context():
                 copy = management.capture_worker_call(copy_weight)
             assert modes() == (inference, grad)
             weight = pool.submit(copy).result(timeout=10)
             with pytest.raises(RuntimeError, match="placement failed"):
-                with management.managed_weight_placement():
+                with management.model_placement_context():
                     raise RuntimeError("placement failed")
             assert modes() == (inference, grad)
             with pytest.raises(RuntimeError, match="placement failed"):

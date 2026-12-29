@@ -69,7 +69,7 @@ def _capture_worker_call(fn: Any) -> Any:
 
 
 @contextmanager
-def _managed_weight_placement() -> Generator[None]:
+def _model_placement_context() -> Generator[None]:
     """Keep inference weight copies mutation-tracked without changing explicit grad use."""
     torch = importlib.import_module("torch")
     if torch.is_grad_enabled():
@@ -105,7 +105,7 @@ def initialize_inference_process() -> None:
                 "dinkster-aimdo package before starting inference."
             ) from exc
         cast("Any", management).capture_worker_call = _capture_worker_call
-        cast("Any", management).managed_weight_placement = _managed_weight_placement
+        cast("Any", management).model_placement_context = _model_placement_context
         if cli_args.args.cpu or not management.is_nvidia():
             return
         memory = cast("Any", importlib.import_module("dinkster_inference.memory_management"))
