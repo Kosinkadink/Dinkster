@@ -1094,18 +1094,7 @@ def _audio_count(value: Mapping[str, object]) -> int:
     return temporal_audio_count(value, count)
 
 
-def _extract_audio(
-    segments: list[_Segment], measured_end: Fraction, complete_audio: object = None
-) -> object:
-    if complete_audio is not None:
-        facts = effective_audio_facts(complete_audio)
-        frames = facts["frames"]
-        count = round(measured_end * facts["sample_rate"])
-        if frames is not None:
-            count = min(count, frames)
-        return append_audio_edit(
-            complete_audio, {"trim": {"start_sample": 0, "sample_count": count}}
-        )
+def _extract_audio(segments: list[_Segment], measured_end: Fraction) -> object:
     selected: list[object] = []
     for segment in segments:
         value = segment.value
@@ -1477,17 +1466,26 @@ class _ImageBatch:
 
 
 def disassemble_video(
-    obj: object, *, images: bool = True, deferred: bool = False
+    obj: object, *, images: bool = True, audio: bool = True, deferred: bool = False
 ) -> dict[str, object]:
+    """Omit unrequested components without extracting them or binding audio sources."""
     import numpy as np
 
     value = coerce_video(obj)
+    temporal = has_temporal_edits(value) or "complete_audio" in value
+
+    def audio_output(duration: Fraction) -> dict[str, object]:
+        if not audio:
+            return {}
+        if temporal:
+            return {"audio": temporal_extract_audio(value, duration)}
+        return {"audio": _extract_audio(_plan(value, audio=True), duration)}
+
     if (
         deferred
         and images
         and "source" in value
-        and "complete_audio" not in value
-        and not has_temporal_edits(value)
+        and not temporal
         and any(
             mapping(edit, "edit").keys() & {"concat", "trim", "frames"}
             for edit in cast(list[object], value["edits"])
@@ -1542,17 +1540,16 @@ def disassemble_video(
                 color["bit_depth"] = probe["bit_depth"]
             edited = annotate_image(EditedImage(VideoRecipeSource(value, count)), color=color)
             duration = cast(Fraction, facts["duration"])
-            audio = _extract_audio(_plan(value, audio=True), duration)
             return {
                 "images": edited,
-                "audio": audio,
+                **audio_output(duration),
                 "frame_count": edited.batch_size,
                 "fps": float(cast(Fraction, facts["fps"])),
                 "duration": float(duration),
                 "bit_depth": probe["bit_depth"],
                 "color_space": probe["color_space"],
             }
-    if has_temporal_edits(value) or "complete_audio" in value:
+    if temporal:
         facts = effective_video_facts(value)
         probe = mapping(
             value["probe"]
@@ -1571,7 +1568,7 @@ def disassemble_video(
             if any(facts[key] is None for key in ("duration", "fps", "frame_count")):
                 raise ValueError("decode-free extraction requires recorded timing and frame count")
             return {
-                "audio": temporal_extract_audio(value, cast(Fraction, facts["duration"])),
+                **audio_output(cast(Fraction, facts["duration"])),
                 "frame_count": facts["frame_count"],
                 "fps": float(cast(Fraction, facts["fps"])),
                 "duration": float(cast(Fraction, facts["duration"])),
@@ -1602,7 +1599,7 @@ def disassemble_video(
                     "images": annotate_image(
                         EditedImage(VideoRecipeSource(value, count)), color=color
                     ),
-                    "audio": temporal_extract_audio(value, duration),
+                    **audio_output(duration),
                     "frame_count": count,
                     "fps": float(cast(Fraction, facts["fps"])),
                     "duration": float(duration),
@@ -1636,7 +1633,7 @@ def disassemble_video(
             color["bit_depth"] = probe["bit_depth"]
         return {
             "images": annotate_image(pixels, color=color),
-            "audio": temporal_extract_audio(value, duration),
+            **audio_output(duration),
             "frame_count": len(pixels),
             "fps": float(rate),
             "duration": float(duration),
@@ -1651,11 +1648,7 @@ def disassemble_video(
         if any(facts[key] is None for key in ("duration", "fps", "frame_count")):
             raise ValueError("decode-free extraction requires recorded timing and frame count")
         return {
-            "audio": _extract_audio(
-                _plan(value, audio=True),
-                cast(Fraction, facts["duration"]),
-                value.get("complete_audio"),
-            ),
+            **audio_output(cast(Fraction, facts["duration"])),
             "frame_count": facts["frame_count"],
             "fps": float(cast(Fraction, facts["fps"])),
             "duration": float(cast(Fraction, facts["duration"])),
@@ -1671,11 +1664,7 @@ def disassemble_video(
             edited = cast(EditedImage, mapping(value["components"], "components")["images"])
             return {
                 "images": edited,
-                "audio": _extract_audio(
-                    _plan(value, audio=True),
-                    cast(Fraction, facts["duration"]),
-                    value.get("complete_audio"),
-                ),
+                **audio_output(cast(Fraction, facts["duration"])),
                 "frame_count": edited.batch_size,
                 "fps": float(cast(Fraction, facts["fps"])),
                 "duration": float(cast(Fraction, facts["duration"])),
@@ -1703,11 +1692,7 @@ def disassemble_video(
             else:
                 return {
                     "images": edited,
-                    "audio": _extract_audio(
-                        _plan(value, audio=True),
-                        cast(Fraction, facts["duration"]),
-                        value.get("complete_audio"),
-                    ),
+                    **audio_output(cast(Fraction, facts["duration"])),
                     "frame_count": edited.batch_size,
                     "fps": float(cast(Fraction, facts["fps"])),
                     "duration": float(cast(Fraction, facts["duration"])),
@@ -1748,7 +1733,7 @@ def disassemble_video(
         "images": annotate_image(
             pixels, color=color, preserve_precision=probe["bit_depth"] is None
         ),
-        "audio": _extract_audio(_plan(value, audio=True), duration, value.get("complete_audio")),
+        **audio_output(duration),
         "frame_count": len(pixels),
         "fps": float(rate),
         "duration": float(duration),
