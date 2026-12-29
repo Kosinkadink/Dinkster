@@ -341,6 +341,20 @@ def parse_comfy_args(entry: str) -> tuple[str, ...]:
     return tuple(cast("list[str]", items))
 
 
+def configure_comfy_args(arguments: Sequence[str]) -> None:
+    """Enable inference parsing only after replacing the worker entry point's CLI."""
+    sys.argv[:] = [sys.argv[0], *arguments]
+    if not arguments:
+        return
+    try:
+        options = importlib.import_module("dinkster_inference.options")
+    except ModuleNotFoundError as exc:
+        if exc.name != "dinkster_inference":
+            raise
+        return  # Non-inference packs need no inference installation.
+    options.enable_args_parsing()
+
+
 def _node_classes(entry: str, value: object) -> list[type[Node]]:
     if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
         raise ManifestError(f"entry '{entry}' must be a sequence of Node classes")
@@ -3698,7 +3712,7 @@ def main() -> None:
     # arguments. This happens after this host parsed its own CLI and applies
     # even to the empty tuple, so no ambient worker argument can leak into
     # ComfyUI's import-time parser.
-    sys.argv[:] = [sys.argv[0], *args.comfy_args_json]
+    configure_comfy_args(args.comfy_args_json)
     if len(args.endpoint) == 1 and not args.group:
         asyncio.run(
             serve(
