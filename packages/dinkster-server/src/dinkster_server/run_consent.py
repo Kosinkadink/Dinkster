@@ -11,6 +11,8 @@ from .queue import Job
 
 
 class RunConsentHost(Protocol):
+    requires_browser: bool
+
     async def login_page(self, request: web.Request, project: str) -> web.Response: ...
 
     async def login_start(self, request: web.Request, project: str) -> web.Response: ...

@@ -3356,7 +3356,12 @@ async def handle_submit(
     )
     consent_host = request.app.get(RUN_CONSENT_KEY)
     requested_scope = None if principal.local else body.get("scope")
-    if consent_host is not None and not principal.local and requested_scope is None:
+    if (
+        consent_host is not None
+        and (consent_host.requires_browser or "X-Dinkster-Run-Tab" in request.headers)
+        and not principal.local
+        and requested_scope is None
+    ):
         requested_scope = await consent_host.project_scope(request, project, project_uid)
     scope = resolve_scope(principal, "jobs:submit", requested_scope)
     allow_local = scope == "local" and principal.allows_in(scope, "assets:read")
@@ -3837,7 +3842,9 @@ async def handle_submit(
                 execution.schemas,
                 native_asset_inputs=execution.native_asset_inputs,
             )
-            if plan["calls"]:
+            if plan["calls"] and (
+                consent.requires_browser or "X-Dinkster-Run-Tab" in request.headers
+            ):
                 admitted = await consent.admit(request, project, project_uid, scope)
         if check_destination is not None:
             check_destination()

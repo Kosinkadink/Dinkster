@@ -179,6 +179,7 @@ from .frontend import discover_frontend_bundle, install_frontend
 from .generation_api import GenerationModel, GenerationService, add_generation_routes
 from .generation_packs import load_generation_packs
 from .guess_api import add_guess_routes
+from .installed_run_consent import InstalledRunConsent
 from .installer import Installer
 from .machine_identity import IdentityMachineIssuer
 from .model_downloads import QUICKSTART_CHECKPOINT, ModelDownloads, shared_model_mounts
@@ -511,7 +512,7 @@ def _with_remote_config(
     catalog_base, gateway_base = services.catalog_base, services.gateway_base
     if poll_interval is None:
         poll_interval = float(os.environ.get(_REMOTE_CATALOG_POLL_INTERVAL_ENV, "3600"))
-    if partner_operations:
+    if partner_operations and run_token_directory is None:
         token_file, token_directory, run_token_directory = "", None, None
     elif token_file is None:
         token_file = os.environ.get(_REMOTE_AUTH_TOKEN_FILE_ENV, "")
@@ -2253,6 +2254,18 @@ def _serve(
     run_token_directory = (
         account.run_token_directory if native_runs and account is not None else None
     )
+    if (
+        native_runs
+        and account is not None
+        and services.machine_client_id
+        and services.partner_mode == "real"
+        and not runtime_offline
+        and engine_root is not None
+        and engine_identity is not None
+    ):
+        partner_runs = InstalledRunConsent(
+            services, engine_identity, account, JournalStore(engine_root / "pending-runs.sqlite")
+        )
     token_directory = None
     external_token_source: Path | None = None
     external_token_directory: tempfile.TemporaryDirectory[str] | None = None
@@ -2956,9 +2969,11 @@ def _serve(
                 prepare_remote_run=installed_runs.prepare
                 if installed_runs
                 else prepare_remote_run
-                if native_runs
+                if native_runs and partner_runs is None
                 else None,
-                finish_remote_run=finish_remote_run if native_runs and not installed_runs else None,
+                finish_remote_run=finish_remote_run
+                if native_runs and not installed_runs and partner_runs is None
+                else None,
                 federated_asset_paths=(
                     _FEDERATED_ASSET_PATHS if resolution_store is not None else None
                 ),

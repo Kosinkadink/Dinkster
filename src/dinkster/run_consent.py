@@ -76,6 +76,7 @@ class _Requester:
     tab_digest: str
     revision: str
     expires: float
+    origin: str = ""
     project: str = ""
     project_uid: str | None = None
     project_snapshot: str = ""
@@ -93,6 +94,8 @@ class _Requester:
 
 
 class EngineRunConsent:
+    requires_browser = True
+
     def __init__(
         self,
         config: RunConsentConfig,
@@ -106,15 +109,21 @@ class EngineRunConsent:
                 "local run pairing requires QA, engine identity and a private pair key"
             )
         RunConsentConfig(services.identity_base, services.gateway_base)
-        self.config, self.services, self.machine_id = config, services, machine_id
+        self.config = config
+        self._initialize(config.browser_origin, services, machine_id, journal)
         self._pair_key = pair_key
+
+    def _initialize(
+        self, origin: str, services: Services, machine_id: str, journal: JournalStore
+    ) -> None:
+        self.browser_origin, self.services, self.machine_id = origin, services, machine_id
         self._sessions: dict[str, _Requester] = {}
         self._tickets: dict[str, _Requester] = {}
         self._jobs: dict[str, _Requester] = {}
         self._app: web.Application | None = None
         self._client: ClientSession | None = None
         self.login = EditorBrowserLogin(
-            config.browser_origin, services.identity_base, self._project, self._login_private
+            origin, services.identity_base, self._project, self._login_private
         )
         self.actions = PendingRunActions(journal, self.context, self.handoff)
         self.runs = PartnerRuns(
@@ -129,18 +138,7 @@ class EngineRunConsent:
     def install(self, app: web.Application) -> None:
         if not app.get(SIGN_IN_REQUIRED_KEY, False):
             raise ValueError("Browser consent requires authenticated queue admission")
-        self._app = app
-        app[RUN_CONSENT_KEY] = self
-        app[BROWSER_AUTH_KEY] = self.login
-        app[AUTH_BOOTSTRAP_KEY] = frozenset(
-            {
-                ("GET", "/run-consent/login"),
-                ("POST", "/api/run-consent/login/start"),
-                ("POST", "/api/run-consent/login/finish"),
-            }
-        )
-        self.login.install(app)
-        install_routes(app, run_consent_routes)
+        self.install_browser(app)
         private = web.Application()
         private[RUN_CONSENT_KEY] = self
         install_routes(private, run_consent_private_routes)
@@ -152,6 +150,7 @@ class EngineRunConsent:
                 cookie_jar=DummyCookieJar(), trust_env=False, timeout=ClientTimeout(total=10)
             )
             await runner.setup()
+            assert isinstance(self.config, RunConsentConfig)
             address = urlsplit(self.config.private_origin)
             await web.TCPSite(runner, "127.0.0.1", address.port).start()
 
@@ -166,6 +165,20 @@ class EngineRunConsent:
 
         app.on_startup.append(start)
         app.on_cleanup.append(stop)
+
+    def install_browser(self, app: web.Application) -> None:
+        self._app = app
+        app[RUN_CONSENT_KEY] = self
+        app[BROWSER_AUTH_KEY] = self.login
+        app[AUTH_BOOTSTRAP_KEY] = frozenset(
+            {
+                ("GET", "/run-consent/login"),
+                ("POST", "/api/run-consent/login/start"),
+                ("POST", "/api/run-consent/login/finish"),
+            }
+        )
+        self.login.install(app)
+        install_routes(app, run_consent_routes)
 
     async def _login_private(self, action: str, payload: Mapping[str, object]) -> dict[str, object]:
         self._mode()
@@ -213,7 +226,7 @@ class EngineRunConsent:
         }
 
     def _origin(self, request: web.Request) -> None:
-        if request.headers.get("Origin") != self.config.browser_origin:
+        if request.headers.get("Origin") != self.browser_origin:
             raise EndpointError(403, "run-browser-required", "The original browser is required.")
 
     async def browser(self, request: web.Request) -> web.Response:
@@ -274,6 +287,7 @@ class EngineRunConsent:
             hashlib.sha256(tab.encode()).hexdigest(),
             secrets.token_hex(32),
             min(principal.expires_at, time.time() + self.actions.lifetime),
+            origin=request.headers.get("Origin", ""),
         )
         self._sessions[cookie] = record
         response = web.json_response({"tab": tab}, headers=_HEADERS)
@@ -292,6 +306,7 @@ class EngineRunConsent:
         if (
             record is None
             or record.closed
+            or record.origin != request.headers.get("Origin", "")
             or time.time() >= record.expires
             or not _HEX.fullmatch(tab)
             or not secrets.compare_digest(
@@ -509,6 +524,14 @@ class EngineRunConsent:
         ):
             raise EndpointError(410, "run-ended", "The original run is unavailable.")
         record.nonces.add(nonce)
+        result = await self.live_snapshot(record)
+        message = {"ticket": ticket, "nonce": nonce, **result}
+        signature = self._run(record)._key.sign(b"dinkster-current-v1\n" + _canonical(message))
+        return web.json_response({**result, "signature": _base64url(signature)}, headers=_HEADERS)
+
+    async def live_snapshot(self, record: _Requester) -> dict[str, object]:
+        if record.job is None:
+            raise AccountError("The original job is unavailable")
         try:
             # Queue admission returns before its pending document is prepared.
             # Keep validating the live requester while that short handoff starts.
@@ -525,7 +548,7 @@ class EngineRunConsent:
             raise EndpointError(410, "run-ended", str(error)) from None
         if not record.document or self.actions.expired(record.job.run_id):
             raise EndpointError(410, "run-ended", "The pending run ended.")
-        result = {
+        result: dict[str, object] = {
             "document": record.document,
             "created_at": record.created_at,
             "renewal_digest": hashlib.sha256(record.secret.encode()).hexdigest(),
@@ -534,13 +557,11 @@ class EngineRunConsent:
         }
         if record.principal.browser_session_id is not None:
             result["login_id"] = record.principal.browser_session_id
-        message = {"ticket": ticket, "nonce": nonce, **result}
-        signature = self._run(record)._key.sign(b"dinkster-current-v1\n" + _canonical(message))
-        return web.json_response({**result, "signature": _base64url(signature)}, headers=_HEADERS)
+        return result
 
-    async def _private(
+    def action_document(
         self, record: _Requester, action: str, pass_id: str | None = None
-    ) -> tuple[int, dict[str, object]]:
+    ) -> dict[str, object]:
         run = self._run(record)
         nonce = secrets.token_hex(32)
         message = {
@@ -554,17 +575,22 @@ class EngineRunConsent:
             "mode": "real",
         }
         signature = _base64url(run._key.sign(b"dinkster-private-v1\n" + _canonical(message)))
+        return {
+            "ticket": record.ticket,
+            "action": action,
+            "secret": record.secret,
+            "pass_id": pass_id,
+            "nonce": nonce,
+            "signature": signature,
+        }
+
+    async def _private(
+        self, record: _Requester, action: str, pass_id: str | None = None
+    ) -> tuple[int, dict[str, object]]:
         assert self._client is not None
         async with self._client.post(
             self.services.identity_base + "/v1/run-consent/private",
-            json={
-                "ticket": record.ticket,
-                "action": action,
-                "secret": record.secret,
-                "pass_id": pass_id,
-                "nonce": nonce,
-                "signature": signature,
-            },
+            json=self.action_document(record, action, pass_id),
             headers={"Authorization": "Bearer " + self._pair_key},
             allow_redirects=False,
         ) as response:

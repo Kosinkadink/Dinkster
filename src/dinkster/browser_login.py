@@ -30,6 +30,7 @@ class _Login:
     project: str
     snapshot: dict[str, object]
     scope: str
+    origin: str
     tab: str = field(repr=False)
     ticket: str = field(default_factory=lambda: secrets.token_hex(32), repr=False)
     deadline: float = field(default_factory=lambda: time.time() + 60)
@@ -42,7 +43,7 @@ class _Login:
 class EditorBrowserLogin:
     def __init__(
         self,
-        origin: str,
+        origin: str | Callable[[web.Request], str],
         issuer: str,
         project: Callable[
             [web.Application, str, str | None], Awaitable[tuple[dict[str, object], str]]
@@ -77,16 +78,18 @@ class EditorBrowserLogin:
 
         app.cleanup_ctx.append(lifecycle)
 
-    def _origin(self, request: web.Request) -> None:
+    def _origin(self, request: web.Request) -> str:
+        origin = self.origin(request) if callable(self.origin) else self.origin
         if (
             request.headers.get("Sec-Fetch-Site") == "cross-site"
-            or request.headers.get("Origin") != self.origin
+            or request.headers.get("Origin") != origin
             or "Authorization" in request.headers
         ):
             raise EndpointError(403, "login-browser-required", "Use the initiating browser.")
+        return origin
 
     async def start(self, request: web.Request, project: str) -> web.Response:
-        self._origin(request)
+        origin = self._origin(request)
         now = time.time()
         self._pending = {k: v for k, v in self._pending.items() if v.deadline > now}
         self._sessions = {
@@ -98,8 +101,10 @@ class EditorBrowserLogin:
             raise EndpointError(503, "login-limit", "Too many browser sessions.")
         snapshot, scope = await self._project(request.app, project, None)
         cookie, tab = secrets.token_hex(32), secrets.token_hex(32)
-        login = _Login(project, snapshot, scope, hashlib.sha256(tab.encode()).hexdigest())
-        value = await self._private("start", {"ticket": login.ticket, "project_id": scope[8:]})
+        login = _Login(project, snapshot, scope, origin, hashlib.sha256(tab.encode()).hexdigest())
+        value = await self._private(
+            "start", {"ticket": login.ticket, "project_id": scope[8:], "origin": origin}
+        )
         if value:
             raise EndpointError(503, "login-unavailable", "Sign-in could not start.")
         self._pending[cookie] = login
@@ -140,12 +145,13 @@ class EditorBrowserLogin:
         )
 
     async def finish(self, request: web.Request, code: str) -> web.Response:
-        self._origin(request)
+        origin = self._origin(request)
         cookie = request.cookies.get(_PENDING, "")
         login = self._pending.get(cookie)
         tab = request.headers.get("X-Dinkster-Run-Tab", "")
         if (
             login is None
+            or login.origin != origin
             or login.deadline <= time.time()
             or not _HEX.fullmatch(tab)
             or not _HEX.fullmatch(code)
@@ -205,15 +211,17 @@ class EditorBrowserLogin:
         cookie = request.cookies.get(_COOKIE)
         if cookie is None:
             return None
+        login = self._sessions.get(cookie)
+        if login is None:
+            raise EndpointError(401, "account-session-ended", "The browser session ended.")
         origin = request.headers.get("Origin")
         if (
             request.headers.get("Sec-Fetch-Site") == "cross-site"
-            or (origin is not None and origin != self.origin)
-            or (request.method not in {"GET", "HEAD"} and origin != self.origin)
+            or (origin is not None and origin != login.origin)
+            or (request.method not in {"GET", "HEAD"} and origin != login.origin)
         ):
             raise EndpointError(403, "login-browser-required", "Use the signed-in editor.")
-        login = self._sessions.get(cookie)
-        if login is None or not await self._refresh(login):
+        if not await self._refresh(login):
             self._sessions.pop(cookie, None)
             raise EndpointError(401, "account-session-ended", "The browser session ended.")
         return login.principal
@@ -239,8 +247,9 @@ class EditorBrowserLogin:
 
     async def page(self, request: web.Request, project: str) -> web.Response:
         await self._project(request.app, project, None)
+        origin = self.origin(request) if callable(self.origin) else self.origin
         body, headers = sign_in_page(
-            "Sign in to the editor", "Continue with your Identity browser session.", self.origin
+            "Sign in to the editor", "Continue with your Identity browser session.", origin
         )
         nonce = secrets.token_hex(16)
         script = """

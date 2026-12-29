@@ -24,7 +24,6 @@ class PendingRunContext:
     requester_session identifies the original browser across separate-tab sign-in.
     The host must recheck machine/project access and workflow/link revisions on
     every read. account_id is the verified account subject, not the machine owner.
-    No production transport supplies these facts yet.
     """
 
     requester_id: str
@@ -52,7 +51,7 @@ _PREFIX = "pending-partner-run/"
 
 
 class PendingRunActions:
-    """An opt-in host seam; neither serve nor the CLI enables it.
+    """Durable continuation of one live queue's authenticated browser action.
 
     Reuse the queue's original job and PartnerRuns delivery/termination path.
     The handoff waits for both sign-in and run-specific spending approval.
