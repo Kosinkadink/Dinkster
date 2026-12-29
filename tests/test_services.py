@@ -40,7 +40,39 @@ def test_qa_services_and_custom_overrides_keep_the_expected_environment() -> Non
     assert custom.name == "custom"
     assert custom.environment == "qa"
     assert custom.identity_base == qa.identity_base
+    assert custom.machine_client_id == qa.machine_client_id == "dmc_gVvil9zAomh9ByXvudgHSWIt"
+    assert resolve_services().machine_client_id == ""
+    assert resolve_services("qa", machine_client_id="").machine_client_id == ""
+    assert (
+        resolve_services("qa", identity_base=qa.identity_base + "/").machine_client_id
+        == qa.machine_client_id
+    )
+    for issuer in (
+        "https://id.dinkster.org",
+        "http://127.0.0.1:8123",
+        "https://qa-id.dinkster.org/custom",
+    ):
+        assert resolve_services("qa", identity_base=issuer).machine_client_id == ""
+        assert (
+            resolve_services(
+                "qa", identity_base=issuer, machine_client_id="custom-client"
+            ).machine_client_id
+            == "custom-client"
+        )
     assert resolve_services().environment == "production"
+    assert qa.partner_mode == custom.partner_mode == "fake"
+    assert resolve_services().partner_mode == "real"
+    assert resolve_services("qa", partner_mode="real").partner_mode == "real"
+    assert (
+        resolve_services(
+            "qa", partner_mode="real", gateway_base="http://127.0.0.1:9234"
+        ).partner_mode
+        == "real"
+    )
+    with pytest.raises(ValueError, match="partner mode"):
+        resolve_services(partner_mode="fake")
+    with pytest.raises(ValueError, match="partner mode"):
+        resolve_services("qa", partner_mode="invalid")
 
 
 def test_unknown_services_cannot_be_hidden_by_custom_addresses() -> None:

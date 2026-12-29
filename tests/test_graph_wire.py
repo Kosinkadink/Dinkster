@@ -13,6 +13,7 @@ from dinkster_graph import (
     TypedLiteral,
     graph_from_wire,
     graph_to_wire,
+    snapshot_graph,
 )
 
 
@@ -44,6 +45,25 @@ def test_round_trip() -> None:
         assert got.node_type == node.node_type
         assert got.inputs == node.inputs
         assert got.output_members == node.output_members
+
+
+def test_generation_policy_round_trips_outside_provider_inputs() -> None:
+    wire = {
+        "nodes": {
+            "image": {
+                "nodeType": "dinkster.remote.nanobanana3.image",
+                "inputs": {"prompt": "local fixture"},
+                "generatePolicy": "everyRun",
+            }
+        }
+    }
+    assert graph_to_wire(snapshot_graph(graph_from_wire(wire))) == wire
+    del wire["nodes"]["image"]["generatePolicy"]
+    assert graph_to_wire(snapshot_graph(graph_from_wire(wire))) == wire
+    for invalid in (None, True, 0, "reuse", "rerun", "whenInputsChange", []):
+        wire["nodes"]["image"]["generatePolicy"] = invalid
+        with pytest.raises(GraphWireError, match="generatePolicy"):
+            graph_from_wire(wire)
 
 
 def test_typed_literal_round_trip_and_wire_shape() -> None:

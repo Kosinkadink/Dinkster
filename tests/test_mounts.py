@@ -1127,7 +1127,6 @@ def test_scoped_asset_access_retains_authority_until_last_folder_revocation(
                 )
                 assert response.status == 403
                 for body in (
-                    {"digests": []},
                     {"scope": None, "digests": []},
                     {"scope": " local", "digests": []},
                     {"scope": "local", "digests": [digest, digest]},
@@ -1147,6 +1146,61 @@ def test_scoped_asset_access_retains_authority_until_last_folder_revocation(
                 )
                 assert response.status == 200 and await response.json() == {"assets": []}
             await service.close()
+            store.close()
+
+    run_scenario(scenario())
+
+
+def test_asset_access_omitted_scope_preserves_project_authority(tmp_path: Path) -> None:
+    from dinkster_server.auth import Principal, StaticBearerAuthenticator
+
+    data = b"private project output"
+    digest = digest_bytes(data)
+    read = frozenset({"assets:read"})
+
+    async def scenario() -> None:
+        store = LibraryStore(tmp_path / "catalog.sqlite")
+        store.grant_asset("a", digest, data)
+        vault = AssetVault(tmp_path / "vault")
+        vault.publish_generated([data])
+        auth = StaticBearerAuthenticator(
+            {
+                "local": Principal("local", {"local": read}, local=True),
+                "single": Principal("single", {"a": read}),
+                "other": Principal("other", {"b": read}),
+                "multiple": Principal("multiple", {"a": read, "b": read}),
+            }
+        )
+        app = create_app(
+            make_engine, SCHEMAS, library=ServerLibrary(vault, store), authenticator=auth
+        )
+        try:
+            async with TestClient(TestServer(app)) as client:
+                for token, scope, status, expected in (
+                    ("local", None, 200, "denied"),
+                    ("single", None, 200, "available"),
+                    ("single", "a", 200, "available"),
+                    ("other", None, 200, "denied"),
+                    ("single", "b", 403, "capability-required"),
+                    ("multiple", None, 400, "scope-required"),
+                    ("multiple", "b", 200, "denied"),
+                ):
+                    body: dict[str, Any] = {"digests": [digest]}
+                    if scope is not None:
+                        body["scope"] = scope
+                    response = await client.post(
+                        "/api/assets/access",
+                        json=body,
+                        headers={"Authorization": f"Bearer {token}"},
+                    )
+                    payload = await response.json()
+                    assert response.status == status, payload
+                    if status == 200:
+                        assert response.headers["Cache-Control"] == "no-store"
+                        assert payload == {"assets": [{"digest": digest, "status": expected}]}
+                    else:
+                        assert payload["error"] == expected
+        finally:
             store.close()
 
     run_scenario(scenario())

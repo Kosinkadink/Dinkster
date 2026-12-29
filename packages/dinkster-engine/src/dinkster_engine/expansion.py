@@ -73,6 +73,7 @@ def admit_expansion(
     expansion_demands: Mapping[str, set[str]] | None = None,
     loop_pairs: Mapping[str, LoopPair] | None = None,
     targets: Sequence[str] = (),
+    native_asset_inputs: Mapping[str, Mapping[str, str]] | None = None,
 ) -> tuple[Graph, dict[str, NodeSchema], dict[str, str], dict[str, tuple[str, str]]]:
     """Validate the overlay before exposing any node or changing the scheduler.
 
@@ -167,6 +168,7 @@ def admit_expansion(
         ),
         effective,
         known_types=known_types,
+        native_asset_inputs=native_asset_inputs,
         ports=ports,
         loop_pairs=loop_pairs,
     )

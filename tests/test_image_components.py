@@ -4,13 +4,18 @@ import io
 import struct
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import av
 import cv2
 import numpy as np
 import pytest
-from dinkster_api.v1 import ImageComponents, decode_image_components, open_image_components
+from dinkster_api.v1 import (
+    ImageComponents,
+    decode_image_components,
+    open_image_components,
+    render_mask_png,
+)
 from dinkster_assets import AssetRef, digest_file
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
@@ -36,35 +41,6 @@ def _asset(path: Path) -> AssetRef:
 def _first_frame(path: Path) -> Any:
     with av.open(path) as container:
         return next(container.decode(video=0))
-
-
-def _reference_nonbyte_pixels(path: Path) -> np.ndarray:
-    with av.open(path) as container:
-        stream = container.streams.video[0]
-        frame = next(container.decode(stream))
-        if frame.width % 32 == 0:
-            return frame.to_ndarray(format="gbrpf32le")
-        width = ((frame.width + 31) // 32) * 32
-        height = ((frame.height + 31) // 32) * 32
-        graph = cast(Any, av).filter.Graph()
-        source = graph.add_buffer(
-            width=frame.width,
-            height=frame.height,
-            format=frame.format.name,
-            time_base=stream.time_base,
-        )
-        pad = graph.add("pad", f"{width}:{height}:0:0")
-        fill = graph.add(
-            "fillborders",
-            f"left=0:right={width - frame.width}:top=0:bottom={height - frame.height}:mode=smear",
-        )
-        sink = graph.add("buffersink")
-        source.link_to(pad)
-        pad.link_to(fill)
-        fill.link_to(sink)
-        graph.configure()
-        source.push(frame)
-        return sink.pull().to_ndarray(format="gbrpf32le")[: frame.height, : frame.width]
 
 
 @pytest.mark.parametrize(
@@ -161,7 +137,7 @@ def test_oversized_gif_canvas_is_refused_before_codec_allocation(
 
 
 def test_decode_image_components_preserves_sixteen_bit_grayscale(tmp_path: Path) -> None:
-    grayscale = np.linspace(0, 65535, 64, dtype=np.uint16)[None]
+    grayscale = np.arange(65536, dtype=np.uint16).reshape(256, 256)
     path = tmp_path / "sixteen-bit.png"
     Image.fromarray(grayscale).save(path)
 
@@ -169,22 +145,50 @@ def test_decode_image_components_preserves_sixteen_bit_grayscale(tmp_path: Path)
 
     assert decoded.preserve_precision is True
     assert decoded.pixels.dtype == np.float32
-    np.testing.assert_allclose(
+    np.testing.assert_array_equal(
         decoded.pixels,
         np.repeat(grayscale[..., None], 3, axis=-1).astype(np.float32) / 65535,
     )
     assert decoded.alpha is None
 
 
-def test_decode_image_components_matches_reference_nonbyte_odd_width(tmp_path: Path) -> None:
+@pytest.mark.parametrize("alpha", [False, True])
+@pytest.mark.parametrize("width", [1, 16, 17, 32])
+def test_grayscale_png_preserves_coverage_through_mask_rendering(
+    tmp_path: Path, alpha: bool, width: int
+) -> None:
+    gray = np.resize(np.arange(256, dtype=np.uint8), (256, width))
+    coverage = np.flip(gray, axis=0).copy()
+    pixels = np.stack((gray, coverage), axis=-1) if alpha else gray
+    path = tmp_path / "coverage.png"
+    Image.fromarray(pixels).save(path)
+
+    decoded = decode_image_components(_asset(path))
+
+    np.testing.assert_array_equal(
+        decoded.pixels, np.repeat(gray[..., None], 3, axis=-1).astype(np.float32) / 255
+    )
+    rendered = Image.open(io.BytesIO(render_mask_png(decoded.pixels[..., 0][None])))
+    np.testing.assert_array_equal(np.asarray(rendered), gray)
+    if alpha:
+        np.testing.assert_array_equal(decoded.alpha, coverage[..., None].astype(np.float32) / 255)
+    else:
+        assert decoded.alpha is None
+    with pytest.raises(ValueError, match="working-set"):
+        decode_image_components(_asset(path), max_working_set_bytes=gray.size * 96 + 32767)
+
+
+def test_decode_image_components_preserves_nonbyte_odd_width(tmp_path: Path) -> None:
     grayscale = np.linspace(0, 65535, 17 * 17, dtype=np.uint16).reshape(17, 17)
     path = tmp_path / "sixteen-bit-17x17.png"
     Image.fromarray(grayscale).save(path)
 
-    expected = _reference_nonbyte_pixels(path)
     decoded = decode_image_components(_asset(path))
 
-    np.testing.assert_array_equal(decoded.pixels, expected[..., :3])
+    np.testing.assert_array_equal(
+        decoded.pixels,
+        np.repeat(grayscale[..., None], 3, axis=-1).astype(np.float32) / 65535,
+    )
     assert decoded.alpha is None
 
 

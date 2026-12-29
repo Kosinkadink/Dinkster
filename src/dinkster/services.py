@@ -41,10 +41,15 @@ class Services:
     # Admin-registered native client that may request machines:manage. Empty
     # keeps the dynamically registered client and today's scope.
     machine_client_id: str = ""
+    partner_mode: str = ""
 
     def __post_init__(self) -> None:
         for name in ("identity_base", "catalog_base", "gateway_base"):
             object.__setattr__(self, name, _service_base(getattr(self, name)))
+        mode = self.partner_mode or ("fake" if self.environment == "qa" else "real")
+        if mode not in {"fake", "real"} or (mode == "fake" and self.environment != "qa"):
+            raise ValueError("partner mode must be real, or fake with QA services")
+        object.__setattr__(self, "partner_mode", mode)
 
 
 _HOSTED = {
@@ -62,6 +67,7 @@ _HOSTED = {
         gateway_base="https://qa-gateway.dinkster.org",
         gateway_audience="gateway-qa",
         environment="qa",
+        machine_client_id="dmc_gVvil9zAomh9ByXvudgHSWIt",
     ),
 }
 
@@ -74,6 +80,7 @@ def resolve_services(
     gateway_base: str | None = None,
     gateway_audience: str | None = None,
     machine_client_id: str | None = None,
+    partner_mode: str | None = None,
 ) -> Services:
     """Resolve one hosted selection; explicit URL overrides are custom services.
 
@@ -84,8 +91,10 @@ def resolve_services(
         hosted = _HOSTED[name]
     except KeyError:
         raise ValueError(f"unknown services {name!r}; allowed: {', '.join(_HOSTED)}") from None
-    if machine_client_id:
+    if machine_client_id is not None:
         hosted = replace(hosted, machine_client_id=machine_client_id)
+    if partner_mode is not None:
+        hosted = replace(hosted, partner_mode=partner_mode)
     if all(
         value is None for value in (identity_base, catalog_base, gateway_base, gateway_audience)
     ):
@@ -98,5 +107,10 @@ def resolve_services(
         gateway_base=gateway_base or catalog,
         gateway_audience=hosted.gateway_audience if gateway_audience is None else gateway_audience,
         environment=hosted.environment,
-        machine_client_id=hosted.machine_client_id,
+        machine_client_id=hosted.machine_client_id
+        if machine_client_id is not None
+        or identity_base is None
+        or _service_base(identity_base) == hosted.identity_base
+        else "",
+        partner_mode=hosted.partner_mode,
     )
