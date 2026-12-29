@@ -46,6 +46,8 @@ class PipeLauncher:
             stdout=asyncio.subprocess.PIPE,
         )
         self.bridges.append(asyncio.create_task(bridge_process(process, endpoints, spec.env)))
+        if spec.on_spawn is not None:
+            spec.on_spawn(process)
         return process
 
     async def close(self) -> None:

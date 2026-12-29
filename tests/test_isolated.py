@@ -15,6 +15,7 @@ import subprocess
 import sys
 import weakref
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -69,7 +70,7 @@ from dinkster_workers.boundary import (
     write_frame,
 )
 from dinkster_workers.doctor import diagnose
-from dinkster_workers.launch import HOST_OWNED_ENVIRONMENT, Launcher, LaunchSpec
+from dinkster_workers.launch import HOST_OWNED_ENVIRONMENT, Launcher, LaunchSpec, SubprocessLauncher
 from dinkster_workers.session import BoundarySession
 
 from tests.async_scenarios import run_scenario
@@ -151,11 +152,14 @@ class DifferentWorkingDirectoryLauncher(Launcher):
             name: value for name, value in os.environ.items() if name not in HOST_OWNED_ENVIRONMENT
         }
         environment.update(spec.env)
-        return await asyncio.create_subprocess_exec(
+        process = await asyncio.create_subprocess_exec(
             *spec.command,
             env=environment,
             cwd=self._working_directory,
         )
+        if spec.on_spawn is not None:
+            spec.on_spawn(process)
+        return process
 
 
 def test_isolated_worker_imports_pack_from_a_different_working_directory(
@@ -790,6 +794,72 @@ def test_opaque_value_relays_back_across_the_boundary(tmp_path: Path) -> None:
             assert result.outputs["len"]["length"].resolve() == 41
         finally:
             await worker.close()
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("hosting", ["isolated", "group", "prelaunched_group"])
+@pytest.mark.parametrize("stop", ["cancel", "close", "timeout"])
+def test_stalled_launcher_does_not_hold_shutdown_or_lose_its_child(
+    tmp_path: Path, hosting: str, stop: str
+) -> None:
+    async def scenario() -> None:
+        spawned = asyncio.Event()
+        release = asyncio.Event()
+
+        class StalledLauncher:
+            process: asyncio.subprocess.Process | None = None
+
+            async def launch(self, spec: LaunchSpec) -> asyncio.subprocess.Process:
+                self.process = await SubprocessLauncher().launch(
+                    replace(spec, command=(sys.executable, "-c", "import time; time.sleep(60)"))
+                )
+                spawned.set()
+                await release.wait()
+                return self.process
+
+        launcher = StalledLauncher()
+        manifest = write_iso_manifest(tmp_path)
+        if hosting == "isolated":
+            worker = IsolatedWorker(manifest, core_registry(), launcher=launcher, start_timeout=2)
+        else:
+            worker = GroupIsolatedWorker(
+                "stalled", (manifest,), core_registry(), launcher=launcher, start_timeout=2
+            )
+        starting = asyncio.create_task(
+            worker.prelaunch()
+            if isinstance(worker, GroupIsolatedWorker) and hosting == "prelaunched_group"
+            else worker.start()
+        )
+        closing = None
+        try:
+            await asyncio.wait_for(spawned.wait(), 5)
+            assert launcher.process is not None and launcher.process.returncode is None
+            endpoint_dir = worker._tmpdir
+            assert endpoint_dir is not None
+            if stop == "cancel":
+                starting.cancel()
+            if stop in ("cancel", "close"):
+                closing = asyncio.create_task(worker.close())
+                done, _ = await asyncio.wait({closing}, timeout=5)
+                assert closing in done, "shutdown waited for a launcher that never returns"
+                await closing
+            done, _ = await asyncio.wait({starting}, timeout=5)
+            assert starting in done, "launch was not bounded by start_timeout"
+            with pytest.raises(TimeoutError if stop == "timeout" else asyncio.CancelledError):
+                await starting
+            assert launcher.process.returncode is not None
+            assert not endpoint_dir.exists()
+        finally:
+            release.set()
+            starting.cancel()
+            await asyncio.gather(starting, return_exceptions=True)
+            await worker.close()
+            if closing is not None:
+                await closing
+            if launcher.process is not None and launcher.process.returncode is None:
+                launcher.process.kill()
+                await launcher.process.wait()
 
     run_scenario(scenario())
 

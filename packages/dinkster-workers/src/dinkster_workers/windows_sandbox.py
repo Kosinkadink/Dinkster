@@ -335,4 +335,6 @@ class WindowsProcessLauncher:
         task = asyncio.create_task(supervise())
         self._cleanup_tasks.add(task)
         task.add_done_callback(self._cleanup_tasks.discard)
+        if spec.on_spawn is not None:
+            spec.on_spawn(process)
         return process

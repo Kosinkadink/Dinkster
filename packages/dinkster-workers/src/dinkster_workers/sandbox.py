@@ -932,4 +932,6 @@ class BubblewrapLauncher:
         cleanup = asyncio.create_task(self._close_egress_after_exit(process, proxy))
         self._cleanup_tasks.add(cleanup)
         cleanup.add_done_callback(self._cleanup_tasks.discard)
+        if spec.on_spawn is not None:
+            spec.on_spawn(process)
         return process

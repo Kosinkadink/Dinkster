@@ -180,6 +180,7 @@ class IsolatedWorker(SessionWorker):
             trusted_secret_channel=True,
         )
         self._proc: asyncio.subprocess.Process | None = None
+        self._launch_task: asyncio.Task[asyncio.subprocess.Process] | None = None
         self._process_watch: asyncio.Task[None] | None = None
         self._listener: BoundaryListener | None = None
         self._tmpdir: Path | None = None
@@ -190,6 +191,9 @@ class IsolatedWorker(SessionWorker):
     def _death_detail(self) -> str:
         code = self._proc.returncode if self._proc is not None else None
         return f" (exit code {code})" if code is not None else ""
+
+    def _on_spawn(self, process: asyncio.subprocess.Process) -> None:
+        self._proc = process
 
     @property
     def instance_token(self) -> str | None:
@@ -299,18 +303,22 @@ class IsolatedWorker(SessionWorker):
                 command.extend(("--vram-budget", f"{index}={nbytes}"))
             if not self._use_shm:
                 command.append("--no-shm")
-            self._proc = await self._launcher.launch(
-                LaunchSpec(
-                    command=tuple(command),
-                    env={**self._extra_env, **self._listener.child_env},
-                    endpoint_dir=self._tmpdir,
-                    temporary_directory=self._scratch_directory,
-                    pack_root=self._manifest.root,
-                    python=self._python,
-                    use_shm=self._use_shm,
-                    on_network_denied=self._session.report_network_denied,
+            self._launch_task = asyncio.create_task(
+                self._launcher.launch(
+                    LaunchSpec(
+                        command=tuple(command),
+                        env={**self._extra_env, **self._listener.child_env},
+                        endpoint_dir=self._tmpdir,
+                        temporary_directory=self._scratch_directory,
+                        pack_root=self._manifest.root,
+                        python=self._python,
+                        use_shm=self._use_shm,
+                        on_network_denied=self._session.report_network_denied,
+                        on_spawn=self._on_spawn,
+                    )
                 )
             )
+            self._proc = await asyncio.wait_for(self._launch_task, self._start_timeout)
         except BaseException:
             await self.close()
             raise
@@ -407,6 +415,12 @@ class IsolatedWorker(SessionWorker):
         return await self._session.validate_admission(invocation, on_event=on_event)
 
     async def close(self) -> None:
+        if (
+            self._launch_task is not None
+            and not self._launch_task.done()
+            and not self._launch_task.cancelling()
+        ):
+            self._launch_task.cancel()
         if self._close_task is None:
             self._close_task = asyncio.create_task(self._close())
         await _await_close(self._close_task)
@@ -656,6 +670,7 @@ class GroupIsolatedWorker:
             {session.pack: GroupMemberWorker(self, session) for session in self._sessions}
         )
         self._proc: asyncio.subprocess.Process | None = None
+        self._launch_task: asyncio.Task[asyncio.subprocess.Process] | None = None
         self._process_watch: asyncio.Task[None] | None = None
         self._listeners: list[BoundaryListener] = []
         self._tmpdir: Path | None = None
@@ -668,6 +683,9 @@ class GroupIsolatedWorker:
     def _death_detail(self, pack: str) -> str:
         code = self._proc.returncode if self._proc is not None else None
         return f" (worker group {self.name!r} exited with code {code})"
+
+    def _on_spawn(self, process: asyncio.subprocess.Process) -> None:
+        self._proc = process
 
     async def reap_code(self) -> int | None:
         if self._proc is not None and self._proc.returncode is None:
@@ -757,7 +775,7 @@ class GroupIsolatedWorker:
             env = dict(self._extra_env)
             for listener in self._listeners:
                 env.update(listener.child_env)
-            launch = asyncio.create_task(
+            self._launch_task = asyncio.create_task(
                 self._launcher.launch(
                     LaunchSpec(
                         command=tuple(command),
@@ -768,21 +786,11 @@ class GroupIsolatedWorker:
                         python=self._python,
                         use_shm=self._use_shm,
                         on_network_denied=self._report_network_denied,
+                        on_spawn=self._on_spawn,
                     )
                 )
             )
-            try:
-                process = await asyncio.shield(launch)
-            except asyncio.CancelledError:
-                # A launcher may already have spawned before returning its process.
-                # Recover that handle so cancellation still reaps the child.
-                while not launch.done():
-                    try:
-                        await asyncio.shield(launch)
-                    except asyncio.CancelledError:
-                        continue
-                self._proc = launch.result()
-                raise
+            process = await asyncio.wait_for(self._launch_task, self._start_timeout)
             self._proc = process
             self._launched.set()
             connecting = asyncio.gather(*(listener.connected for listener in self._listeners))
@@ -833,9 +841,15 @@ class GroupIsolatedWorker:
 
     async def close(self) -> None:
         if self._prelaunch_task is not None and self._prelaunch_task is not asyncio.current_task():
-            if not self._prelaunch_task.done():
+            if not self._prelaunch_task.done() and not self._prelaunch_task.cancelling():
                 self._prelaunch_task.cancel()
             await asyncio.gather(self._prelaunch_task, return_exceptions=True)
+        elif (
+            self._launch_task is not None
+            and not self._launch_task.done()
+            and not self._launch_task.cancelling()
+        ):
+            self._launch_task.cancel()
         if self._close_task is None:
             self._close_task = asyncio.create_task(self._close())
         await _await_close(self._close_task)

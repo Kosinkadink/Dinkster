@@ -63,6 +63,7 @@ class LaunchSpec:
     use_shm: bool
     temporary_directory: Path | None = None
     on_network_denied: Callable[[str], None] | None = None
+    on_spawn: Callable[[asyncio.subprocess.Process], None] | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -86,6 +87,13 @@ class LaunchSpec:
 
 
 class Launcher(Protocol):
+    """Publish a spawned process before suspending again, and propagate cancellation.
+
+    A caller can time out or cancel before launch returns. on_spawn transfers
+    process ownership immediately so that caller can still kill and reap it.
+    Before publication, the launcher owns cleanup on cancellation or failure.
+    """
+
     async def launch(self, spec: LaunchSpec) -> asyncio.subprocess.Process: ...
 
 
@@ -103,4 +111,9 @@ class SubprocessLauncher:
             environment.update(
                 {key: str(spec.temporary_directory) for key in ("TMPDIR", "TEMP", "TMP")}
             )
-        return await asyncio.create_subprocess_exec(*module_command(spec.command), env=environment)
+        process = await asyncio.create_subprocess_exec(
+            *module_command(spec.command), env=environment
+        )
+        if spec.on_spawn is not None:
+            spec.on_spawn(process)
+        return process
