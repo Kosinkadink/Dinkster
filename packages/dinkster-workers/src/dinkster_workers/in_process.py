@@ -1398,6 +1398,10 @@ class InProcessWorker:
         body's tree of values, as ``_build_body_kwargs`` builds it."""
 
         owners: dict[tuple[str, int], object] = {} if storage_owners is None else storage_owners
+        invocation = replace(
+            invocation,
+            inputs={name: isolate_latents(value) for name, value in invocation.inputs.items()},
+        )
         media_values: dict[str, Value] = {}
 
         def unwrap(input_id: str, value: Value) -> object:
@@ -1425,11 +1429,7 @@ class InProcessWorker:
                 ):
                     prepared = await reserve_media_input(value, owners)
                     if prepared is not value:
-                        media_values[input_id] = isolate_latents(prepared)
-        invocation = replace(
-            invocation,
-            inputs={name: isolate_latents(value) for name, value in invocation.inputs.items()},
-        )
+                        media_values[input_id] = prepared
         return self._build_body_kwargs(base_schema, invocation, unwrap, wants)
 
     @staticmethod

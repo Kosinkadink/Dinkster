@@ -782,10 +782,16 @@ def test_fp16_inputs_decode_once_per_invocation(type_id, encoded, nested):
     import gc
     import weakref
 
-    from dinkster_values import EncodedPayload, make_list_value
+    from dinkster_values import LATENT_TYPE, EncodedPayload, list_children, make_list_value
 
     registry = TypeRegistry()
     register_semantic_types(registry)
+    registry.register(
+        LATENT_TYPE,
+        encode=lambda obj: encode_image_array(cast(dict[str, Any], obj)["samples"]),
+        decode=lambda data: {"samples": decode_image_array(data)},
+    )
+    latent = {"samples": np.full((1, 4, 2, 3), 0.25, dtype=np.float32)}
     shape = (1, 128, 256, 3) if type_id == "IMAGE" else (1, 128, 256)
     pixels = np.full(shape, 0.375, dtype=np.float16)
     source = registry.wrap(type_id, pixels)
@@ -802,10 +808,8 @@ def test_fp16_inputs_decode_once_per_invocation(type_id, encoded, nested):
     if encoded:
         source = replace(source, payload=EncodedPayload(type_id, data, decode))
     original_payload = source.payload
-    value = make_list_value(type_id, (source,)) if nested else source
-    input_type = (
-        TypeExpr.list_of(TypeExpr.concrete(type_id)) if nested else TypeExpr.concrete(type_id)
-    )
+    value = make_list_value("*", (source, registry.wrap(LATENT_TYPE, latent))) if nested else source
+    input_type = TypeExpr.list_of(TypeExpr.wildcard()) if nested else TypeExpr.concrete(type_id)
     governor = MemoryGovernor({"ram": pixels.nbytes * 3})
     reservations = []
 
@@ -820,7 +824,15 @@ def test_fp16_inputs_decode_once_per_invocation(type_id, encoded, nested):
 
         @classmethod
         def execute(cls, pixels, input_values):
-            assert input_values["pixels"] is value
+            if nested:
+                children = list_children(input_values["pixels"])
+                assert children is not None
+                assert children[0] is source
+                assert children[1].resolve() is pixels[1]
+                np.testing.assert_array_equal(pixels[1]["samples"], latent["samples"])
+                pixels[1]["samples"][...] = 0.75
+            else:
+                assert input_values["pixels"] is value
             array = pixels[0] if nested else pixels
             np.testing.assert_array_equal(array, np.full(shape, 0.375, dtype=np.float32))
             assert array.dtype == np.float32
@@ -855,7 +867,7 @@ def test_fp16_inputs_decode_once_per_invocation(type_id, encoded, nested):
             assert len(decodes) == (index + 1 if encoded else 0), decodes
         assert reservations == [pixels.nbytes * 3] * 2
         np.testing.assert_array_equal(pixels, np.full(shape, 0.375, dtype=np.float16))
-        print(f"{type_id} encoded={encoded} nested={nested}: decoded bytes={decodes}")
+        np.testing.assert_array_equal(latent["samples"], np.full((1, 4, 2, 3), 0.25))
 
     run_scenario(scenario())
 

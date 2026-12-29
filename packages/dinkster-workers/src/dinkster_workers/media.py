@@ -114,6 +114,8 @@ async def reserve_media_input(value: Value, owners: dict[tuple[str, int], object
         requests.append(ReservationRequest(residency, math.prod(array.shape) * 4))
     if requests:
         await reserve_image_conversion(requests)
+    if not resolved:
+        return value
     # Keep codec bytes on the original envelope. Only this invocation reuses
     # the admitted source; registry conversion still owns writable expansion.
     return replace_value_leaves(value, lambda child: resolved.get(id(child), child))
