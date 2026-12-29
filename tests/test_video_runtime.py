@@ -166,6 +166,16 @@ def _packets(data: bytes) -> list[bytes]:
     return packets
 
 
+def test_sample_cropped_frames_after_trim() -> None:
+    source = video_from_source(_source(patterned=True))
+    pixels = np.stack([frame for _, frame in iter_video_pixels(source)])
+    value = edit_video(source, {"trim": {"start_time": 0.2, "duration": 0.6}})
+    value = edit_video(value, {"crop": {"x": 4, "y": 6, "width": 42, "height": 20}})
+    value = edit_video(value, {"frames": {"pick": {"kind": "every-nth", "nth": 3}}})
+    actual = np.stack([frame for _, frame in iter_video_pixels(value)])
+    np.testing.assert_array_equal(actual, pixels[[2, 5], 6:26, 4:46])
+
+
 @pytest.mark.parametrize("fit", ["stretch", "crop", "pad"])
 def test_selected_temporal_crop_keeps_spatial_order_and_pixels(fit: str) -> None:
     from dinkster_video_runtime.runtime import select_video_pixels
