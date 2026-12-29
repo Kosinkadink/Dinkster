@@ -356,6 +356,15 @@
   node-function calls and pack HTTP routes have no project-safe dispatch contract
   here and refuse, as do private trash, local-upload proof routes and broad
   composition/diagnostic/settings reads.
+  Dynamic options, completion lists, lookup-backed notes and automatic fields
+  therefore cannot fetch fresh lookup answers through a retained target. Saved
+  workflow preparation that needs those answers cannot complete; a provisional
+  workflow is not a runnable substitute. Button steps that require a lookup or
+  pack function also refuse. Local document-only button steps do not require
+  those routes, but their presence does not certify an entire compound button.
+  A declared function's time limit, argument types or static example answer is
+  not a project authorization boundary. Immutable frontend module delivery does
+  not grant its custom queries or node-button calls additional access.
   Each retained target holds an independent server-owned Run selection. Its status
   identifies the opened installation, and its authenticated environment supplies
   the current Run destination. Project, identity and permission rechecks still
