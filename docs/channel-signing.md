@@ -39,6 +39,12 @@ delete reservations. Each file is one JSON object:
 - `channel`, `release` (integer), `tag`, `sourceCommit` (full Desktop SHA),
   `minimumDesktop`, optional `maximumDesktopExclusive`, `notes`, `windowsSubject`,
   `appleTeam` and `approvedArchives` (three installer names mapped to SHA256s).
+- For a reviewed manual installation baseline only, set `manualBaseline` to
+  `true` and `minimumDesktop` to the offered version. Older clients must reject
+  the update. Verify this before publication and include manual installation
+  instructions in the release notes. The flag stays in the approval; the signed
+  offer uses the existing minimum version field. Ordinary updates require a
+  lower minimum. Neither mode resets the channel counter or predecessor.
 - `prepare`: the approved Desktop handoff pin with `workflow`
   (`.github/workflows/publish-desktop.yml`), `workflowCommit` (Desktop main SHA),
   `runId`, `runAttempt`, `jobId` (numeric `sign` job), `artifactId`,

@@ -41,6 +41,7 @@ def desktop_offers(
     release: int,
     previous_releases: dict[str, int],
     minimum_desktop: str,
+    manual_baseline: bool = False,
     maximum_desktop_exclusive: str | None = None,
     notes: str,
     frontend: dict[str, object],
@@ -76,7 +77,8 @@ def desktop_offers(
             or any(int(n) > MAX_SAFE for n in re.findall(r"[0-9]+", v))
             for v in bounds
         )
-        or Version(minimum_desktop) >= Version(version)
+        or Version(minimum_desktop) > Version(version)
+        or manual_baseline is not (minimum_desktop == version)
         or (
             maximum_desktop_exclusive is not None
             and Version(maximum_desktop_exclusive) <= Version(minimum_desktop)

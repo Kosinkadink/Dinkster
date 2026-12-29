@@ -320,6 +320,7 @@ def sign(policy: dict, root: Path) -> None:
         release=policy["release"],
         previous_releases=json.loads((root / "previous").read_bytes()),
         minimum_desktop=policy["minimumDesktop"],
+        manual_baseline=policy.get("manualBaseline", False),
         maximum_desktop_exclusive=policy.get("maximumDesktopExclusive"),
         notes=policy["notes"],
         windows_subject=policy["windowsSubject"],
