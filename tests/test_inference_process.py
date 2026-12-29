@@ -70,6 +70,9 @@ class Probe(Node):
     def execute(cls):
         return cls.outputs(value=json.dumps(dict(vars(cli_args.args),
             argv=sys.argv[1:], cpu_mode=model_management.cpu_mode(),
+            standalone_reserve=model_management.EXTRA_RESERVED_VRAM,
+            extra_reserved=model_management.extra_reserved_memory(),
+            minimum_inference=model_management.minimum_inference_memory(),
             headroom=os.environ.get('DINKSTER_ACCELERATOR_HEADROOM_BYTES')), default=list))
 NODES = (Probe,)
 ''')
@@ -103,6 +106,8 @@ async def run():
         assert observed['async_offload'] == (2 if forwarded else None), observed
         assert observed['reserve_vram'] is None, observed
         assert observed['argv'] == forwarded and observed['cpu_mode'], observed
+        assert observed['extra_reserved'] == observed['standalone_reserve'], observed
+        assert observed['minimum_inference'] == observed['standalone_reserve'] + 0.8 * 1024**3
         if entry == 'host':
             assert observed['headroom'] == '536870912', observed
         print('real worker policy', entry, observed)
@@ -183,6 +188,11 @@ def test_inference_requires_dynamic_cuda_and_retries_failed_setup(
     static, dynamic = object(), object()
     patcher = SimpleNamespace(CoreModelPatcher=static, ModelPatcherDynamic=dynamic)
     management = ModuleType("dinkster_inference.model_management")
+    management.EXTRA_RESERVED_VRAM = 400 * 1024**2  # type: ignore[attr-defined]
+    management.extra_reserved_memory = lambda: 400 * 1024**2  # type: ignore[attr-defined]
+    management.minimum_inference_memory = (  # type: ignore[attr-defined]
+        lambda: 400 * 1024**2 + 0.8 * 1024**3
+    )
     management.is_nvidia = lambda: device == "cuda"  # type: ignore[attr-defined]
     management.get_all_torch_devices = lambda: (  # type: ignore[attr-defined]
         SimpleNamespace(index=1),
@@ -247,6 +257,16 @@ def test_inference_requires_dynamic_cuda_and_retries_failed_setup(
         assert not memory.aimdo_enabled
         assert patcher.CoreModelPatcher is static
         assert args.cpu is (device == "cpu")
+    for base in (15803796685, 17, 0, None):
+        if base is None:
+            monkeypatch.delenv("DINKSTER_ACCELERATOR_HEADROOM_BYTES", raising=False)
+        else:
+            monkeypatch.setenv("DINKSTER_ACCELERATOR_HEADROOM_BYTES", str(base))
+        expected = base if device == "cuda" and base is not None else 400 * 1024**2
+        runtime = cast("Any", management)
+        assert runtime.extra_reserved_memory() == expected
+        working = 858993459 if device == "cuda" else 0.8 * 1024**3
+        assert runtime.minimum_inference_memory() == expected + working
 
 
 @pytest.mark.parametrize(
