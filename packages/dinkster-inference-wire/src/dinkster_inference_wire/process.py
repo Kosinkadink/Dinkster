@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import importlib
 import inspect
-import logging
 import os
 import sys
 import threading
-from contextlib import nullcontext
+from collections.abc import Generator
+from contextlib import contextmanager, nullcontext
 from functools import wraps
 from typing import Any, cast
 
@@ -56,6 +56,30 @@ def inference_nodes(nodes: tuple[type[Node], ...]) -> tuple[type[Node], ...]:
     return nodes
 
 
+def _capture_worker_call(fn: Any) -> Any:
+    """Capture at submission, then restore the persistent worker even on failure."""
+    torch = importlib.import_module("torch")
+    inference = torch.is_inference_mode_enabled()
+    grad = torch.is_grad_enabled()
+
+    def run(*args: Any, **kwargs: Any) -> Any:
+        with torch.inference_mode(inference), torch.set_grad_enabled(grad):
+            return fn(*args, **kwargs)
+
+    return run
+
+
+@contextmanager
+def _managed_weight_placement() -> Generator[None]:
+    """Keep inference weight copies mutation-tracked without changing explicit grad use."""
+    torch = importlib.import_module("torch")
+    if torch.is_grad_enabled():
+        yield
+    else:
+        with torch.inference_mode(False), torch.no_grad():
+            yield
+
+
 def _extra_reserved_memory() -> int | float:
     """Read the live physical base, excluding working and other jobs' reserves."""
     base = os.environ.get("DINKSTER_ACCELERATOR_HEADROOM_BYTES")
@@ -73,13 +97,12 @@ def _minimum_inference_memory() -> int | float:
 def initialize_inference_process() -> None:
     """Select device policy before the runtime's first device probe.
 
-    Preserve initialized device and allocator state. Managed NVIDIA reserves
-    follow the live physical base. Importing this helper does not load Torch or inference.
+    NVIDIA inference requires dynamic residency. Other devices keep their
+    device-specific policy. Importing this helper does not load Torch or inference.
     """
     with _initialization_lock:
-        initialized = sys.modules.get("dinkster_inference.model_management") is not None
         cli_args = importlib.import_module("dinkster_inference.cli_args")
-        if not initialized:
+        if sys.modules.get("dinkster_inference.model_management") is None:
             torch = importlib.import_module("torch")
             if os.environ.get("DINKSTER_ACCELERATOR", "auto") == "cpu" or not (
                 torch.cuda.is_available()
@@ -87,23 +110,47 @@ def initialize_inference_process() -> None:
                 or torch.backends.mps.is_available()
             ):
                 cli_args.args.cpu = True
-        management = importlib.import_module("dinkster_inference.model_management")
-        if not cli_args.args.cpu and management.is_nvidia():
-            cast("Any", management).extra_reserved_memory = _extra_reserved_memory
-            cast("Any", management).minimum_inference_memory = _minimum_inference_memory
-        if initialized or os.environ.get("COMFY_AIMDO_ARM") not in ("auto", "on"):
+        try:
+            management = importlib.import_module("dinkster_inference.model_management")
+        except ModuleNotFoundError as exc:
+            if exc.name is None or not exc.name.startswith("dinkster_aimdo"):
+                raise
+            raise RuntimeError(
+                "The inference runtime requires dinkster-aimdo; install a working "
+                "dinkster-aimdo package before starting inference."
+            ) from exc
+        cast("Any", management).capture_worker_call = _capture_worker_call
+        cast("Any", management).managed_weight_placement = _managed_weight_placement
+        if cli_args.args.cpu or not management.is_nvidia():
             return
-        args = cli_args.args
-        if args.cpu or args.highvram or args.gpu_only or args.novram or not management.is_nvidia():
+        cast("Any", management).extra_reserved_memory = _extra_reserved_memory
+        cast("Any", management).minimum_inference_memory = _minimum_inference_memory
+        memory = cast("Any", importlib.import_module("dinkster_inference.memory_management"))
+        if memory.aimdo_enabled:
             return
+        if os.environ.get("COMFY_AIMDO_ARM") == "off":
+            raise RuntimeError(
+                "NVIDIA inference requires AIMDO dynamic memory; worker bootstrap "
+                "was disabled or failed. Restart with a working dinkster-aimdo installation."
+            )
         # The worker bootstraps Aimdo before Torch, but only the inference
         # process knows which CUDA devices are visible after device selection.
-        control = importlib.import_module("comfy_aimdo.control")
-        if not control.init_devices(device.index for device in management.get_all_torch_devices()):
-            logging.getLogger(__name__).warning("Aimdo device setup failed; using static weights")
-            return
+        try:
+            control = importlib.import_module("dinkster_aimdo.control")
+            initialized = control.init_devices(
+                device.index for device in management.get_all_torch_devices()
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                "NVIDIA inference requires AIMDO dynamic memory; device setup failed. "
+                "Check the dinkster-aimdo installation and worker bootstrap."
+            ) from exc
+        if not initialized:
+            raise RuntimeError(
+                "NVIDIA inference requires AIMDO dynamic memory; device setup failed. "
+                "Check the dinkster-aimdo installation and worker bootstrap."
+            )
         patcher = cast("Any", importlib.import_module("dinkster_inference.model_patcher"))
-        memory = cast("Any", importlib.import_module("dinkster_inference.memory_management"))
         patcher.CoreModelPatcher = patcher.ModelPatcherDynamic
         memory.aimdo_enabled = True
 

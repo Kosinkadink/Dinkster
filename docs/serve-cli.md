@@ -519,20 +519,11 @@ model residency capacity on this device"; negative values refuse. A budget
 above a measured device total is accepted for WDDM/shared-memory setups and is
 otherwise ineffective. A missing `memory.toml` is fine.
 
-### --aimdo
-
-Syntax: `--aimdo {auto,on,off}`.
-
-Default: `auto`.
-
-Weight residency mechanism for native execution. `auto` enables comfy-aimdo
-partial weight offload on supported NVIDIA CUDA workers on Linux and Windows.
-`on` requests comfy-aimdo wherever the capability chain passes. If Aimdo is
-unavailable, selection reports the failed capability and explicitly falls back
-to eager residency. After Aimdo is selected, component construction failures
-fail the load without changing mechanisms or caching an eager replacement.
-Temporary per-operation materialization remains Aimdo. `off` disables dynamic
-residency.
+NVIDIA inference requires AIMDO dynamic memory. Missing AIMDO, unsuccessful
+worker bootstrap, or failed device setup refuses inference rather than using
+static weights. There is no startup or runtime setting to disable this policy.
+CPU and other accelerators retain their device-specific behavior. Device
+selection, memory budgets, and physical headroom remain independent controls.
 
 ### --fp8-matmul
 
@@ -858,7 +849,7 @@ Default: none. Runtime settings remain readable, but no category is
 writable.
 
 Grant runtime mutation for one category. The v1 categories are
-`memory-budgets`, `memory-headroom`, `aimdo-policy`, `dtype-policy`,
+`memory-budgets`, `memory-headroom`, `dtype-policy`,
 `fp8-matmul`, `worker-comfy-args`, `jobs`, `logging`, `execution-cache-ram`,
 `execution-cache-disk`, and `agent-presence-seconds`. Repeat the flag to grant a union:
 

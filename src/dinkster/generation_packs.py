@@ -737,7 +737,7 @@ def prepare_inference_process(
         facts = GenerationPackages.inspect(python)
         parent_versions = {
             name: facts.versions[name]
-            for name in ("torch", "dinkster-inference", "comfy-aimdo", "dinkster-api")
+            for name in ("torch", "dinkster-inference", "dinkster-aimdo", "dinkster-api")
             if name in facts.versions
         }
         variant = lock_of(members[0]).variant
@@ -768,7 +768,7 @@ def prepare_inference_process(
             api = facts.versions.get("dinkster-api")
             if retained.engine != (f"=={api}" if api is not None else None) or any(
                 f"{name}=={facts.versions.get(name)}" not in retained.requirements
-                for name in ("torch", "dinkster-inference", "comfy-aimdo")
+                for name in ("torch", "dinkster-inference", "dinkster-aimdo")
             ):
                 retained = None
         if retained is not None:

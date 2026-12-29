@@ -1050,15 +1050,6 @@ def main(argv: list[str] | None = None) -> None:
         help="honor or ignore workflow device preferences and CFG split hints (default: on)",
     )
     parser.add_argument(
-        "--aimdo",
-        choices=("auto", "on", "off"),
-        default=None,
-        help="weight residency mechanism for native execution: auto enables "
-        "comfy-aimdo where upstream ComfyUI would (NVIDIA CUDA, non-WSL), "
-        "on enables comfy-aimdo wherever the capability chain passes, "
-        "off disables dynamic residency (default: auto)",
-    )
-    parser.add_argument(
         "--fp8-matmul",
         action="store_true",
         default=None,
@@ -1879,14 +1870,6 @@ def _serve(
     if args.memory_budget is not None:
         memory_source = "cli"
 
-    aimdo = cast("str", persisted_settings.get("aimdo-policy", "auto"))
-    aimdo_source: SettingsSource = (
-        "persisted" if "aimdo-policy" in persisted_settings else "default"
-    )
-    if args.aimdo is not None:
-        aimdo = args.aimdo
-        aimdo_source = "cli"
-
     fp8_matmul = cast("bool", persisted_settings.get("fp8-matmul", False))
     fp8_matmul_source: SettingsSource = (
         "persisted" if "fp8-matmul" in persisted_settings else "default"
@@ -2008,7 +1991,6 @@ def _serve(
         {
             "memory-budgets": memory_budgets,
             "memory-headroom": reserve_vram,
-            "aimdo-policy": aimdo,
             "dtype-policy": dtype_policy,
             "fp8-matmul": fp8_matmul,
             "worker-comfy-args": comfy_args,
@@ -2021,7 +2003,6 @@ def _serve(
         {
             "memory-budgets": memory_source,
             "memory-headroom": reserve_source,
-            "aimdo-policy": aimdo_source,
             "dtype-policy": dtype_policy_source,
             "fp8-matmul": fp8_matmul_source,
             "worker-comfy-args": comfy_args_source,
@@ -2249,7 +2230,7 @@ def _serve(
     def with_inference_settings(spec: PackSpec) -> PackSpec:
         return replace(
             spec,
-            aimdo=aimdo,
+            aimdo="auto",
             vram_budgets=cuda_vram_budgets(memory_budgets),
             reserve_vram=reserve_vram,
             comfy_args=effective_comfy_args,
@@ -2545,7 +2526,7 @@ def _serve(
             reservations=GovernorReservationService(governor),
             telemetry=reported,
             runtime_worker_settings=lambda: (
-                runtime_settings.aimdo_policy,
+                "auto",
                 runtime_settings.memory_headroom,
                 runtime_settings.memory_budgets,
                 runtime_settings.worker_comfy_args,

@@ -24,7 +24,6 @@ SettingsSource = Literal["cli", "persisted", "config", "default", "runtime"]
 SETTINGS_CATEGORIES = (
     "memory-budgets",
     "memory-headroom",
-    "aimdo-policy",
     "dtype-policy",
     "fp8-matmul",
     "worker-comfy-args",
@@ -45,7 +44,6 @@ _SETTING_FIELDS = {
 SETTING_DEFAULTS: dict[str, object] = {
     "memory-budgets": {},
     "memory-headroom": 256 * 1024**2,
-    "aimdo-policy": "auto",
     "dtype-policy": {"diffusion": "auto", "textEncoder": "auto", "vae": "auto"},
     "fp8-matmul": False,
     "worker-comfy-args": (),
@@ -64,7 +62,6 @@ SETTING_DEFAULTS: dict[str, object] = {
 _MUTABILITY = {
     "memory-budgets": "live",
     "memory-headroom": "live",
-    "aimdo-policy": "on-worker-restart",
     "dtype-policy": "on-worker-restart",
     "fp8-matmul": "on-worker-restart",
     "worker-comfy-args": "on-worker-restart",
@@ -197,12 +194,6 @@ def _memory_budgets(value: object) -> dict[str, int]:
     return budgets
 
 
-def _aimdo(value: object) -> str:
-    if not isinstance(value, str) or value not in ("auto", "on", "off"):
-        raise SettingsError("aimdo-policy mode must be one of ['auto', 'off', 'on']")
-    return value
-
-
 def _boolean(value: object, where: str) -> bool:
     if not isinstance(value, bool):
         raise SettingsError(f"{where} must be a boolean")
@@ -309,8 +300,6 @@ def normalize_setting(category: str, value: object) -> object:
         return _memory_budgets(value)
     if category == "memory-headroom":
         return _size(value, "memory-headroom")
-    if category == "aimdo-policy":
-        return _aimdo(value)
     if category == "dtype-policy":
         return _dtype_policy(value)
     if category == "fp8-matmul":
@@ -509,10 +498,6 @@ class RuntimeSettings:
         )
         self._shared_values = cast("dict[str, object]", record["values"])
         self._shared_revision = cast(int, record["revision"])
-
-    @property
-    def aimdo_policy(self) -> str:
-        return cast("str", self._values["aimdo-policy"])
 
     @property
     def fp8_matmul(self) -> bool:

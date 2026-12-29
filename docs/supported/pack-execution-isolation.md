@@ -72,7 +72,7 @@
 - Managed installed and development snapshots share one worker by default
   for first-party packs. Newly prepared shared environments resolve their
   requirement ranges together without changing the snapshot's exact torch,
-  dinkster-inference or comfy-aimdo versions. Different compatible publication
+  dinkster-inference or dinkster-aimdo versions. Different compatible publication
   pins do not require separate workers. These packs can pass resident MODEL,
   CLIP and VAE values without putting them in the engine process. Third-party
   resident-value parts are admitted automatically when their requirements and
