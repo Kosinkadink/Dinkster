@@ -45,6 +45,10 @@ class AccountError(ValueError):
     """Sign-in or current project authority is unavailable."""
 
 
+class AccountResponseLost(AccountError):
+    """A request may have reached Identity but no usable response arrived."""
+
+
 class AccountSignInDenied(AccountError):
     """Identity answered the sign-in with access_denied."""
 
@@ -168,6 +172,7 @@ class AccountSession:
         form: Mapping[str, str] | None = None,
         timeout: float = 15,
         method: str | None = None,
+        response_limit: int = 1024 * 1024,
         request_headers: Mapping[str, str] | None = None,
         with_status: bool = False,
     ) -> object:
@@ -188,8 +193,8 @@ class AccountSession:
         )
         try:
             with build_opener(_NoRedirect()).open(request, timeout=timeout) as response:
-                raw = response.read(1024 * 1024 + 1)
-                if len(raw) > 1024 * 1024:
+                raw = response.read(response_limit + 1)
+                if len(raw) > response_limit:
                     raise AccountError("Identity response exceeds the account response limit")
                 value = json.loads(raw)
                 return (response.status, value) if with_status else value
@@ -202,7 +207,9 @@ class AccountSession:
         except (OSError, URLError, ValueError, HTTPException) as exc:
             if isinstance(exc, AccountError):
                 raise
-            raise AccountError("Identity account request failed; no exchange was retried") from None
+            raise AccountResponseLost(
+                "Identity account request failed; no exchange was retried"
+            ) from None
 
     def _object(
         self,
@@ -374,6 +381,44 @@ class AccountSession:
         with hold_lock(self.lock_path, timeout=20):
             state = self._read()
             return self._object("/homes", token=self._oauth(state))
+
+    def compute_request(
+        self,
+        session: str,
+        enrollment: UUID,
+        *,
+        share: UUID | None = None,
+        call: UUID | None = None,
+        document: Mapping[str, object] | None = None,
+        acknowledge: bool = False,
+    ) -> dict[str, object]:
+        from .development_home_runs import relay_origin
+
+        if self.services.environment != "qa":
+            raise AccountError("Shared compute requires QA services")
+        relay_origin(self.services.identity_base)
+        with hold_lock(self.lock_path, timeout=20):
+            state = self._read()
+            if state.get("session_id") != session:
+                raise AccountError("Account changed")
+            token = self._oauth(state)
+        path = f"/homes/{enrollment}/"
+        if share and call:
+            path += f"compute/{share}/{call}"
+        elif not share and not call and document and not acknowledge:
+            path += "shares/compute"
+        else:
+            raise AccountError("Incomplete compute selection")
+        result = self._request(
+            path,
+            token=token,
+            document=document,
+            method="DELETE" if acknowledge else None,
+            response_limit=8 * 1024 * 1024,
+        )
+        if not isinstance(result, dict) or not self.matches_session(session):
+            raise AccountError("Compute account changed")
+        return cast("dict[str, object]", result)
 
     def shared_workflow(
         self,

@@ -431,7 +431,7 @@ from .secrets import (
 )
 from .settings import SETTING_DEFAULTS, SETTINGS_CATEGORIES, RuntimeSettings, add_settings_routes
 from .training_sessions import TRAINING_SESSIONS_KEY, TrainingSessionStore
-from .worker_routes import automatic_placement, worker_inputs
+from .worker_routes import selected_placement, worker_inputs
 
 if TYPE_CHECKING:
     from .routes.assets import DigestParams, ScopeQuery, SelectionQuery
@@ -1151,6 +1151,10 @@ class WorkerInfo:
         default=None, compare=False, repr=False
     )
     """Ask the machine for a fresh account proof and the issuer whether it is active."""
+    bind: (
+        Callable[[ExecutionRuntime, Graph, Mapping[str, str], Sequence[str]], ExecutionRuntime]
+        | None
+    ) = None
 
     def to_wire(self) -> dict[str, object]:
         return {
@@ -1310,6 +1314,7 @@ class ServerState:
         self.preview_animation = validate_preview_animation(preview_animation)
         self.attention_default = AttentionPolicyConfig(validate_attention_policy(attention_policy))
         self._workers = workers
+        self.shared_workers: Callable[[], Awaitable[tuple[WorkerInfo, ...]]] | None = None
         self._place_execution = place_execution
         self.residency_memory_budgets = residency_memory_budgets
         self.resident_png = resident_png
@@ -1513,10 +1518,13 @@ class ServerState:
         self,
         graph: Graph,
         hints: Mapping[str, str],
+        shared: WorkerInfo | None = None,
     ) -> None:
         if not hints:
             return
         workers = {worker.name: worker for worker in self.workers()}
+        if shared:
+            workers[shared.name] = shared
         supported = {name: set(worker.node_types) for name, worker in workers.items()}
         nodes = placement_nodes(graph)
         for node_id, worker_name in hints.items():
@@ -2561,7 +2569,10 @@ async def handle_composition(request: web.Request) -> web.Response:
 
 async def handle_workers(request: web.Request) -> web.Response:
     state = request.app[STATE_KEY]
-    return web.json_response({"workers": [worker.to_wire() for worker in state.workers()]})
+    workers = state.workers()
+    if state.shared_workers and principal_for(request).local:
+        workers += await state.shared_workers()
+    return web.json_response({"workers": [worker.to_wire() for worker in workers]})
 
 
 def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str, object]:
@@ -3539,20 +3550,15 @@ async def handle_submit(
                 ],
             )
         try:
-            # A selector can remove an entire branch, including nested overrides.
-            # Keep unknown paths so validation still rejects malformed requests.
-            if placement and lowered.graph is not graph:
-                for path in placement_nodes(graph).keys() - placement_nodes(lowered.graph).keys():
-                    placement.pop(path, None)
-            if "auto" in placement.values():
-                placement = await automatic_placement(
-                    lowered.graph, execution.schemas, placement, state.workers()
-                )
-            state.validate_placement(lowered.graph, placement)
+            placement, shared = await selected_placement(
+                state, graph, lowered.graph, execution.schemas, placement, local=principal.local
+            )
         except ValueError as exc:
             raise invalid_request(str(exc)) from exc
         graph = lowered.graph
         targets = list(lowered.targets)
+        if shared and (consented or hinted_sources or transfers):
+            raise invalid_request("Shared compute does not acquire or stage assets")
         if native_problems := native_asset_diagnostics(
             graph, execution.schemas, targets, execution.native_asset_inputs
         ):
@@ -3560,10 +3566,12 @@ async def handle_submit(
         # Facts and FILE_3D binding read source bytes, so admission must precede both.
         remote_inputs: dict[str, list[AssetNeed]] = {}
         try:
-            referenced = graph_asset_names(graph, execution.schemas, allow_local=allow_local)
+            schemas = execution.schemas
+            referenced = graph_asset_names(graph, schemas, allow_local=allow_local)
             if library is not None and any(name != "local" for name in placement.values()):
+                shared_name = shared.name if shared else None
                 remote_inputs, direct_models = await asyncio.to_thread(
-                    worker_inputs, graph, execution.schemas, placement, library, scope, project
+                    worker_inputs, graph, schemas, placement, library, scope, project, shared_name
                 )
                 if direct_models:
                     resolve_scope(principal, "assets:read", scope)
@@ -3609,7 +3617,17 @@ async def handle_submit(
             raise EndpointError(
                 409, "assets-missing", "Required assets are unavailable.", assets=missing_names
             )
-        execution = state.place_execution(execution, placement, graph)
+        if shared and shared.bind:
+            try:
+                execution = state.place_execution(
+                    execution, dict.fromkeys(placement_nodes(graph), "local"), graph
+                )
+                execution = shared.bind(execution, graph, placement, targets)
+            except ValueError as exc:
+                raise invalid_request(str(exc)) from exc
+            cache_enabled = False
+        else:
+            execution = state.place_execution(execution, placement, graph)
         if (remote_model_needs := execution.remote_model_needs) is not None and hinted_sources:
             source_hints = {digest: tuple(urls) for digest, urls in hinted_sources.items()}
 
@@ -3826,11 +3844,12 @@ async def handle_submit(
         export_snapshot = await _with_source_document(
             request, library, export_snapshot, source_document, scope
         )
-        execution = replace(
-            execution,
-            resolve_secret=request.app[SECRETS_KEY].execution_resolver(principal),
-            secret_deployment_allowed=principal.is_operator or principal.allows("secrets:use"),
-        )
+        if not execution.shared_compute:
+            execution = replace(
+                execution,
+                resolve_secret=request.app[SECRETS_KEY].execution_resolver(principal),
+                secret_deployment_allowed=principal.is_operator or principal.allows("secrets:use"),
+            )
         if await validate_project(request, project) != project_uid:
             raise invalid_request("project is unavailable")
         consent = request.app.get(RUN_CONSENT_KEY)
@@ -5187,16 +5206,16 @@ def create_app(
         project = await project_for_run(app, job.project, project_uid=job.project_uid)
         if prepare_project_run is not None:
             await prepare_project_run(job.project)
-        if partner_runs is not None:
+        if not (job.execution and job.execution.shared_compute) and (
+            partner_runs is not None or prepare_remote_run is not None
+        ):
             link = (
                 cast("Mapping[str, object] | None", project["accountProject"]) if project else None
             )
-            await partner_runs.prepare_run(job, link)
-        if prepare_remote_run is not None:
-            link = (
-                cast("Mapping[str, object] | None", project["accountProject"]) if project else None
-            )
-            await prepare_remote_run(job.run_id, link)
+            if partner_runs is not None:
+                await partner_runs.prepare_run(job, link)
+            if prepare_remote_run is not None:
+                await prepare_remote_run(job.run_id, link)
         if (
             prepare_project_run is not None
             or prepare_remote_run is not None
