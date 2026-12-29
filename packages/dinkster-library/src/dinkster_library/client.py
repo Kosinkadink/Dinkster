@@ -54,6 +54,7 @@ CAPABILITIES = (
     "grants",
     "grants.sources",
     "results.offers",
+    "results.offers.put_many",
     "results.renditions",
     "results.terminal",
     "settings",
