@@ -8,11 +8,13 @@ from pathlib import Path
 import pytest
 from dinkster_api.v1 import (
     CORE_INT,
+    Choice,
     Expansion,
     ExpansionBuilder,
     Input,
     Node,
     NodeSchema,
+    Option,
     Output,
     TypeExpr,
     needed_outputs,
@@ -180,6 +182,113 @@ NODES = [
     IgnoreLazy,
     ExpandSecond,
 ]
+
+
+def test_preview_and_metadata_skip_frame_reads(tmp_path: Path) -> None:
+    frames = tmp_path / "frames"
+    work: list[str] = []
+
+    class Loader(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            integer = TypeExpr.concrete(CORE_INT)
+            return NodeSchema(
+                node_type="demand.loader",
+                body=(
+                    Output("video", integer, preview=True),
+                    Choice(
+                        "frames",
+                        default="on",
+                        options=(
+                            Option("off", rows=()),
+                            Option("on", rows=(Output("fps", integer), Output("pixels", integer))),
+                        ),
+                    ),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, **inputs: object) -> Mapping[str, object]:
+            needed = needed_outputs()
+            outputs = {}
+            if needed is None or "video" in needed:
+                work.append("preview")
+                outputs["video"] = 19
+            parts = {}
+            if needed is None or "frames.fps" in needed:
+                work.append("rate")
+                parts["fps"] = 24
+            if needed is None or "frames.pixels" in needed:
+                work.append("read")
+                parts["pixels"] = sum(frames.read_bytes())
+            return cls.outputs(**outputs, frames=parts)
+
+    async def scenario() -> None:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        classes = [Loader, Consume]
+        worker = InProcessWorker(build_node_types(classes), registry)
+        engine = Engine(
+            schemas=build_schemas(classes), worker=worker, registry=registry, cache=MemoryLRUCache()
+        )
+        source = GraphNode("demand.loader", slot_variants={"frames": "on"})
+        graph = Graph(
+            {
+                "box.source": source,
+                "rate": GraphNode("demand.consume", {"value": Link("box.source", "frames.fps")}),
+                "image": GraphNode(
+                    "demand.consume", {"value": Link("box.source", "frames.pixels")}
+                ),
+            }
+        )
+        try:
+            # No frame file exists until the image consumer actually participates.
+            preview = await engine.run(
+                graph, ["box.source"], requested_outputs={"box.source": []}, cache_enabled=False
+            )
+            assert preview.outputs["box.source"]["video"].resolve() == 19
+            assert work == ["preview"]
+            work.clear()
+            rate = await engine.run(graph, ["rate"])
+            assert rate.outputs["rate"]["result"].resolve() == 72
+            assert work == ["preview", "rate"]
+            work.clear()
+            region = RegionNode(
+                kind="repeat",
+                body=Graph({"source": source}),
+                ports={"item": TypeExpr.concrete(CORE_INT)},
+                inputs={"item": [3, 5]},
+                element_ports=("item",),
+                outputs={
+                    "rate": RegionOutput(Link("source", "frames.fps"), "last"),
+                    "image": RegionOutput(Link("source", "frames.pixels"), "last"),
+                },
+            )
+            nested = await engine.run(
+                Graph({"box": region}),
+                ["box"],
+                requested_outputs={"box": ["rate"]},
+                cache_enabled=False,
+            )
+            assert nested.outputs["box"]["rate"].resolve() == 24
+            assert work == ["preview", "rate"] * 2
+            work.clear()
+            frames.write_bytes(bytes([7, 13, 31]))
+            image = await engine.run(graph, ["image"])
+            assert image.outputs["image"]["result"].resolve() == 153
+            assert work.count("read") == 1
+            work.clear()
+            replay = await engine.run(graph, ["rate", "image"])
+            assert "box.source" in replay.cached
+            assert replay.outputs["rate"]["result"].resolve() == 72
+            assert replay.outputs["image"]["result"].resolve() == 153
+            assert not work
+            assert Loader.execute() == {"video": 19, "frames": {"fps": 24, "pixels": 51}}
+            assert work == ["preview", "rate", "read"]
+        finally:
+            await worker.close()
+
+    run_scenario(scenario())
 
 
 @pytest.mark.parametrize("worker_kind", ["in-process", "isolated", "remote"])
