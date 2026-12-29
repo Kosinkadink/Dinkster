@@ -63,8 +63,12 @@ def _capture_worker_call(fn: Any) -> Any:
     grad = torch.is_grad_enabled()
 
     def run(*args: Any, **kwargs: Any) -> Any:
-        with torch.inference_mode(inference), torch.set_grad_enabled(grad):
-            return fn(*args, **kwargs)
+        try:
+            with torch.inference_mode(inference), torch.set_grad_enabled(grad):
+                return fn(*args, **kwargs)
+        finally:
+            # A retained traceback must not own the submitted tensors.
+            del args, kwargs
 
     return run
 

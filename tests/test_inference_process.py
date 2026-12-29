@@ -7,6 +7,8 @@ import json
 import os
 import subprocess
 import sys
+import traceback
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -319,3 +321,33 @@ def test_managed_weight_placement_tracks_inference_copies_and_preserves_explicit
         torch.testing.assert_close(source.grad, torch.ones_like(source), rtol=0, atol=0)
     else:
         assert weight.grad_fn is None and source.grad is None
+
+
+@pytest.mark.parametrize("keyword", [False, True])
+def test_retained_worker_error_releases_call_arguments(keyword: bool) -> None:
+    torch = cast("Any", pytest.importorskip("torch"))
+    process.initialize_inference_process()
+    management = cast("Any", importlib.import_module("dinkster_inference.model_management"))
+    tensor = torch.ones(1)
+    reference = weakref.ref(tensor)
+
+    def fail(payload: Any) -> None:
+        try:
+            raise RuntimeError("evaluation failed")
+        finally:
+            del payload
+
+    call = management.capture_worker_call(fail)
+    try:
+        if keyword:
+            call(payload=tensor)
+        else:
+            call(tensor)
+    except RuntimeError as error:
+        retained = error
+    else:
+        pytest.fail("worker call did not raise")
+    del tensor
+    assert str(retained) == "evaluation failed"
+    assert "fail" in [frame.name for frame in traceback.extract_tb(retained.__traceback__)]
+    assert reference() is None
