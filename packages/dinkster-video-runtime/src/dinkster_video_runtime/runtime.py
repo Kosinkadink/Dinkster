@@ -727,11 +727,17 @@ class _FrameTransform:
     def apply(self, frame: Any) -> Any:
         import numpy as np
 
-        is_array = isinstance(frame, np.ndarray)
-        if not is_array and self._pure_crop_box is not None:
+        if self._pure_crop_box is not None and not isinstance(frame, np.ndarray):
             planar_cropped = _try_crop_planar_frame(frame, self._pure_crop_box)
             if planar_cropped is not None:
                 return planar_cropped
+        return self.apply_pixels(frame)
+
+    def apply_pixels(self, frame: Any) -> np.ndarray:
+        """Temporal consumers need display pixels, even for a planar crop."""
+        import numpy as np
+
+        is_array = isinstance(frame, np.ndarray)
         if not self._resizers:
             pixels = (
                 cast("np.ndarray", frame) if is_array else _pixels(frame, self._depth, self._alpha)
