@@ -3042,6 +3042,17 @@ def _serve(
             )
 
         state = app[STATE_KEY]
+        if (
+            account
+            and not installed_runs
+            and services.environment == "qa"
+            and _is_loopback_bind(args.host)
+            and not authenticator
+        ):
+            from .shared_compute import shared_workers
+
+            borrower = account
+            state.shared_workers = lambda: shared_workers(borrower, state.engine)
         default_failure_count = len(default_pack_failures)
         total = default_failure_count + len(specs) + len(remote_specs)
         # Every intended pack and remote gets a report row up front

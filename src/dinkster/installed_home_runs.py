@@ -62,7 +62,7 @@ class InstalledRuns:
         while True:
             try:
                 record = self.enrollment.active(self.identity)
-                if record and self.acl.is_file():
+                if record and (self.acl.is_file() or (self.root / "remote-compute").is_dir()):
                     await self._connect(app, record)
             except (OSError, ValueError, EndpointError, LibraryError, aiohttp.ClientError):
                 # A new connection never inherits the previous approval.
@@ -93,7 +93,7 @@ class InstalledRuns:
             return
         home = InstalledHome(home_id, epoch, target, self.enrollment, self.output_allowed)
         approval: str | None = None
-        acl = read_text(self.acl)
+        acl = read_text(self.acl) if self.acl.is_file() else None
 
         def authorize() -> Principal | None:
             try:
@@ -114,13 +114,22 @@ class InstalledRuns:
             job_for_run=lambda rid: app[STATE_KEY].queue.job_for_run(rid),
             offline_nodes=frozenset(),
         )
-        reader = DevelopmentWorkflow(relay, self.library)
+        from .shared_compute import dispatch_compute
+
+        relay.compute = lambda operation, message: dispatch_compute(
+            relay, home, app[STATE_KEY], operation, message
+        )
+        reader = DevelopmentWorkflow(relay, self.library) if acl is not None else None
         self.relay = relay
         challenge = ""
         pending = None
-        while home.ready() and self.enrollment.permits(record):
+        while (
+            home.ready()
+            and self.enrollment.permits(record)
+            and self.acl.is_file() == (acl is not None)
+        ):
             grant = await relay.step(reader)
-            if grant and approval is None:
+            if grant and reader and approval is None:
                 if pending != grant:
                     pending = grant
                     challenge = secrets.token_hex(32)

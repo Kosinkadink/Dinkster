@@ -9,6 +9,7 @@ from contextlib import AsyncExitStack
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
+from uuid import uuid4
 
 import aiohttp
 import pytest
@@ -137,6 +138,90 @@ def test_installed_binding_ends_on_consent_loss_or_supervisor_shutdown(tmp_path,
             assert not acl.exists()
         await home.close()
         assert not installed.ready()
+
+    run_scenario(scenario())
+
+
+def test_compute_rechecks_local_consent_before_releasing_a_result(tmp_path, monkeypatch):
+    import hashlib
+
+    from dinkster_schema import elaborate, schema_signature
+
+    from dinkster.shared_compute import dispatch_compute, installation_pin
+    from tests.test_engine import make_engine as compute_engine
+
+    store, active, _ = _studios(tmp_path, monkeypatch)
+    monkeypatch.setenv("DINKSTER_HOME_RUN_ROOT", str(active))
+
+    async def scenario():
+        home = Home(installations=lambda: frozenset(installation_roots(store)), stop=lambda _: None)
+        home.target = OpenTarget(active, "main")
+        home.link.state = "ready"
+        record = await _enroll(home)
+        async with TestServer(create_home_app(home, frontend=None)) as listener:
+            async with aiohttp.ClientSession() as client:
+                async with client.get(listener.make_url("/supervisor/status")) as response:
+                    status = await response.json()
+            installed = InstalledHome(
+                status["homeId"],
+                status["selectionEpoch"],
+                home.target,
+                home.enrollment,
+                lambda _: None,
+            )
+            relay = DevelopmentHomeRuns(
+                installed,
+                record["identity"],
+                record,
+                authorize=lambda: None,
+                authorized_installations=frozenset,
+                job_for_run=lambda _: None,
+                offline_nodes=frozenset(),
+            )
+            pin = installation_pin(active, record, installed.home_id, installed.selection_epoch)
+            grant = str(uuid4())
+            approval = active / "remote-compute" / grant
+            approval.parent.mkdir()
+            node = "dev.execution.add"
+            approval.write_text(json.dumps({"pin": pin, "nodes": [node]}))
+            engine = compute_engine()
+            schemas = engine.pin_execution().schemas
+            assert schemas is not None
+            state = create_app(lambda _: engine, {node: schemas[node]})[STATE_KEY]
+            inputs = {"value": 13, "amount": -5}
+            signature = schema_signature(elaborate(schemas[node], inputs))
+            work = dict(
+                installation=pin,
+                node=node,
+                inputs=inputs,
+                schemaHash=hashlib.sha256(signature.encode()).hexdigest(),
+            )
+            message = {"compute": work, "shareId": grant}
+
+            async def check(path):
+                return message
+
+            monkeypatch.setattr(relay, "mailbox", check)
+            assert await dispatch_compute(relay, installed, state, "first", message) == {
+                "outputs": {"value": 8}
+            }
+            original = state.engine.pin_execution().worker.invoke
+
+            async def withdraw(invocation):
+                result = await original(invocation)
+                assert (
+                    remote_home.main(
+                        ["withdraw-compute", "--root", str(active), "--share-id", grant]
+                    )
+                    == 0
+                )
+                return result
+
+            monkeypatch.setattr(engine.pin_execution().worker, "invoke", withdraw)
+            with pytest.raises(EndpointError, match="Shared computation unavailable"):
+                await dispatch_compute(relay, installed, state, "second", message)
+            assert not approval.exists()
+        await home.close()
 
     run_scenario(scenario())
 

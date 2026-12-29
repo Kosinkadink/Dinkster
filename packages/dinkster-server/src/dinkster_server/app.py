@@ -1147,6 +1147,7 @@ class WorkerInfo:
         default=None, compare=False, repr=False
     )
     """Ask the machine for a fresh account proof and the issuer whether it is active."""
+    bind: Callable[[ExecutionRuntime, Graph, Mapping[str, str]], ExecutionRuntime] | None = None
 
     def to_wire(self) -> dict[str, object]:
         return {
@@ -1305,6 +1306,7 @@ class ServerState:
         self.preview_animation = validate_preview_animation(preview_animation)
         self.attention_default = AttentionPolicyConfig(validate_attention_policy(attention_policy))
         self._workers = workers
+        self.shared_workers: Callable[[], Awaitable[tuple[WorkerInfo, ...]]] | None = None
         self._place_execution = place_execution
         self.residency_memory_budgets = residency_memory_budgets
         self.resident_png = resident_png
@@ -1507,10 +1509,13 @@ class ServerState:
         self,
         graph: Graph,
         hints: Mapping[str, str],
+        shared: WorkerInfo | None = None,
     ) -> None:
         if not hints:
             return
         workers = {worker.name: worker for worker in self.workers()}
+        if shared:
+            workers[shared.name] = shared
         supported = {name: set(worker.node_types) for name, worker in workers.items()}
         nodes = placement_nodes(graph)
         for node_id, worker_name in hints.items():
@@ -2555,7 +2560,10 @@ async def handle_composition(request: web.Request) -> web.Response:
 
 async def handle_workers(request: web.Request) -> web.Response:
     state = request.app[STATE_KEY]
-    return web.json_response({"workers": [worker.to_wire() for worker in state.workers()]})
+    workers = state.workers()
+    if state.shared_workers and principal_for(request).local:
+        workers += await state.shared_workers()
+    return web.json_response({"workers": [worker.to_wire() for worker in workers]})
 
 
 def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str, object]:
@@ -3535,7 +3543,17 @@ async def handle_submit(
                 placement = await automatic_placement(
                     lowered.graph, execution.schemas, placement, state.workers()
                 )
-            state.validate_placement(lowered.graph, placement)
+            shared = None
+            if (
+                state.shared_workers
+                and principal.local
+                and placement
+                and set(placement.values()).difference(w.name for w in state.workers())
+            ):
+                shared = next(
+                    (w for w in await state.shared_workers() if w.name in placement.values()), None
+                )
+            state.validate_placement(lowered.graph, placement, shared)
         except ValueError as exc:
             raise invalid_request(str(exc)) from exc
         graph = lowered.graph
@@ -3592,7 +3610,17 @@ async def handle_submit(
             raise EndpointError(
                 409, "assets-missing", "Required assets are unavailable.", assets=missing_names
             )
-        execution = state.place_execution(execution, placement, graph)
+        if shared and shared.bind:
+            try:
+                execution = state.place_execution(
+                    execution, dict.fromkeys(placement_nodes(graph), "local"), graph
+                )
+                execution = shared.bind(execution, graph, placement)
+            except ValueError as exc:
+                raise invalid_request(str(exc)) from exc
+            cache_enabled = False
+        else:
+            execution = state.place_execution(execution, placement, graph)
         if (remote_model_needs := execution.remote_model_needs) is not None and hinted_sources:
             source_hints = {digest: tuple(urls) for digest, urls in hinted_sources.items()}
 
@@ -3809,11 +3837,12 @@ async def handle_submit(
         export_snapshot = await _with_source_document(
             request, library, export_snapshot, source_document, scope
         )
-        execution = replace(
-            execution,
-            resolve_secret=request.app[SECRETS_KEY].execution_resolver(principal),
-            secret_deployment_allowed=principal.is_operator or principal.allows("secrets:use"),
-        )
+        if not execution.shared_compute:
+            execution = replace(
+                execution,
+                resolve_secret=request.app[SECRETS_KEY].execution_resolver(principal),
+                secret_deployment_allowed=principal.is_operator or principal.allows("secrets:use"),
+            )
         if await validate_project(request, project) != project_uid:
             raise invalid_request("project is unavailable")
         if check_destination is not None:
@@ -5148,7 +5177,7 @@ def create_app(
         project = await project_for_run(app, job.project, project_uid=job.project_uid)
         if prepare_project_run is not None:
             await prepare_project_run(job.project)
-        if prepare_remote_run is not None:
+        if prepare_remote_run is not None and not (job.execution and job.execution.shared_compute):
             link = (
                 cast("Mapping[str, object] | None", project["accountProject"]) if project else None
             )
