@@ -6,17 +6,21 @@ import pytest
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Uses the Linux Aimdo native log symbol")
 def test_allocator_diagnostics_do_not_reenter_python() -> None:
+    pytest.importorskip("dinkster_aimdo", reason="Native allocator check requires the fork wheel")
     result = subprocess.run(
         [
             sys.executable,
             "-c",
             """
 from dinkster_workers.aimdo_bootstrap import bootstrap_aimdo
-from comfy_aimdo import control
+from dinkster_aimdo import control
+import sys
 
 callbacks = []
 control._native_log = lambda level, message: callbacks.append(message)
 assert bootstrap_aimdo(True)[0]
+assert "torch" not in sys.modules
+assert "comfy_aimdo.control" not in sys.modules
 control.lib.aimdo_log(3, b"allocator", 1, b"free diagnostic")
 assert not callbacks, callbacks
 """,

@@ -104,7 +104,7 @@ class PackSpec:
     Other schema-only types still require a provider for a complete generation.
     """
     runtime_pins: Mapping[str, str] = field(default_factory=dict)
-    """Exact torch/comfy-aimdo baseline recorded by the install generation."""
+    """Exact torch/dinkster-aimdo baseline recorded by the install generation."""
     asset_vault_write: bool = False
     """Allow this trusted isolated pack to ingest verified assets into the host vault."""
     part: str | None = None

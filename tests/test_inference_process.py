@@ -11,6 +11,24 @@ import pytest
 from dinkster_inference_wire import process
 
 
+def test_worker_bootstraps_with_only_the_inference_allocator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dinkster_workers.aimdo_bootstrap import bootstrap_aimdo
+
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    control = SimpleNamespace(init=lambda **kwargs: True, lib=SimpleNamespace())
+
+    def import_module(name: str) -> Any:
+        if name == "dinkster_aimdo.control":
+            return control
+        raise ModuleNotFoundError(name=name)
+
+    monkeypatch.setattr(importlib, "import_module", import_module)
+    assert bootstrap_aimdo(True, simple_vram_headroom=1234) == (True, 1234)
+    assert "torch" not in sys.modules
+
+
 @pytest.mark.parametrize(
     ("device", "arm", "failure", "preimported"),
     [
@@ -70,15 +88,15 @@ def test_inference_requires_dynamic_cuda_and_retries_failed_setup(
         name: management,
         "dinkster_inference.memory_management": memory,
         "dinkster_inference.model_patcher": patcher,
-        "comfy_aimdo.control": SimpleNamespace(init_devices=init_devices),
+        "dinkster_aimdo.control": SimpleNamespace(init_devices=init_devices),
     }
 
     def import_module(name: str) -> Any:
-        if name == "comfy_aimdo.control" and failure == "missing":
-            raise ModuleNotFoundError("comfy_aimdo.control")
+        if name == "dinkster_aimdo.control" and failure == "missing":
+            raise ModuleNotFoundError("dinkster_aimdo.control")
         if name == management.__name__:
             if failure == "runtime-import":
-                raise ModuleNotFoundError(name="comfy_aimdo.host_buffer")
+                raise ModuleNotFoundError(name="dinkster_aimdo.host_buffer")
             monkeypatch.setitem(sys.modules, name, management)
         return modules[name]
 
@@ -87,7 +105,9 @@ def test_inference_requires_dynamic_cuda_and_retries_failed_setup(
         # A first failure imports model_management. A second call must still
         # refuse rather than treating that import as successful initialization.
         for _ in range(2):
-            with pytest.raises(RuntimeError, match="requires (AIMDO dynamic memory|comfy-aimdo)"):
+            with pytest.raises(
+                RuntimeError, match="requires (AIMDO dynamic memory|dinkster-aimdo)"
+            ):
                 process.initialize_inference_process()
             assert not memory.aimdo_enabled
             assert patcher.CoreModelPatcher is static

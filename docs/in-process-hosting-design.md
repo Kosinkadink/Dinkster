@@ -56,7 +56,7 @@ pack to its per-pack or grouped isolated placement.
 - Staging (Installer._stage): an in-process pack gets NO per-pack
   venv provisioning. The doctor probe runs under the designated
   torch-capable serving interpreter and additionally verifies exact
-  pins: importlib.metadata versions of comfy-aimdo and torch in that
+  pins: importlib.metadata versions of dinkster-aimdo and torch in that
   interpreter must equal the host baseline recorded at stage time.
 - Exact-pin failures are NOT overridable by allow_doctor_findings.
   Mixed aimdo in one process is undefined behavior, not a risk a user
