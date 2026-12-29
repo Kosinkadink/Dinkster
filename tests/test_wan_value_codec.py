@@ -9,7 +9,7 @@ from dinkster_api.v1 import (
     TypeRegistry,
 )
 from dinkster_inference_wire.wan_wire import register_wan_type
-from dinkster_values import EncodedLatentTensor
+from dinkster_values import EncodedLatentTensor, encode_latent, stable_hash
 
 HALF = EncodedLatentTensor("float16", (1, 2), b"\x00\x3c\x00\xc0")
 BFLOAT = EncodedLatentTensor("bfloat16", (2, 1), b"\x80\x3f\x00\xc0")
@@ -81,7 +81,24 @@ def test_public_codec_roundtrip_and_fingerprints(
     spec.validate_encoded(encoded, {})
     assert spec.decode(encoded) == value
     assert spec.fingerprint is not None
+    assert spec.fingerprint(value) == stable_hash([type_id.encode(), encoded])
     assert spec.fingerprint(value) == spec.fingerprint(spec.decode(encoded))
     assert spec.fingerprint(value) != spec.fingerprint(changed)
     if isinstance(value, dict):
         assert spec.fingerprint(value) == spec.fingerprint(dict(reversed(tuple(value.items()))))
+
+
+def test_camera_rejects_invalid_live_and_buffered_tensors(registry: TypeRegistry) -> None:
+    spec = registry.spec(WAN_CAMERA_EMBEDDING_TYPE)
+    short = EncodedLatentTensor("float32", (2,), HALF.data)
+    for value in (short, {"nested": HALF}):
+        with pytest.raises(ValueError):
+            registry.wrap(WAN_CAMERA_EMBEDDING_TYPE, value)
+        with pytest.raises(ValueError):
+            spec.encode(value)
+    assert spec.validate_encoded_buffer is not None
+    for frame in ({"samples": short}, {"samples": [HALF]}, {"samples": HALF, "extra": 1}):
+        data = bytearray(encode_latent(frame))
+        with memoryview(data) as view, pytest.raises(ValueError):
+            spec.validate_encoded_buffer(view, {})
+        data.clear()  # No borrowed validation view may survive rejection.

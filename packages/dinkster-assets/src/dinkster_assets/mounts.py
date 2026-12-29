@@ -1650,15 +1650,15 @@ class MountTable:
         _kinds, per_mount = self._compute_entry_kinds(mount_ids, plain_kind)
         return per_mount
 
-    def ready_snapshot(self) -> tuple[ReadyMountSnapshot, ...]:
-        """Capture indexed mount rows and their exact catalog generation."""
+    def ready_snapshot(self, *, digest: str | None = None) -> tuple[ReadyMountSnapshot, ...]:
+        """Capture indexed mount rows, optionally only one identity's locations."""
         with self._lock:
             return tuple(
                 ReadyMountSnapshot(
                     row.mount.id,
                     row.mount.priority,
                     row.kind,
-                    tuple(entry.ref() for entry in row.library.entries()),
+                    tuple(entry.ref() for entry in row.library.entries(digest=digest)),
                 )
                 for row in sorted(
                     self._rows.values(),

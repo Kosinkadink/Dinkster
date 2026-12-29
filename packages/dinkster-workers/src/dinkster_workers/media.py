@@ -13,7 +13,6 @@ from dinkster_memory import ReservationRequest
 from dinkster_schema import NodeSchema, Output
 from dinkster_values import (
     IMAGE_TYPE,
-    LATENT_TYPE,
     MASK_TYPE,
     RecordPayload,
     TypeRegistry,
@@ -32,6 +31,7 @@ from dinkster_values import (
     parse_asset_type_id,
     parse_list_type_id,
     parse_tuple_type_id,
+    replace_value_leaves,
     runtime_type_atom,
     value_children,
 )
@@ -39,7 +39,7 @@ from dinkster_values.image_edits import is_edited_media
 from dinkster_values.model import PyObjPayload
 from dinkster_values.storage import storage_dtype
 
-from .latent_inputs import LatentInput, resident_latent
+from .latent_inputs import ISOLATED_TENSOR_TYPES, LatentInput, resident_latent
 from .reservations import reserve_image_conversion
 
 
@@ -95,21 +95,29 @@ def record_media_expansion(
             owners[key] = ref(owner)
 
 
-async def reserve_media_input(value: Value, owners: dict[tuple[str, int], object]) -> None:
-    """Admit compact pixels and their float32 expansion before input adaptation."""
+async def reserve_media_input(value: Value, owners: dict[tuple[str, int], object]) -> Value:
+    """Admit pixels and return invocation-local decoded leaves for adaptation."""
     requests: list[ReservationRequest] = []
+    resolved: dict[int, Value] = {}
     for child in iter_value_tree(value):
         if child.type_id not in (IMAGE_TYPE, MASK_TYPE):
             continue
         if child.meta.get("storage_dtype") != "fp16":
             continue
         array = cast("Any", child.resolve())
+        if not isinstance(child.payload, PyObjPayload):
+            resolved[id(child)] = replace(child, payload=PyObjPayload(array))
         if is_edited_media(array):
             continue
         residency = await _reserve_source(array, owners)
         requests.append(ReservationRequest(residency, math.prod(array.shape) * 4))
     if requests:
         await reserve_image_conversion(requests)
+    if not resolved:
+        return value
+    # Keep codec bytes on the original envelope. Only this invocation reuses
+    # the admitted source; registry conversion still owns writable expansion.
+    return replace_value_leaves(value, lambda child: resolved.get(id(child), child))
 
 
 def _pixel_chunks(array: Any, limit: int = 65536) -> Iterator[Any]:
@@ -374,7 +382,9 @@ def prepare_media_output(
             wrapped = _wrap_media_children(obj, prepared, registry)
         elif isinstance(obj.payload, LatentInput):
             latent = obj.payload.obj
-            return resident_latent(latent, inputs) or registry.wrap(obj.type_id, latent)
+            return resident_latent(obj.type_id, latent, inputs) or registry.wrap(
+                obj.type_id, latent
+            )
         elif obj.type_id in (IMAGE_TYPE, MASK_TYPE):
             pixels = obj.resolve()
             if not hasattr(pixels, "shape"):
@@ -409,8 +419,8 @@ def prepare_media_output(
             prepare_media_output(item, element_type, spec, schema, inputs, registry)
             for item in cast("Sequence[object]", obj)
         ]
-    if type_id == LATENT_TYPE:
-        return resident_latent(obj, inputs) or obj
+    if type_id in ISOLATED_TENSOR_TYPES:
+        return resident_latent(type_id, obj, inputs) or obj
     result = apply_alpha_policy(obj, type_id, spec.alpha_policy)
     is_image = type_id == IMAGE_TYPE
     is_mask = type_id == MASK_TYPE

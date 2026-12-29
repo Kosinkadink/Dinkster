@@ -77,12 +77,10 @@ class ModelDownloads:
     ) -> tuple[str, ...]:
         enabled = self.mounts.project_context(project).mounts
         matches: set[str] = set()
-        for mount in self.mounts.table.ready_snapshot():
+        for mount in self.mounts.table.ready_snapshot(digest=digest):
             if kind is not None and mount.asset_kind != kind:
                 continue
             for ref in mount.refs:
-                if ref.digest != digest:
-                    continue
                 if mount.mount_id not in enabled:
                     matches.add(mount.mount_id)
                 else:

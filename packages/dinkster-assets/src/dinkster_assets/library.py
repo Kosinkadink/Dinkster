@@ -802,9 +802,13 @@ class LocalAssetLibrary:
                 continue
             self._publish_entry(path, relative, size, digest, record, stat.st_mtime)
 
-    def entries(self) -> tuple[AssetEntry, ...]:
+    def entries(self, *, digest: str | None = None) -> tuple[AssetEntry, ...]:
         self.refresh_writes()
         with self._lock:
+            if digest is not None:
+                return tuple(
+                    sorted(self._catalog.by_digest(digest), key=lambda entry: entry.virtual_path)
+                )
             return self._catalog.entries()
 
     def missing_entries(self) -> tuple[AssetEntry, ...]:

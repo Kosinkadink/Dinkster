@@ -1963,6 +1963,9 @@ def _own_fields(
                 on_edit=item.name == "on_edit",
                 owner=cast("str", getattr(row, "id", "")),
             )
+        elif inner is None or inner is UNSET or type(inner) is bool or type(inner) is str:
+            # Common field defaults cannot contain formulas. Subclasses can carry fields.
+            continue
         else:
             yield from _formulas_in(
                 inner,

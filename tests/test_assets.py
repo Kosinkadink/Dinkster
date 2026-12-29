@@ -138,6 +138,19 @@ def test_library_scan_catalog_and_resolve(tmp_path: Path) -> None:
     assert library.resolve(ref.digest) == root / "checkpoints" / "tiny.safetensors"
     assert library.resolve(digest_bytes(b"absent")) is None
 
+    (root / "checkpoints" / "copy.safetensors").write_bytes(b"tiny checkpoint bytes")
+    library.scan()
+    assert [entry.virtual_path for entry in library.entries(digest=ref.digest)] == [
+        "models/checkpoints/copy.safetensors",
+        "models/checkpoints/tiny.safetensors",
+    ]
+    (root / "checkpoints" / "tiny.safetensors").write_bytes(b"different bytes")
+    library.scan()
+    assert [entry.virtual_path for entry in library.entries(digest=ref.digest)] == [
+        "models/checkpoints/copy.safetensors"
+    ]
+    assert library.entries(digest=digest_bytes(b"absent")) == ()
+
 
 def test_indexed_resolver_serves_digests_without_hashing(tmp_path: Path) -> None:
     """The worker-side resolver: reads the scan's index, never hashes.
