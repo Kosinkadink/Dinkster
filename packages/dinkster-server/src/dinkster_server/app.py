@@ -5307,8 +5307,14 @@ def create_app(
     set_body_limits(app, {WORKFLOW_BODY_LIMIT.name: workflow_body_limit})
     install_routes(app, health_routes.routes)
     add_principal_routes(app, authenticator, permission_store)
+    if not runtime_offline and services is not None:
+        base = services.get("gatewayBase", "")
+        environment = services.get("environment", "")
+        if base and environment in {"qa", "production"}:
+            app[catalog_routes.ESTIMATE_SERVICES_KEY] = (base, environment)
     install_routes(app, catalog_routes.routes)
     install_routes(app, catalog_routes.choice_routes)
+    install_routes(app, catalog_routes.estimate_routes)
     install_routes(app, pack_routes.routes)
     if state.settings.features["templates"]["enabled"]:
         install_routes(app, catalog_routes.template_routes)

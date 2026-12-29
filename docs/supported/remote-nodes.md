@@ -21,12 +21,21 @@
 - The initial catalog provides `dinkster.remote.nanobanana.image` for image
   generation and editing and `dinkster.remote.seedance.video` for Seedance 2.5
   text-to-video and first-frame image-to-video.
+- `GET /api/nodes/estimate?nodeType=...&schemaVersion=1&resolution=...` reads
+  an advisory per-generation retail estimate for an installed remote node.
+  Each read checks the selected gateway environment and fetches current data
+  without forwarding credentials, prompts, assets or jobs. The response uses
+  `amountUc` as a decimal string (100,000,000 uc per dollar), or `null` with
+  `unavailableReason`; unavailable data never means free. Responses are
+  `no-store`. Rates stay outside node schemas, signatures and saved workflows.
+  Offline runtimes do not contact the gateway. Execution still requires its
+  independent authenticated quote and admission checks.
 - Engine serving resolves account, catalog, gateway and gateway-audience defaults
   from one production/QA service-address table. Production is the default for
   both release channels. `--services qa` or `DINKSTER_SERVICES=qa` selects QA for
   the process only; the flag takes precedence, and other values refuse startup.
   Service selection does not change project metadata. The startup log and
-  `/api/nodes` header report `services.name`, `services.identityBase`, and
+  `/api/nodes` header report `services.name`, `services.environment`, `services.identityBase`, and
   `services.gatewayBase`. `DINKSTER_REMOTE_PARTNER_MODE` and
   `DINKSTER_REMOTE_FAKE_OUTCOME` are process-local remote-pack inputs, forwarded
   only to that pack without saving them in project metadata. Explicit

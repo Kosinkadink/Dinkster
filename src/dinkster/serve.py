@@ -2849,6 +2849,7 @@ def _serve(
                 development_description=development_description,
                 services={
                     "name": services.name,
+                    "environment": services.environment,
                     "identityBase": services.identity_base,
                     "gatewayBase": services.gateway_base,
                 },

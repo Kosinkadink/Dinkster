@@ -2346,6 +2346,7 @@ def test_serve_reports_process_local_services(
             gateway = "http://127.0.0.1:9" if expected == "custom" else hosted.gateway_base
             assert services == {
                 "name": expected,
+                "environment": hosted.environment,
                 "identityBase": hosted.identity_base,
                 "gatewayBase": gateway,
             }
