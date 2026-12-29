@@ -5,6 +5,7 @@ import ast
 import hashlib
 import importlib
 import importlib.metadata
+import importlib.util
 import re
 import subprocess
 import tomllib
@@ -17,7 +18,6 @@ from packaging.utils import canonicalize_name
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REQUIREMENT_PATTERN = re.compile(r"dinkster-inference==([0-9]+\.[0-9]+\.[0-9]+(?:\.dev[0-9]+)?)")
-PROVIDERS = ("dinkster-aimdo", "comfy-kitchen")
 
 
 def provider_pins(requirements: list[str]) -> dict[str, str]:
@@ -25,20 +25,23 @@ def provider_pins(requirements: list[str]) -> dict[str, str]:
     for text in requirements:
         req = Requirement(text)
         name = canonicalize_name(req.name)
-        if name not in PROVIDERS:
+        if name not in {"comfy-aimdo", "dinkster-aimdo", "comfy-kitchen"}:
             continue
         # One unconditional engine requirement must cover every supported base.
         match = re.fullmatch(r"==([0-9]+\.[0-9]+\.[0-9]+)", str(req.specifier))
         if not match or req.marker or req.extras or name in pins:
             raise ValueError(f"expected one unconditional exact {name} requirement")
         pins[name] = match[1]
-    if pins.keys() != set(PROVIDERS):
-        raise ValueError("inference and engine must both require Kitchen and AIMDO")
+    if pins.keys() not in (
+        {"comfy-aimdo", "comfy-kitchen"},
+        {"dinkster-aimdo", "comfy-kitchen"},
+    ):
+        raise ValueError("inference and engine must both require Kitchen and exactly one AIMDO")
     return pins
 
 
 def verify_lock(root: Path, lock: dict) -> str:
-    project = tomllib.loads((root / "pyproject.toml").read_text())
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     expected = project["tool"]["dinkster"]["inference-sha256"]
     pins = provider_pins(project["project"]["dependencies"])
     requirement, pins["dinkster-inference"] = pinned_requirement(root)
@@ -53,7 +56,7 @@ def verify_lock(root: Path, lock: dict) -> str:
     return f"{requirement} --hash=sha256:{expected}"
 
 
-def select_wheel(root: Path, path: Path, sha256: str) -> None:
+def select_wheel(root: Path, path: Path, sha256: str, *, migrate_aimdo: bool = False) -> None:
     with path.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != sha256:
             raise ValueError("inference wheel digest mismatch")
@@ -78,8 +81,17 @@ def select_wheel(root: Path, path: Path, sha256: str) -> None:
         pinned_requirement(root)[0]: requirement,
         current["tool"]["dinkster"]["inference-sha256"]: sha256,
     }
+    if old.keys() != pins.keys():
+        if not migrate_aimdo or "comfy-aimdo" not in old or "dinkster-aimdo" not in pins:
+            raise ValueError(
+                "AIMDO provider changes require the explicit upstream-to-fork migration"
+            )
+        replacements[f"comfy-aimdo=={old['comfy-aimdo']}"] = (
+            f"dinkster-aimdo=={pins['dinkster-aimdo']}"
+        )
     for name, pin in pins.items():
-        replacements[f"{name}=={old[name]}"] = f"{name}=={pin}"
+        if name in old:
+            replacements[f"{name}=={old[name]}"] = f"{name}=={pin}"
     for before, after in replacements.items():
         if text.count(f'"{before}"') != 1:
             raise ValueError(f"expected a unique pin for {before}")
@@ -87,7 +99,7 @@ def select_wheel(root: Path, path: Path, sha256: str) -> None:
     try:
         project.write_bytes(text.encode())
         subprocess.run(["uv", "lock"], cwd=root, check=True)
-        verify_lock(root, tomllib.loads(lock.read_text()))
+        verify_lock(root, tomllib.loads(lock.read_text(encoding="utf-8")))
     except BaseException:
         project.write_bytes(original)
         lock.write_bytes(previous_lock)
@@ -96,7 +108,7 @@ def select_wheel(root: Path, path: Path, sha256: str) -> None:
 
 def pinned_requirement(repo_root: Path = REPO_ROOT) -> tuple[str, str]:
     root_project = repo_root / "pyproject.toml"
-    document = tomllib.loads(root_project.read_text())
+    document = tomllib.loads(root_project.read_text(encoding="utf-8"))
     extra = document.get("project", {}).get("optional-dependencies", {}).get("inference", [])
     if len(extra) != 1 or (match := REQUIREMENT_PATTERN.fullmatch(extra[0])) is None:
         raise RuntimeError(
@@ -109,7 +121,7 @@ def pinned_requirement(repo_root: Path = REPO_ROOT) -> tuple[str, str]:
         *repo_root.glob("packages/**/*pack.toml"),
     }
     for path in sorted(paths):
-        data = tomllib.loads(path.read_text())
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
         project = data.get("project", {})
         pack = data.get("pack", {})
         uv = data.get("tool", {}).get("uv", {})
@@ -140,7 +152,9 @@ def pinned_requirement(repo_root: Path = REPO_ROOT) -> tuple[str, str]:
 
 
 def _module_tree(package_root: Path, module: str) -> ast.Module:
-    return ast.parse(package_root.joinpath(*module.split(".")).with_suffix(".py").read_text())
+    return ast.parse(
+        package_root.joinpath(*module.split(".")).with_suffix(".py").read_text(encoding="utf-8")
+    )
 
 
 def _definition(
@@ -171,13 +185,19 @@ def verify_installed(pin: str) -> None:
             f"installed inference version {distribution.version!r} does not match pin {pin}"
         )
 
-    project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
+    project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     pins = provider_pins(distribution.requires or [])
     if pins != provider_pins(project["project"]["dependencies"]):
         raise RuntimeError("engine provider pins differ from the inference wheel")
     for name, version in pins.items():
         if importlib.metadata.version(name) != version:
             raise RuntimeError(f"installed {name} differs from the inference wheel")
+        if importlib.util.find_spec(name.replace("-", "_")) is None:
+            raise RuntimeError(f"installed {name} module is absent")
+    if "dinkster-aimdo" in pins:
+        control = importlib.import_module("dinkster_aimdo.control")
+        if not callable(getattr(control, "trim_pool", None)):
+            raise RuntimeError("installed dinkster-aimdo lacks the required trim_pool API")
     package_root = Path(distribution.locate_file("dinkster_inference"))
     verify_source_contracts(package_root)
 
@@ -187,15 +207,27 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--print-requirement", action="store_true")
     mode.add_argument("--select-wheel", nargs=2, metavar=("WHEEL", "SHA256"))
+    parser.add_argument(
+        "--migrate-aimdo",
+        action="store_true",
+        help="allow --select-wheel to replace the upstream AIMDO pin with the fork",
+    )
     args = parser.parse_args()
+    if args.migrate_aimdo and not args.select_wheel:
+        parser.error("--migrate-aimdo requires --select-wheel")
     if args.select_wheel:
-        select_wheel(REPO_ROOT, Path(args.select_wheel[0]), args.select_wheel[1])
+        select_wheel(
+            REPO_ROOT,
+            Path(args.select_wheel[0]),
+            args.select_wheel[1],
+            migrate_aimdo=args.migrate_aimdo,
+        )
         return 0
     requirement, pin = pinned_requirement()
     if args.print_requirement:
         print(requirement)
         return 0
-    verify_lock(REPO_ROOT, tomllib.loads((REPO_ROOT / "uv.lock").read_text()))
+    verify_lock(REPO_ROOT, tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8")))
     verify_installed(pin)
     print(f"verified installed dinkster-inference {pin}")
     return 0

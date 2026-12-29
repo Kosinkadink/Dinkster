@@ -5,6 +5,8 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - .github/workflows/windows-worker-pipes.yml
+      - .github/actions/prepare-contributor-generation/action.yml
+      - tools/verify_pinned_inference.py
       - packages/dinkster-workers/src/dinkster_workers/_windows_loop.py
       - packages/dinkster-workers/src/dinkster_workers/_pipe_stream.py
       - packages/dinkster-workers/src/dinkster_workers/_pipe_transport.py
