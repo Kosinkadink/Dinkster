@@ -1,0 +1,138 @@
+{
+  "base": {
+    "linux-amd": {
+      "id": "sha256:36d4d7fafef7d421fbed080ed4f6461e82c3af68dd926c50da7465ce9a153d15",
+      "locations": [
+        {
+          "path": "base/linux-amd/2026-12-01-py3.14.10-torch2.14.0-36d4d7fa/manifest.json",
+          "type": "mirror"
+        }
+      ]
+    },
+    "linux-cpu": {
+      "id": "sha256:e0ffc1560fce24fab06d8e4ff2de0ce6cdc7f7d5f16b618168fe254f2bf561a4",
+      "locations": [
+        {
+          "path": "base/linux-cpu/2026-12-01-py3.14.10-torch2.14.1-e0ffc156/manifest.json",
+          "type": "mirror"
+        }
+      ]
+    },
+    "linux-intel": {
+      "id": "sha256:beb9d782dcdcaa5c31b50b488258358cae3ec3c155cb3fba4c52e037b252156e",
+      "locations": [
+        {
+          "path": "base/linux-intel/2026-12-01-py3.14.10-torch2.14.1-beb9d782/manifest.json",
+          "type": "mirror"
+        }
+      ]
+    },
+    "linux-nvidia": {
+      "id": "sha256:843e409fde4c10667c5857a521bb1bd331c93af4a39679b0833f20caba166140",
+      "locations": [
+        {
+          "path": "base/linux-nvidia/2026-12-01-py3.14.10-torch2.14.1-cu132-843e409f/manifest.json",
+          "type": "mirror"
+        }
+      ]
+    },
+    "mac-arm64": {
+      "id": "sha256:5e26c61e97c54688b6e00e51a9b31e20b15adea30bf509591c6b1bf0802f13db",
+      "locations": [
+        {
+          "path": "base/mac-arm64/2026-12-01-py3.14.10-torch2.14.1-5e26c61e/manifest.json",
+          "type": "mirror"
+        }
+      ]
+    },
+    "win-amd": {
+      "id": "sha256:1a2aae9372747f8a5a7ebb259149a23aa7df8b2ff9d33830f67c2dac941f5aab",
+      "locations": [
+        {
+          "path": "base/win-amd/2026-12-01-py3.14.10-torch2.14.0-1a2aae93/manifest.json",
+          "type": "mirror"
+        }
+      ]
+    },
+    "win-cpu": {
+      "id": "sha256:864bf55038e4db11c33022cf3dae7fd1056e059cf9dec22d76a5083e50aef566",
+      "locations": [
+        {
+          "path": "base/win-cpu/2026-12-01-py3.14.10-torch2.14.1-864bf550/manifest.json",
+          "type": "mirror"
+        }
+      ]
+    },
+    "win-intel": {
+      "id": "sha256:1d9c36cc73eda1074065dfae35650ed48768cac74f73701da650f134ef3b8be4",
+      "locations": [
+        {
+          "path": "base/win-intel/2026-12-01-py3.14.10-torch2.14.1-1d9c36cc/manifest.json",
+          "type": "mirror"
+        }
+      ]
+    },
+    "win-nvidia": {
+      "id": "sha256:ffd12f61475c50daaa31b0eea7e58a7e4030fc25f6300916319406d3cb0e8931",
+      "locations": [
+        {
+          "path": "base/win-nvidia/2026-12-01-py3.14.10-torch2.14.1-cu132-ffd12f61/manifest.json",
+          "type": "mirror"
+        }
+      ]
+    },
+    "win-nvidia-cu126": {
+      "id": "sha256:bd366867016312c1a77addce35424ba2506cfbe52e66f3c020c5cf7df2f11dad",
+      "locations": [
+        {
+          "path": "base/win-nvidia-cu126/2026-12-01-py3.14.10-torch2.14.1-cu126-bd366867/manifest.json",
+          "type": "mirror"
+        }
+      ]
+    }
+  },
+  "componentCompatibility": {
+    "bases": {
+      "linux-amd": "sha256:36d4d7fafef7d421fbed080ed4f6461e82c3af68dd926c50da7465ce9a153d15",
+      "linux-cpu": "sha256:e0ffc1560fce24fab06d8e4ff2de0ce6cdc7f7d5f16b618168fe254f2bf561a4",
+      "linux-intel": "sha256:beb9d782dcdcaa5c31b50b488258358cae3ec3c155cb3fba4c52e037b252156e",
+      "linux-nvidia": "sha256:843e409fde4c10667c5857a521bb1bd331c93af4a39679b0833f20caba166140",
+      "mac-arm64": "sha256:5e26c61e97c54688b6e00e51a9b31e20b15adea30bf509591c6b1bf0802f13db",
+      "win-amd": "sha256:1a2aae9372747f8a5a7ebb259149a23aa7df8b2ff9d33830f67c2dac941f5aab",
+      "win-cpu": "sha256:864bf55038e4db11c33022cf3dae7fd1056e059cf9dec22d76a5083e50aef566",
+      "win-intel": "sha256:1d9c36cc73eda1074065dfae35650ed48768cac74f73701da650f134ef3b8be4",
+      "win-nvidia": "sha256:ffd12f61475c50daaa31b0eea7e58a7e4030fc25f6300916319406d3cb0e8931",
+      "win-nvidia-cu126": "sha256:bd366867016312c1a77addce35424ba2506cfbe52e66f3c020c5cf7df2f11dad"
+    },
+    "engineRelease": "sha256:8bcdc74db3dc5dc81d2cc078ce6ab6b7f0b1b1284c19dc6ff819906841de1c6a",
+    "engineVersions": ">=0.0.27,<=0.0.27",
+    "tools": "ba82b8b8baaebf56c57ba59a2caac356bbd1c3f4e307737289c9b3d620cffc2e",
+    "toolsVersions": ">=0.0.28,<=0.0.28"
+  },
+  "engine": {
+    "locations": [
+      {
+        "path": "engine/2026-12-28-0.0.27-8bcdc74d/release-manifest.json",
+        "type": "mirror"
+      },
+      {
+        "asset": "release-manifest.json",
+        "repository": "Kosinkadink/Dinkster",
+        "tag": "v0.0.27",
+        "type": "github"
+      }
+    ],
+    "release": "sha256:8bcdc74db3dc5dc81d2cc078ce6ab6b7f0b1b1284c19dc6ff819906841de1c6a",
+    "tag": "v0.0.27",
+    "version": "0.0.27"
+  },
+  "format": "dinkster.channel/1",
+  "minimumDesktopVersion": "0.2.9",
+  "signature": null,
+  "tools": {
+    "label": "2026-12-29-0.0.28-ba82b8b8",
+    "manifest": "https://releases.dinkster.org/tools/2026-12-29-0.0.28-ba82b8b8/tools-manifest.json",
+    "release": "https://releases.dinkster.org/tools/2026-12-29-0.0.28-ba82b8b8",
+    "sha256": "ba82b8b8baaebf56c57ba59a2caac356bbd1c3f4e307737289c9b3d620cffc2e"
+  }
+}

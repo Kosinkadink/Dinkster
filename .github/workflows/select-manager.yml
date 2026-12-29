@@ -1,0 +1,41 @@
+name: Select the verified Home manager on Stable
+on:
+  push:
+    branches: [select-manager-2984]
+permissions:
+  contents: read
+jobs:
+  select:
+    if: github.repository == 'Kosinkadink/Dinkster' && github.event.created && !github.event.deleted && github.run_attempt == '1' && github.ref == 'refs/heads/select-manager-2984'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: Kosinkadink/Dinkster-Environments
+          ref: 3e505bfcef03fa8b263ff92dd06a920ac028f6ed
+          path: .release/retention
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+        with:
+          version: '0.13.9'
+          python-version: '3.12.12'
+          enable-cache: false
+      - run: |
+          test "$(git log -1 --format=%P)" = 2a1824a80849bfd10443d5da1a62e1e8896f5825
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' .github/workflows/select-manager.yml approved-stable.json scripts/stable_switch.py)"
+          test "$(git -C .release/retention rev-parse HEAD)" = 3e505bfcef03fa8b263ff92dd06a920ac028f6ed
+          uv sync --locked --only-group release-publication
+          test "$(gh api repos/Kosinkadink/Dinkster/commits/refs/tags/v0.0.27 --jq .sha)" = da300c096d0eeb065a4783790a834be442f39e12
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: .venv/bin/python -IBu scripts/stable_switch.py
+        env:
+          DINKSTER_CHANNEL_SIGNING_KEY: ${{ secrets.DINKSTER_CHANNEL_SIGNING_KEY }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
