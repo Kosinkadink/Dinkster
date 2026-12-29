@@ -17,7 +17,6 @@ from packaging.utils import canonicalize_name
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REQUIREMENT_PATTERN = re.compile(r"dinkster-inference==([0-9]+\.[0-9]+\.[0-9]+(?:\.dev[0-9]+)?)")
-PROVIDERS = ("comfy-aimdo", "comfy-kitchen")
 
 
 def provider_pins(requirements: list[str]) -> dict[str, str]:
@@ -25,15 +24,18 @@ def provider_pins(requirements: list[str]) -> dict[str, str]:
     for text in requirements:
         req = Requirement(text)
         name = canonicalize_name(req.name)
-        if name not in PROVIDERS:
+        if name not in {"comfy-aimdo", "dinkster-aimdo", "comfy-kitchen"}:
             continue
         # One unconditional engine requirement must cover every supported base.
-        match = re.fullmatch(r"==([0-9]+\.[0-9]+\.[0-9]+)", str(req.specifier))
+        match = re.fullmatch(r"==([0-9]+\.[0-9]+\.[0-9]+(?:\.post[0-9]+)?)", str(req.specifier))
         if not match or req.marker or req.extras or name in pins:
             raise ValueError(f"expected one unconditional exact {name} requirement")
         pins[name] = match[1]
-    if pins.keys() != set(PROVIDERS):
-        raise ValueError("inference and engine must both require Kitchen and AIMDO")
+    if pins.keys() not in (
+        {"comfy-aimdo", "comfy-kitchen"},
+        {"dinkster-aimdo", "comfy-kitchen"},
+    ):
+        raise ValueError("inference and engine must both require Kitchen and exactly one AIMDO")
     return pins
 
 
@@ -53,7 +55,7 @@ def verify_lock(root: Path, lock: dict) -> str:
     return f"{requirement} --hash=sha256:{expected}"
 
 
-def select_wheel(root: Path, path: Path, sha256: str) -> None:
+def select_wheel(root: Path, path: Path, sha256: str, *, migrate_aimdo: bool = False) -> None:
     with path.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != sha256:
             raise ValueError("inference wheel digest mismatch")
@@ -78,8 +80,17 @@ def select_wheel(root: Path, path: Path, sha256: str) -> None:
         pinned_requirement(root)[0]: requirement,
         current["tool"]["dinkster"]["inference-sha256"]: sha256,
     }
+    if old.keys() != pins.keys():
+        if not migrate_aimdo or "comfy-aimdo" not in old or "dinkster-aimdo" not in pins:
+            raise ValueError(
+                "AIMDO provider changes require the explicit upstream-to-fork migration"
+            )
+        replacements[f"comfy-aimdo=={old['comfy-aimdo']}"] = (
+            f"dinkster-aimdo=={pins['dinkster-aimdo']}"
+        )
     for name, pin in pins.items():
-        replacements[f"{name}=={old[name]}"] = f"{name}=={pin}"
+        if name in old:
+            replacements[f"{name}=={old[name]}"] = f"{name}=={pin}"
     for before, after in replacements.items():
         if text.count(f'"{before}"') != 1:
             raise ValueError(f"expected a unique pin for {before}")
@@ -187,9 +198,21 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--print-requirement", action="store_true")
     mode.add_argument("--select-wheel", nargs=2, metavar=("WHEEL", "SHA256"))
+    parser.add_argument(
+        "--migrate-aimdo",
+        action="store_true",
+        help="allow --select-wheel to replace the upstream AIMDO pin with the fork",
+    )
     args = parser.parse_args()
+    if args.migrate_aimdo and not args.select_wheel:
+        parser.error("--migrate-aimdo requires --select-wheel")
     if args.select_wheel:
-        select_wheel(REPO_ROOT, Path(args.select_wheel[0]), args.select_wheel[1])
+        select_wheel(
+            REPO_ROOT,
+            Path(args.select_wheel[0]),
+            args.select_wheel[1],
+            migrate_aimdo=args.migrate_aimdo,
+        )
         return 0
     requirement, pin = pinned_requirement()
     if args.print_requirement:
