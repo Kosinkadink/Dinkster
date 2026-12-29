@@ -50,7 +50,6 @@ def settings(
         {
             "memory-budgets": {"ram": 1024},
             "memory-headroom": 256 * 1024**2,
-            "aimdo-policy": "auto",
             "dtype-policy": {
                 "diffusion": "auto",
                 "textEncoder": "auto",
@@ -67,7 +66,6 @@ def settings(
         {
             "memory-budgets": "config",
             "memory-headroom": "default",
-            "aimdo-policy": "default",
             "dtype-policy": "default",
             "fp8-matmul": "default",
             "worker-comfy-args": "default",
@@ -96,6 +94,7 @@ def test_helper_runtime_settings_preserve_extensions_and_bind_http_edits_to_a_vi
                 revision=0,
                 patch={
                     "future": {"keep": True},
+                    "aimdo-policy": "off",
                     "jobs": {"maxRunningJobs": 3, "future": "keep"},
                     "memory-budgets": {"ram": "4K"},
                     "logging": {
@@ -225,7 +224,7 @@ def test_helper_runtime_settings_preserve_extensions_and_bind_http_edits_to_a_vi
                 assert response.status == 200
                 active = await response.json()
                 assert active["settings"]["jobs"]["value"] == {"maxRunningJobs": 3}
-                assert active["settings"]["aimdo-policy"]["value"] == "auto"
+                assert "aimdo-policy" not in active["settings"]
                 assert active["settings"]["worker-comfy-args"]["value"] == []
                 assert active["features"]["resolver"]["enabled"] is True
                 response = await client.put("/api/settings/jobs", json={"maxRunningJobs": 6})
@@ -285,7 +284,7 @@ def test_settings_get_is_ungated_and_reports_mutability() -> None:
             body = await response.json()
             assert body["categories"]["granted"] == []
             assert body["settings"]["memory-headroom"]["mutability"] == "live"
-            assert body["settings"]["aimdo-policy"]["mutability"] == ("on-worker-restart")
+            assert "aimdo-policy" not in body["categories"]["available"]
             assert body["settings"]["fp8-matmul"] == {
                 "value": False,
                 "default": False,
@@ -297,6 +296,11 @@ def test_settings_get_is_ungated_and_reports_mutability() -> None:
             assert body["settings"]["worker-comfy-args"]["mutability"] == ("on-worker-restart")
             assert body["settings"]["worker-comfy-args"]["value"] == []
             assert body["settings"]["jobs"]["mutability"] == "live"
+            response = await client.put("/api/settings/aimdo-policy", json="off")
+            assert response.status == 400
+            assert (await response.json())["message"] == (
+                "unknown settings category: 'aimdo-policy'"
+            )
         finally:
             await client.close()
 
@@ -428,7 +432,6 @@ def test_settings_put_permission_validation_and_happy_path_matrix() -> None:
     categories = {
         "memory-budgets": ({"ram": "2K"}, {"ram": -1}),
         "memory-headroom": ("128M", -1),
-        "aimdo-policy": ("on", "sticky"),
         "dtype-policy": (
             {"diffusion": "bfloat16", "textEncoder": "float16", "vae": "float32"},
             {"diffusion": "bf16", "textEncoder": "float16", "vae": "float32"},
@@ -633,9 +636,9 @@ def test_settings_write_rbac_composes_with_operator_category_grants() -> None:
 
 
 def test_settings_without_library_root_visibly_reports_unpersisted() -> None:
-    runtime = settings(granted=frozenset({"aimdo-policy"}))
-    section = runtime.update("aimdo-policy", "off")
-    assert section["value"] == "off"
+    runtime = settings(granted=frozenset({"fp8-matmul"}))
+    section = runtime.update("fp8-matmul", True)
+    assert section["value"] is True
     assert section["persistence"] == {"available": False, "persisted": False}
 
 
