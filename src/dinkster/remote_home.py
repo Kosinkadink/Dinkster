@@ -75,6 +75,7 @@ def _owner(args: argparse.Namespace, account: AccountSession) -> None:
     ):
         raise AccountError("Open the dedicated Home installation first")
     if args.operation == "share-compute":
+        from dinkster_assets import is_digest
         from dinkster_supervisor.environment_stores import installation_name
 
         from .shared_compute import installation_pin
@@ -83,6 +84,8 @@ def _owner(args: argparse.Namespace, account: AccountSession) -> None:
             raise AccountError(
                 "Choose the enrolled --home, --team, --email and trusted --node types"
             )
+        if not all(is_digest(digest) for digest in args.model_digest):
+            raise AccountError("Choose an exact model digest")
         pin = installation_pin(
             root, enrollment, str(status["homeId"]), cast(int, status["selectionEpoch"])
         )
@@ -100,7 +103,8 @@ def _owner(args: argparse.Namespace, account: AccountSession) -> None:
             },
         )
         grant = str(UUID(str(result["id"])))
-        atomic_write(approval_dir / grant, json.dumps({"pin": pin, "nodes": args.node}), mode=0o600)
+        approval = {"pin": pin, "nodes": args.node, "models": args.model_digest}
+        atomic_write(approval_dir / grant, json.dumps(approval), mode=0o600)
         print(json.dumps(result))
         return
     if args.operation == "allow-project":
@@ -173,6 +177,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--revision", type=int)
     parser.add_argument(
         "--node", action="append", help="trusted offline node type; repeat as needed"
+    )
+    parser.add_argument(
+        "--model-digest",
+        action="append",
+        default=[],
+        help="allow this installed model; repeat as needed",
     )
     parser.add_argument(
         "--target", action="append", help="ordered target node ID; repeat as needed"

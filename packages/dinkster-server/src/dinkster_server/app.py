@@ -1147,7 +1147,10 @@ class WorkerInfo:
         default=None, compare=False, repr=False
     )
     """Ask the machine for a fresh account proof and the issuer whether it is active."""
-    bind: Callable[[ExecutionRuntime, Graph, Mapping[str, str]], ExecutionRuntime] | None = None
+    bind: (
+        Callable[[ExecutionRuntime, Graph, Mapping[str, str], Sequence[str]], ExecutionRuntime]
+        | None
+    ) = None
 
     def to_wire(self) -> dict[str, object]:
         return {
@@ -3558,13 +3561,22 @@ async def handle_submit(
             raise invalid_request(str(exc)) from exc
         graph = lowered.graph
         targets = list(lowered.targets)
+        if shared and (consented or hinted_sources or transfers):
+            raise invalid_request("Shared compute does not acquire or stage assets")
         # Facts and FILE_3D binding read source bytes, so admission must precede both.
         remote_inputs: dict[str, list[AssetNeed]] = {}
         try:
             referenced = graph_asset_names(graph, execution.schemas, allow_local=allow_local)
             if library is not None and any(name != "local" for name in placement.values()):
                 remote_inputs, direct_models = await asyncio.to_thread(
-                    worker_inputs, graph, execution.schemas, placement, library, scope, project
+                    worker_inputs,
+                    graph,
+                    execution.schemas,
+                    placement,
+                    library,
+                    scope,
+                    project,
+                    shared.name if shared else None,
                 )
                 if direct_models:
                     resolve_scope(principal, "assets:read", scope)
@@ -3615,7 +3627,7 @@ async def handle_submit(
                 execution = state.place_execution(
                     execution, dict.fromkeys(placement_nodes(graph), "local"), graph
                 )
-                execution = shared.bind(execution, graph, placement)
+                execution = shared.bind(execution, graph, placement, targets)
             except ValueError as exc:
                 raise invalid_request(str(exc)) from exc
             cache_enabled = False

@@ -209,6 +209,14 @@ those inputs. Identity temporarily holds the encrypted requests and replies;
 each must fit in 8 MiB including JSON and base64. The two machines need matching
 node interfaces. Files, models, credentials and paid services cannot be sent.
 
+To lend a model already indexed on this installation, approve both its loader
+and its consumer with `--node` and add `--model-digest blake3:...` for each
+exact file. Without a digest no model is approved. The workflow must select
+the same digest, not just a filename. A loader with one model input and one
+resident output runs alongside its consumer on the lending Home. The Home
+checks its default project's model folders, license permissions and actual
+file contents. Missing or changed files fail without download or staging.
+
 The teammate signs in on their own ordinary QA installation, opens their local
 project and picks the shared worker in the Run menu. Select one worker for all
 compute nodes. Save nodes write locally. The job, project and history stay on

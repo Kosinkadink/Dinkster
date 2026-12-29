@@ -37,6 +37,31 @@ MODEL_BYTES = b"pretend this is a 7 GB checkpoint" * 64
 MODEL_DIGEST = digest_bytes(MODEL_BYTES)
 
 
+def test_borrowed_model_requires_digest_and_never_stages_the_file(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from dinkster_graph import Graph, GraphNode
+    from dinkster_schema import AssetWidget, Input, NodeSchema, TypeExpr
+    from dinkster_server.worker_routes import worker_inputs
+    from dinkster_values import ASSET_TYPE
+
+    port = Input("file", TypeExpr.concrete(ASSET_TYPE), widget=AssetWidget(kind="model/upscaler"))
+    schemas = {"test.load": NodeSchema("test.load", body=(port,))}
+    selection = {"name": "tiny.bin", "digest": MODEL_DIGEST, "size": len(MODEL_BYTES)}
+    graph = Graph({"load": GraphNode("test.load", {"file": selection})})
+    library = ServerLibrary(AssetVault(tmp_path / "vault"), LibraryStore(tmp_path / "library"))
+    args = (graph, schemas, {"load": "studio"})
+    staged, direct = worker_inputs(*args, library, "local", "default")
+    assert not direct and staged["studio"][0].digest == MODEL_DIGEST
+    assert worker_inputs(*args, library, "local", "default", "studio") == ({}, {MODEL_DIGEST})
+    hidden = replace(library, hidden_model=lambda digest, _: digest == MODEL_DIGEST)
+    with pytest.raises(AssetError):
+        worker_inputs(*args, hidden, "local", "default", "studio")
+    by_name = Graph({"load": GraphNode("test.load", {"file": "tiny.bin"})})
+    with pytest.raises(AssetError):
+        worker_inputs(by_name, schemas, args[2], library, "local", "default", "studio")
+
+
 # --- vault: verifying, atomic, idempotent ------------------------------------
 
 

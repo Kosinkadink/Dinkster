@@ -14,6 +14,7 @@ from aiohttp import web
 from dinkster_library import LibraryClient, LibraryError
 from dinkster_server.app import STATE_KEY
 from dinkster_server.auth import Principal, load_authenticator
+from dinkster_server.library import LIBRARY_KEY
 from dinkster_store.http_endpoints import EndpointError
 from dinkster_store.primitives import atomic_write, read_text
 from dinkster_supervisor.environment_state import dinkster_home
@@ -117,7 +118,7 @@ class InstalledRuns:
         from .shared_compute import dispatch_compute
 
         relay.compute = lambda operation, message: dispatch_compute(
-            relay, home, app[STATE_KEY], operation, message
+            relay, home, app[STATE_KEY], operation, message, app.get(LIBRARY_KEY)
         )
         reader = DevelopmentWorkflow(relay, self.library) if acl is not None else None
         self.relay = relay

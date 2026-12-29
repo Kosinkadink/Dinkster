@@ -5,11 +5,11 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
 
-from dinkster_assets import AssetNeed, RemoteSource, is_digest
+from dinkster_assets import AssetError, AssetNeed, RemoteSource, is_digest
 from dinkster_engine.placement import resolve_placement_plan
 from dinkster_graph import Graph, GraphNode, resolve_hierarchical_placement
 from dinkster_graph.model import placement_nodes
-from dinkster_schema import NodeSchema
+from dinkster_schema import AssetWidget, NodeSchema
 
 from .preflight import graph_asset_names, graph_model_assets
 
@@ -67,8 +67,9 @@ def worker_inputs(
     library: ServerLibrary,
     scope: str,
     project: str,
+    shared: str | None = None,
 ) -> tuple[dict[str, list[AssetNeed]], set[str]]:
-    """Only catalogued, digest-exact models can bypass coordinator storage."""
+    """Borrowed workers use owner-approved digests, never staged inputs."""
     by_worker: dict[str, list[AssetNeed]] = {}
     local: set[str] = set()
     direct: set[str] = set()
@@ -81,22 +82,42 @@ def worker_inputs(
             single, schemas, allow_local=False if target and target != "local" else scope == "local"
         )
         models = graph_model_assets(single, schemas)
+        if shared and target == shared and node.node_type not in schemas:
+            raise AssetError("Unknown shared compute node")
+        if (
+            shared
+            and target == shared
+            and not models
+            and any(
+                isinstance(port.widget, AssetWidget) and port.widget.kind.startswith("model/")
+                for port in schemas[node.node_type].inputs
+            )
+        ):
+            raise AssetError("Choose a model by digest for shared compute")
         if not target or target == "local":
             local.update(inputs)
             local.update(models)
             continue
         for digest, name in inputs.items():
-            need = library.asset_need(digest)
-            if (
+            permitted = (
                 digest in models
-                and need
-                and need.kind == models[digest][1]
                 and (scope == "local" or library.store.has_asset_grant(scope, digest))
                 and not (library.hidden_model and library.hidden_model(digest, project))
                 and not (
                     library.disabled_model_locations
                     and library.disabled_model_locations(digest, project)
                 )
+            )
+            if target == shared:
+                if not permitted:
+                    raise AssetError("Shared compute requires an available exact model selection")
+                direct.add(digest)
+                continue
+            need = library.asset_need(digest)
+            if (
+                permitted
+                and need
+                and need.kind == models[digest][1]
                 and need.component_manifest is None
                 and any(isinstance(source, RemoteSource) for source in need.sources)
             ):
