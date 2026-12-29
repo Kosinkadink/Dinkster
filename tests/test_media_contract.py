@@ -775,6 +775,103 @@ def register_semantic_types(registry: TypeRegistry) -> None:
         )
 
 
+@pytest.mark.parametrize("type_id", ["IMAGE", "MASK"])
+@pytest.mark.parametrize("encoded", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
+def test_fp16_inputs_decode_once_per_invocation(type_id, encoded, nested):
+    import gc
+    import weakref
+
+    from dinkster_values import LATENT_TYPE, EncodedPayload, list_children, make_list_value
+
+    registry = TypeRegistry()
+    register_semantic_types(registry)
+    registry.register(
+        LATENT_TYPE,
+        encode=lambda obj: encode_image_array(cast(dict[str, Any], obj)["samples"]),
+        decode=lambda data: {"samples": decode_image_array(data)},
+    )
+    latent = {"samples": np.full((1, 4, 2, 3), 0.25, dtype=np.float32)}
+    shape = (1, 128, 256, 3) if type_id == "IMAGE" else (1, 128, 256)
+    pixels = np.full(shape, 0.375, dtype=np.float16)
+    source = registry.wrap(type_id, pixels)
+    data = encode_image_array(pixels)
+    decodes = []
+    decoded_refs = []
+
+    def decode(data):
+        array = decode_image_array(data)
+        decodes.append(cast(Any, array).nbytes)
+        decoded_refs.append(weakref.ref(array))
+        return array
+
+    if encoded:
+        source = replace(source, payload=EncodedPayload(type_id, data, decode))
+    original_payload = source.payload
+    value = make_list_value("*", (source, registry.wrap(LATENT_TYPE, latent))) if nested else source
+    input_type = TypeExpr.list_of(TypeExpr.wildcard()) if nested else TypeExpr.concrete(type_id)
+    governor = MemoryGovernor({"ram": pixels.nbytes * 3})
+    reservations = []
+
+    class Consumer(Node):
+        @classmethod
+        def define_schema(cls):
+            return NodeSchema(
+                node_type="test.decode-once",
+                body=(Input("pixels", input_type), Output("result", TypeExpr.concrete(CORE_INT))),
+                input_values=True,
+            )
+
+        @classmethod
+        def execute(cls, pixels, input_values):
+            if nested:
+                children = list_children(input_values["pixels"])
+                assert children is not None
+                assert children[0] is source
+                assert children[1].resolve() is pixels[1]
+                np.testing.assert_array_equal(pixels[1]["samples"], latent["samples"])
+                pixels[1]["samples"][...] = 0.75
+            else:
+                assert input_values["pixels"] is value
+            array = pixels[0] if nested else pixels
+            np.testing.assert_array_equal(array, np.full(shape, 0.375, dtype=np.float32))
+            assert array.dtype == np.float32
+            reservations.append(governor.reserved("ram"))
+            array[...] = 0.875
+            return cls.outputs(result=1)
+
+    async def scenario():
+        worker = InProcessWorker(
+            build_node_types((Consumer,)),
+            registry,
+            reservations=GovernorReservationService(governor),
+        )
+        for index in range(2):
+            result = await worker.invoke(
+                Invocation(
+                    f"decode-{index}",
+                    "consumer",
+                    "test.decode-once",
+                    {"pixels": value},
+                    elaborate(Consumer.define_schema(), {"pixels": None}),
+                    image_storage_float16=True,
+                )
+            )
+            assert result.error is None, result.error
+            assert result.outputs is not None
+            assert result.outputs["result"].resolve() == 1
+            assert governor.reserved("ram") == 0
+            assert source.payload is original_payload
+            gc.collect()
+            assert all(reference() is None for reference in decoded_refs)
+            assert len(decodes) == (index + 1 if encoded else 0), decodes
+        assert reservations == [pixels.nbytes * 3] * 2
+        np.testing.assert_array_equal(pixels, np.full(shape, 0.375, dtype=np.float16))
+        np.testing.assert_array_equal(latent["samples"], np.full((1, 4, 2, 3), 0.25))
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize("isolated", [False, True])
 def test_media_contract_through_ordinary_worker_boundaries(tmp_path, isolated):
     from pathlib import Path
