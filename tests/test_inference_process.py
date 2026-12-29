@@ -52,13 +52,10 @@ entry, forwarded, directory = sys.argv[1], json.loads(sys.argv[2]), Path(sys.arg
 names = ('bf16_unet', 'use_ck_attention', 'disable_xformers', 'disable_comfy_compiler',
          'disable_cuda_graphs', 'deterministic', 'force_non_blocking')
 manifest = directory / 'dinkster-pack.toml'
-manifest.write_text('[pack]\\nname="policy"\\n[pack.entry]\\nnodes="policy_pack:NODES"\\n')
+manifest.write_text('[pack]\\nname="policy"\\nrequires=["dinkster-inference"]\\n'
+                    '[pack.entry]\\nnodes="policy_pack:NODES"\\n')
 (directory / 'policy_pack.py').write_text('''
-import json, os, sys, torch
-assert torch.cuda.device_count() == 0 and not torch.cuda.is_available()
-from dinkster_inference_wire.process import initialize_inference_process
-initialize_inference_process()
-from dinkster_inference import cli_args, model_management
+import json, os, sys
 from dinkster_schema import Node, NodeSchema, Output, TypeExpr
 class Probe(Node):
     @classmethod
@@ -67,8 +64,14 @@ class Probe(Node):
                           body=(Output('value', TypeExpr.concrete('STRING')),))
     @classmethod
     def execute(cls):
+        ready = 'dinkster_inference.model_management' in sys.modules
+        from dinkster_inference_wire.process import initialize_inference_process
+        initialize_inference_process()
+        import torch
+        assert torch.cuda.device_count() == 0 and not torch.cuda.is_available()
+        from dinkster_inference import cli_args, model_management
         return cls.outputs(value=json.dumps(dict(vars(cli_args.args),
-            argv=sys.argv[1:], cpu_mode=model_management.cpu_mode(),
+            ready=ready, argv=sys.argv[1:], cpu_mode=model_management.cpu_mode(),
             standalone_reserve=model_management.EXTRA_RESERVED_VRAM,
             extra_reserved=model_management.extra_reserved_memory(),
             minimum_inference=model_management.minimum_inference_memory(),
@@ -108,6 +111,7 @@ async def run():
         assert observed['extra_reserved'] == observed['standalone_reserve'], observed
         assert observed['minimum_inference'] == observed['standalone_reserve'] + 0.8 * 1024**3
         if entry == 'host':
+            assert observed['ready'], observed
             assert observed['headroom'] == '536870912', observed
     finally:
         if group is not None:
