@@ -106,6 +106,7 @@ from dinkster_values import TypeRegistry, process_instance_token
 
 from .boundary import PROTOCOL_VERSION, BoundaryError, ValueCodec, read_frame, write_frame
 from .host import (
+    configure_comfy_args,
     load_choices,
     load_extension_contributions,
     load_pack,
@@ -879,7 +880,7 @@ def main() -> None:
     # arguments, exactly like the launched worker host does. This applies even
     # to the empty tuple, so no service argument can leak into ComfyUI's
     # import-time parser.
-    sys.argv[:] = [sys.argv[0], *args.comfy_args_json]
+    configure_comfy_args(args.comfy_args_json)
 
     async def serve() -> None:
         endpoint = os.environ.pop("DINKSTER_HOST_MEMORY_ENDPOINT", None)
