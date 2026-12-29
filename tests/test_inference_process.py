@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import importlib
+import json
+import os
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from types import ModuleType, SimpleNamespace
@@ -10,6 +13,61 @@ from typing import Any, cast
 
 import pytest
 from dinkster_inference_wire import process
+
+
+@pytest.mark.parametrize("entry", ["host", "service"])
+@pytest.mark.parametrize("forwarded", [[], ["--force-fp32", "--use-split-cross-attention"]])
+def test_worker_entry_parses_only_forwarded_inference_arguments(
+    entry: str, forwarded: list[str]
+) -> None:
+    pytest.importorskip("dinkster_inference")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import importlib, json, os, sys
+entry, forwarded = sys.argv[1], json.loads(sys.argv[2])
+module = importlib.import_module('dinkster_workers.' + entry)
+async def serve(*args, **kwargs):
+    import torch
+    assert torch.cuda.device_count() == 0 and not torch.cuda.is_available()
+    from dinkster_inference_wire.process import initialize_inference_process
+    initialize_inference_process()
+    from dinkster_inference.cli_args import args as policy
+    from dinkster_inference import model_management
+    assert model_management.cpu_mode()
+    assert policy.force_fp32 == bool(forwarded), vars(policy)
+    assert policy.use_split_cross_attention == bool(forwarded), vars(policy)
+    assert policy.reserve_vram is None, policy.reserve_vram
+    assert sys.argv[1:] == forwarded, sys.argv
+    if entry == 'host':
+        assert os.environ['DINKSTER_ACCELERATOR_HEADROOM_BYTES'] == '536870912'
+    print('forwarded policy applied', entry, forwarded)
+if entry == 'host':
+    module.serve = serve
+    sys.argv = ['worker', '--endpoint', 'unused', '--manifest', 'unused',
+                '--aimdo-arm', 'off', '--reserve-vram', '536870912']
+else:
+    module.run_service = serve
+    os.environ['DINKSTER_REMOTE_TOKEN'] = 'local-test-token'
+    sys.argv = ['service', '--listen', '127.0.0.1:12345', '--manifest', 'unused']
+sys.argv += ['--comfy-args-json', json.dumps(forwarded)]
+module.main()
+""",
+            entry,
+            json.dumps(forwarded),
+        ],
+        env={
+            **os.environ,
+            "CUDA_VISIBLE_DEVICES": "-1" if os.name == "nt" else "",
+            "DINKSTER_ACCELERATOR": "cpu",
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_worker_bootstraps_with_only_the_inference_allocator(
