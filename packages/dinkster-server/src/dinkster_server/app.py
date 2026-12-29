@@ -4373,7 +4373,10 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Stream
 
 
 async def handle_events(request: web.Request, *, query: EventsQuery) -> web.WebSocketResponse:
+    from .projects import retained_project
+
     state = request.app[STATE_KEY]
+    project = retained_project(request)
     client_id = query.client_id  # absent -> observe all clients
     ws = web.WebSocketResponse(
         heartbeat=30,
@@ -4389,7 +4392,11 @@ async def handle_events(request: web.Request, *, query: EventsQuery) -> web.WebS
         elif isinstance(event.get("clientId"), str) and isinstance(event.get("jobId"), str):
             job = state.queue.get(cast("str", event["clientId"]), cast("str", event["jobId"]))
         if job is not None:
-            return principal_for(request).allows_in(job.scope, "jobs:read")
+            return (project is None or job.project == project) and principal_for(request).allows_in(
+                job.scope, "jobs:read"
+            )
+        if project is not None:
+            return event.get("type") in {"schema_changed", "composition_complete"}
         return "jobRef" not in event and not ("clientId" in event and "jobId" in event)
 
     sub = state.hub.subscribe(client_id, event_filter=visible)

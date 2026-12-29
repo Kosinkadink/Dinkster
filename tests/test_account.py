@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 import pytest
-from aiohttp import ClientSession, WSServerHandshakeError, web
+from aiohttp import ClientSession, CookieJar, WSServerHandshakeError, web
 from aiohttp.test_utils import TestClient, TestServer
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -49,6 +49,7 @@ from dinkster.account import (
 )
 from dinkster.account_api import add_account_routes
 from dinkster.cli import main
+from dinkster.pack_install_api import add_pack_install_routes
 from dinkster.services import resolve_services
 from tests.async_scenarios import run_scenario
 from tests.project_routes import add_library_project_routes
@@ -1487,10 +1488,20 @@ def test_browser_account_native_flow_cancel_profile_and_local_logout(identity, t
 
 
 async def _browser_account_native_flow(identity, tmp_path):
+    from aiohttp.test_utils import make_mocked_request
+    from dinkster_store.machine_authority import (
+        MachineAuthority,
+        MachineCaller,
+        credential_verifier,
+        install_machine_receiver,
+    )
+
     legacy = bool(identity.get("scope"))
     services = resolve_services(identity_base=identity["base"], catalog_base=identity["base"])
     session = AccountSession(services, home=tmp_path)
     app = web.Application()
+    authority = MachineAuthority()
+    install_machine_receiver(app, authority.public_key)
     install_auth(app)
     add_account_routes(app, session)
 
@@ -1540,7 +1551,26 @@ async def _browser_account_native_flow(identity, tmp_path):
         assert fields["nonce"]
         duplicate = await client.post("/api/account/sign-in", json={})
         assert (await duplicate.json())["authorizationUrl"] == pending["authorizationUrl"]
-        cancelled = await client.delete("/api/account/sign-in")
+        cancel_path = "/api/account/sign-in"
+        cancel_headers = {
+            "Cookie": client.session.cookie_jar.filter_cookies(client.make_url("/"))
+            .output(header="", sep=";")
+            .strip()
+        }
+        cancel_headers.update(
+            authority.forward_context(
+                MachineCaller(
+                    True, time.time() + 30, target_person="account-id", target_project="film"
+                ),
+                "DELETE",
+                cancel_path,
+                credential_verifier(
+                    make_mocked_request("DELETE", cancel_path, headers=cancel_headers)
+                ),
+            )
+        )
+        cancelled = await client.delete(cancel_path, headers=cancel_headers)
+        assert cancelled.status == 200, await cancelled.text()
         assert (await cancelled.json())["signIn"] == {"state": "idle"}
         assert not session.state_path.exists()
         assert not session.token_path.exists()
@@ -1745,6 +1775,256 @@ async def _browser_account_native_flow(identity, tmp_path):
                     assert status["profile"] is None
                     assert (await (await client.get("/who")).json())["principal"] == "local"
                 await client.post("/api/account/sign-out", json={})
+
+
+@pytest.mark.parametrize("entry", ["home", "direct"])
+@pytest.mark.parametrize(
+    "invalidation",
+    [
+        "none",
+        "logout",
+        "logout-manager-down",
+        "rotation",
+        "expiry",
+        "replacement",
+        "missing",
+        "source-observed",
+    ],
+)
+def test_browser_pack_readback_survives_source_only_for_its_live_session(
+    identity, tmp_path, monkeypatch, entry, invalidation
+):
+    from dinkster_server import PathRedactor
+    from dinkster_shared_routes.pack_jobs import PackJobManager
+    from dinkster_store.machine_authority import SUPERVISOR_KEY_ENV, MachineAuthority
+    from dinkster_supervisor import EngineLink, create_supervisor_app
+    from dinkster_supervisor.environment_state import write_document
+    from dinkster_supervisor.home import Home, OpenTarget, create_home_app
+
+    authority = MachineAuthority()
+    monkeypatch.setenv(SUPERVISOR_KEY_ENV, authority.public_key)
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
+    manager_path = tmp_path / "manager.json"
+    session = AccountSession(
+        resolve_services(identity_base=identity["base"], catalog_base=identity["base"]),
+        home=tmp_path,
+    )
+
+    async def scenario():
+        release = asyncio.Event()
+
+        async def plan(root, *arguments):
+            # Keep the real retained job alive across loss of the engine.
+            await release.wait()
+            return {"status": "cancelled"}
+
+        monkeypatch.setattr("dinkster_supervisor.home_setup.environment_command", plan)
+        app = web.Application()
+        install_auth(app)
+        add_account_routes(app, session)
+        add_pack_install_routes(app, manager_path=manager_path, redactor=PathRedactor())
+        home = Home(installations=lambda: frozenset({tmp_path}))
+        home.target = OpenTarget(tmp_path, "main")
+        try:
+            async with TestServer(app) as engine:
+                link = EngineLink(state="ready", base_url=str(engine.make_url("")).rstrip("/"))
+                supervisor = create_supervisor_app(
+                    link, machine_authority=authority, pack_manager_path=manager_path
+                )
+                async with TestServer(supervisor) as managed:
+                    target = str(managed.make_url("")).rstrip("/")
+                    home.link.state, home.link.base_url = "ready", target
+
+                    def connection(root, name, *, entry_public_key=None, manager=None):
+                        if entry_public_key is not None:
+                            authority.bind_entry(entry_public_key)
+                        if manager is not None:
+                            assert isinstance(manager, PackJobManager)
+                            write_document(
+                                manager_path,
+                                {"url": manager.url, "authorization": manager.authorization},
+                            )
+                        return {"url": target, "instance": "test-instance"}
+
+                    monkeypatch.setattr(
+                        "dinkster_supervisor.home_pack_jobs.engine_connection", connection
+                    )
+                    await home.pack_jobs.bind(tmp_path, "main")
+
+                    async def unblock(app):
+                        release.set()
+
+                    home_app = create_home_app(home, frontend=None)
+                    home_app.on_shutdown.insert(0, unblock)
+                    async with TestClient(TestServer(home_app)) as home_client:
+                        base = (
+                            home_client.make_url("/") if entry == "home" else managed.make_url("/")
+                        )
+                        async with ClientSession(cookie_jar=CookieJar(unsafe=True)) as client:
+                            # A real cookie jar and public listener, not an injected principal.
+                            start = await client.post(base.joinpath("api/account/sign-in"), json={})
+                            assert start.status == 202, await start.text()
+                            fields = parse_qs(
+                                urlsplit((await start.json())["authorizationUrl"]).query
+                            )
+                            identity["challenge"] = fields["code_challenge"][0]
+                            callback = (
+                                fields["redirect_uri"][0]
+                                + "?"
+                                + urlencode(
+                                    {
+                                        "state": fields["state"][0],
+                                        "iss": identity["base"],
+                                        "code": "one-use-code",
+                                    }
+                                )
+                            )
+
+                            def finish():
+                                with urlopen(callback, timeout=5) as response:
+                                    assert response.status == 200
+
+                            await asyncio.to_thread(finish)
+                            async with asyncio.timeout(5):
+                                while True:
+                                    status = await (
+                                        await client.get(base.joinpath("api/account"))
+                                    ).json()
+                                    if status["signIn"]["state"] != "pending":
+                                        break
+                                    await asyncio.sleep(0.01)
+                            assert status["signedIn"] is True
+                            response = await client.post(
+                                base.joinpath("api/packs/install/prepare"),
+                                json={
+                                    "packs": [{"pack": "demo", "version": "1.0.0"}],
+                                    "project": PROJECT,
+                                    "revision": 1,
+                                    "scope": "every-project",
+                                },
+                            )
+                            assert response.status == 202, await response.text()
+                            body = {"preparation": (await response.json())["preparation"]}
+                            path = base.joinpath("api/packs/install/preparation/status")
+                            assert (await client.post(path, json=body)).status == 200
+                            cookie = client.cookie_jar.filter_cookies(base)[
+                                "dinkster_account"
+                            ].value
+                            state = session.state_path.read_text()
+                            if invalidation == "logout-manager-down":
+                                descriptor = manager_path.read_bytes()
+                                manager_path.unlink()
+                                try:
+                                    session.state_path.unlink()
+                                    response = await client.get(base.joinpath("api/account"))
+                                    assert response.status == 503
+                                    session.state_path.write_text(state)
+                                    async with ClientSession() as unrelated:
+                                        response = await unrelated.get(base.joinpath("api/account"))
+                                        assert response.status == 200
+                                        assert (await response.json())["signedIn"] is False
+                                    response = await client.post(
+                                        base.joinpath("api/account/sign-out"), json={}
+                                    )
+                                    assert response.status == 200, await response.text()
+                                    assert not session.state_path.exists()
+                                finally:
+                                    manager_path.write_bytes(descriptor)
+                            elif invalidation == "logout":
+                                response = await client.post(
+                                    base.joinpath("api/account/sign-out"), json={}
+                                )
+                                assert response.status == 200
+                            elif invalidation == "rotation":
+                                response = await client.post(
+                                    base.joinpath("api/account/sign-in"), json={}
+                                )
+                                assert response.status == 202
+                            elif invalidation == "missing":
+                                session.state_path.unlink()
+                            elif invalidation != "none":
+                                invalid = json.loads(state)
+                                if invalidation == "expiry":
+                                    invalid["expires_at"] = time.time() - 1
+                                else:
+                                    invalid["session_id"] = "new-native-session"
+                                session.state_path.write_text(json.dumps(invalid))
+                                if invalidation == "source-observed":
+                                    assert (
+                                        await client.get(base.joinpath("api/account"))
+                                    ).status == 200
+                                    session.state_path.write_text(state)
+                            # Neither public entry can use the original engine now.
+                            home.link.state = link.state = "stopped"
+                            await engine.close()
+                            client.cookie_jar.clear()
+                            headers = {"Cookie": f"dinkster_account={cookie}"}
+                            response = await client.post(path, json=body, headers=headers)
+                            assert response.status == (200 if invalidation == "none" else 403), (
+                                await response.text()
+                            )
+                            if invalidation != "none":
+                                assert (await response.json())["error"] == "account-session-ended"
+                                session.state_path.write_text(state)
+                                assert (
+                                    await client.post(path, json=body, headers=headers)
+                                ).status == 403
+                            else:
+                                assert (await response.json())["state"] == "preparing"
+                                other = (
+                                    managed.make_url("/")
+                                    if entry == "home"
+                                    else home_client.make_url("/")
+                                )
+                                response = await client.post(
+                                    other.joinpath("api/packs/install/preparation/status"),
+                                    json=body,
+                                    headers=headers,
+                                )
+                                assert response.status == 404
+                                response = await client.post(
+                                    path, json={**body, "root": str(tmp_path)}, headers=headers
+                                )
+                                assert response.status == 400
+                                for refused in (
+                                    {"Cookie": "dinkster_account=other"},
+                                    {**headers, "X-Dinkster-Actor-Kind": "agent"},
+                                    {**headers, "Forwarded": "for=203.0.113.1"},
+                                ):
+                                    assert (
+                                        await client.post(path, json=body, headers=refused)
+                                    ).status in {403, 404}
+                                authority.level = home.machine_authority.level = "locked"
+                                assert (
+                                    await client.post(path, json=body, headers=headers)
+                                ).status == 403
+                                authority.level = home.machine_authority.level = (
+                                    "this-computer-only"
+                                )
+                                response = await client.post(
+                                    base.joinpath("api/packs/install/preparation/cancel"),
+                                    json=body,
+                                    headers=headers,
+                                )
+                                assert response.status == 200, await response.text()
+                                assert (await response.json())["state"] == "cancelling"
+                                # Readback cannot turn into a new installation without the engine.
+                                assert (
+                                    await client.post(
+                                        base.joinpath("api/packs/install/apply"),
+                                        json={
+                                            **body,
+                                            "confirmation": "unused",
+                                            "scope": "every-project",
+                                        },
+                                        headers=headers,
+                                    )
+                                ).status == 503
+        finally:
+            release.set()
+            await home.close()
+
+    run_scenario(scenario())
 
 
 def test_cli_account_link_changes_only_the_named_library_project(

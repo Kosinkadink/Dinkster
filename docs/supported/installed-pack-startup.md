@@ -300,13 +300,68 @@
   or the inherited `DINKSTER_ALLOW_PACK_INSTALL=1` setting. Without opt-in the
   routes do not exist. Home must open the native managed installation to bind
   its private installation manager. Prepare requires exact pack versions, an
-  explicit project and its observed revision. It retains a review for 15 minutes.
+  explicit project, its observed revision and the chosen scope. It retains a review
+  for 15 minutes. For only this project, Home chooses a unique sibling of the source
+  installation under the same parent, retaining its wheel store and library. The
+  browser supplies no destination or new filesystem grant. Review and cancellation
+  do not create that sibling. A collision or unwritable parent refuses installation
+  without overwriting, redirecting or falling back to a shared install.
+  Review checks free space for retained inputs and a fresh installation, using
+  expanded archive sizes and cold-cache copy costs rather than compressed download
+  sizes or a fixed reserve. Apply rechecks available destination space under the
+  writer locks before consuming confirmation or creating the sibling. A refusal
+  leaves the reviewed source and project selection unchanged. An insufficient-space
+  refusal retains the same confirmation for retry within its original lifetime;
+  cancellation still invalidates it. Failures after admission remain single-use.
+  This admission is
+  not a disk reservation; concurrent writes can still cause a rolled-back failure.
   Apply requires that preparation, its single-use confirmation and the reviewed
   scope: every project on the installation, or only this project in a separate
-  absolute destination. Home runs the existing managed plan/apply transaction;
-  no terminal handoff or engine-owned installer is used. Status and cancellation
-  remain bound to the same installation and person across engine replacement.
-  Reconnect and refresh after application. Native/WSL bridge requests refuse.
+  installation at the retained destination. Home runs the existing managed
+  plan/apply transaction; no terminal handoff or engine-owned installer is used.
+  Status and cancellation remain bound to the same installation and person.
+  Home retains the job across engine replacement. The initiating public origin
+  can read or cancel that job while the source engine is absent, using only its
+  original local operator or locally initiated native browser session. This
+  memory-only continuation grants no general account session, preparation, apply
+  or engine start. It preserves the original credential binding and expiry;
+  rotation, logout, invalid native state and Locked refuse it. Other authenticators
+  still require the serving engine to establish current authority. Sign out is
+  unavailable while no account handler is reachable; it is never queued or
+  acknowledged as successful after clearing only a browser binding.
+  A separate installation is built stopped. An explicit reconnect request bound
+  to its completed preparation starts that exact sibling and returns a same-origin
+  target base path. Status polling never starts it; retrying reconnect adopts the
+  same target without another Apply. The target authenticates the initiating person
+  and identity issuer independently under its normal account and project rules.
+  Installation success grants no editing access and never substitutes an unsigned
+  operator for a signed-in person. When necessary, finish normal sign-in at that
+  target and resume without reinstalling. Its browser cookie stays scoped to the
+  target path, and opening it does not change Home's shared engine selection or
+  disconnect unrelated editors. Target sign-out or expiry ends its editing access.
+  Retained routes expose only the initiating project and the shared catalogs and
+  asset reads its editor needs under existing permissions. Records, history, jobs
+  and events stay project-specific; unrelated projects, private local bindings,
+  unrecorded inventory and machine-wide administration refuse through this path.
+  Run journals and result offers require live or durable initiating-project
+  provenance; a missing history record never grants access to a retired run.
+  The editor can cancel its own account sign-in and read immutable modules from
+  the active extension snapshot. Model presence and folder/resource reads keep
+  their existing permissions and project selection. Omitted project on folder
+  listings means the initiating project, not the default project; explicit other
+  projects refuse. Retained folder listings exclude pending machine settings and
+  cannot administer mounts. Opaque workflow uploads stage immutable bytes in the
+  authorized scope; saving a library record binds them to the initiating project.
+  Classified additions require that project explicitly. Generic node lookups,
+  node-function calls and pack HTTP routes have no project-safe dispatch contract
+  here and refuse, as do private trash, local-upload proof routes and broad
+  composition/diagnostic/settings reads.
+  Each retained target holds an independent server-owned Run selection. Its status
+  identifies the opened installation, and its authenticated environment supplies
+  the current Run destination. Project, identity and permission rechecks still
+  apply. Retiring that target invalidates its queued runs without retiring Home's
+  ordinary selection or another retained target.
+  Native/WSL bridge requests refuse.
   Remote, agent and delegated callers cannot use these routes. Authenticated
   loopback callers require a nondelegated human with settings-write authority.
   Home or the managed supervisor classifies the caller at the first public entry.

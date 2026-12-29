@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import secrets
 import tempfile
 from contextlib import ExitStack
@@ -75,6 +76,8 @@ def fork_configuration(source: Path, store: Path, destination: Path) -> dict[str
             raise EnvironmentError("fork destination overlaps retained environment or data")
     if destination.exists() or not destination.parent.is_dir():
         raise EnvironmentError("fork requires a new destination with an existing parent")
+    if not os.access(destination.parent, os.W_OK | os.X_OK):
+        raise EnvironmentError("fork destination parent is not writable")
     if select_store(destination, store) != store:
         raise EnvironmentError("fork must use the source wheel store")
     if any(Journal.read(path).incomplete for path in journal_paths(source)):

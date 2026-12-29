@@ -113,8 +113,13 @@ async def environment_command(root: Path, *arguments: str) -> dict[str, object]:
         and result.get("status") != "cancelled"
         and not (arguments[0] == "doctor" and result.get("status") == "drift")
     ):
+        reason = result.get("reason")
         raise SetupRefused(
-            str(result.get("errorCode") or f"{arguments[0]}-failed"),
+            "pack-space-refused"
+            if arguments[0] == "packs-apply"
+            and isinstance(reason, dict)
+            and cast("dict[str, object]", reason).get("code") == "pack-space-refused"
+            else str(result.get("errorCode") or f"{arguments[0]}-failed"),
             str(result.get("error") or "Installation operation failed."),
         )
     return result
@@ -458,7 +463,7 @@ class SetupJobs:
         *,
         project: str,
         revision: int,
-        destination: Path | None = None,
+        scope: str,
     ) -> dict[str, object]:
         if not root.is_absolute() or self._installations is None:
             raise SetupRefused("unknown-installation", "Choose a registered installation.")
@@ -471,11 +476,14 @@ class SetupJobs:
             raise ValueError(
                 "Pack installation requires selections and an observed project revision."
             )
-        if destination is not None and not destination.is_absolute():
-            raise SetupRefused("invalid-root", "Choose an absolute installation folder.")
+        if scope not in {"every-project", "only-project"}:
+            raise ValueError("Choose the project scope.")
         for identity in tuple(self._pack_reviews):
             retained, plan = self._pack_reviews[identity]
-            if cast("float", plan.get("expiresAt", float("inf"))) <= time.time():
+            if (
+                plan["operation"] != "packs-running"
+                and cast("float", plan.get("expiresAt", float("inf"))) <= time.time()
+            ):
                 del self._pack_reviews[identity]
                 retained.cleanup()
         if len(self._pack_reviews) >= 16:
@@ -483,6 +491,7 @@ class SetupJobs:
         directory = dinkster_home() / "pack-reviews"
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         identity = uuid4().hex
+        destination = root.with_name(f"dinkster-{identity}") if scope == "only-project" else None
         retained = tempfile.TemporaryDirectory(prefix="review-", dir=directory)
         plan: dict[str, object] = {
             "id": identity,
@@ -492,7 +501,7 @@ class SetupJobs:
             "project": project,
             "revision": revision,
             "inputs": str(Path(retained.name) / "inputs"),
-            "scope": "only-project" if destination is not None else "every-project",
+            "scope": scope,
             **({"destination": str(destination)} if destination is not None else {}),
         }
         self._pack_reviews[identity] = retained, plan
@@ -667,7 +676,10 @@ class SetupJobs:
                         identity
                         for identity, previous_job in self._jobs.items()
                         if identity != job_id
-                        and previous_job.get("planId") not in self._pack_reviews
+                        and (
+                            previous_job["operation"] != "packs-plan"
+                            or previous_job.get("planId") not in self._pack_reviews
+                        )
                     ),
                     None,
                 )
@@ -682,8 +694,9 @@ class SetupJobs:
                 )
             self._running_plan = facts
             if operation == "packs-apply":
-                # Accept exactly once before scheduling the job, including on failure.
-                facts.update(operation="packs-running", expiresAt=float("inf"))
+                # Exclude concurrent applies until the locked transaction decides admission.
+                facts["operation"] = "packs-running"
+                job["planId"] = plan_id
             self._cancelled_roots.pop(Path(cast("str", facts["root"])), None)
             self._task = asyncio.create_task(
                 self._run(job, facts, self._progress, previous_identity)
@@ -989,7 +1002,15 @@ class SetupJobs:
             }
         finally:
             try:
-                if operation == "packs-apply" or (
+                error = outcome.get("error")
+                if (
+                    operation == "packs-apply"
+                    and isinstance(error, dict)
+                    and cast("dict[str, object]", error).get("code") == "pack-space-refused"
+                ):
+                    # Only this transaction refusal guarantees no consumption or allocation.
+                    plan["operation"] = "packs-apply"
+                elif operation == "packs-apply" or (
                     operation == "packs-plan" and outcome["state"] != "completed"
                 ):
                     self._pack_reviews.pop(cast("str", plan["id"]))[0].cleanup()
@@ -1068,7 +1089,7 @@ class SetupJobs:
                     self._progress.with_name(self._progress.name + ".cancel").touch()
                 if job["state"] == "running":
                     job["state"] = "cancelling"
-            elif job["operation"] == "packs-plan" and job["state"] == "completed":
+            elif job["operation"] in {"packs-plan", "packs-apply"} and "planId" in job:
                 review = self._pack_reviews.get(cast("str", job["planId"]))
                 if review is not None and review[1]["operation"] == "packs-apply":
                     del self._pack_reviews[cast("str", job["planId"])]

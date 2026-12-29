@@ -8,12 +8,13 @@ import json
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from aiohttp import web
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 from dinkster_api.v1 import (
     ActiveExtension,
     ExtensionSnapshot,
@@ -25,6 +26,12 @@ from dinkster_assets import AssetVault, LibraryStore
 from dinkster_server import Principal, ServerLibrary, StaticBearerAuthenticator, create_app
 from dinkster_server.auth import install_auth
 from dinkster_server.pack_surfaces import install_pack_surfaces
+from dinkster_store.machine_authority import (
+    MachineAuthority,
+    MachineCaller,
+    credential_verifier,
+    install_machine_receiver,
+)
 from dinkster_workers import diagnose, load_manifest
 from dinkster_workers.catalog import read_catalog, worker_declarations
 
@@ -76,6 +83,7 @@ def test_catalog_residency_ignores_host_codecs_but_checks_declared_types() -> No
 
 
 def test_catalog_snapshot_and_module_do_not_activate_worker(preview_manifest: Path) -> None:
+    authority = MachineAuthority()
     env = {"PYTHONPATH": str(preview_manifest.parent / "src")}
     report = diagnose(preview_manifest, environment=env)
     assert report.ok, report
@@ -102,12 +110,27 @@ def test_catalog_snapshot_and_module_do_not_activate_worker(preview_manifest: Pa
                 node_packs=composition.node_packs,
                 pack_route_dispatch=composer.call_pack_route,
                 frontend_module_read=composer.read_frontend_module,
+                authenticator=StaticBearerAuthenticator(
+                    {
+                        "owner": Principal(
+                            "owner",
+                            {
+                                "local": frozenset(
+                                    {"nodes:read", "jobs:read", "jobs:submit", "assets:read"}
+                                )
+                            },
+                        )
+                    }
+                ),
                 library=ServerLibrary(
                     AssetVault(preview_manifest.parent.parent / "vault"),
                     LibraryStore(preview_manifest.parent.parent / "library.sqlite"),
                 ),
             )
-            async with TestClient(TestServer(app)) as client:
+            install_machine_receiver(app, authority.public_key)
+            async with TestClient(
+                TestServer(app), headers={"Authorization": "Bearer owner"}
+            ) as client:
                 nodes = await (await client.get("/api/nodes")).json()
                 raw = await (await client.get("/api/extensions/snapshot")).read()
                 assert (
@@ -123,6 +146,24 @@ def test_catalog_snapshot_and_module_do_not_activate_worker(preview_manifest: Pa
                 assert "immutable" in response.headers["Cache-Control"]
                 assert response.headers["X-Content-Type-Options"] == "nosniff"
                 assert (await client.head(module["moduleUrl"])).status == 200
+                for path, expected in (
+                    (module["moduleUrl"], 200),
+                    (PROOF_ROUTE, 403),
+                    ("/api/composition", 403),
+                ):
+                    credentials = {"Authorization": "Bearer owner"}
+                    forwarded = authority.forward_context(
+                        MachineCaller(
+                            True, time.time() + 30, target_person="owner", target_project="film"
+                        ),
+                        "GET",
+                        path,
+                        credential_verifier(make_mocked_request("GET", path, headers=credentials)),
+                    )
+                    response = await client.get(path, headers=forwarded)
+                    assert response.status == expected, await response.text()
+                    if expected == 200:
+                        assert await response.read() == code
                 assert worker.cold and not worker.alive
                 assert not (set(sys.modules) - prior_imports) & {
                     "torch",

@@ -17,6 +17,7 @@ from dinkster_library import AsyncLibraryClient, LibraryClient, LibraryError
 from dinkster_shared_routes.projects import PROJECT_CALL_KEY
 from dinkster_shared_routes.projects import routes as project_routes
 from dinkster_store.http_endpoints import EndpointError, install_routes
+from dinkster_store.machine_authority import CALLER_KEY
 from dinkster_store.run_selection import selection_current
 
 PROJECTS_KEY: web.AppKey[AsyncLibraryClient] = web.AppKey("library_helper", AsyncLibraryClient)
@@ -146,9 +147,24 @@ def guard_run(
     return recheck
 
 
+def retained_project(request: web.Request) -> str | None:
+    """The deny-only project boundary carried by a retained installation route."""
+    caller = request.get(CALLER_KEY)
+    return (
+        caller.target_project or ""
+        if caller is not None and caller.target_person is not None
+        else None
+    )
+
+
 async def validate_project(
     request: web.Request, project: object, *, expected: object = None
 ) -> str | None:
+    target = retained_project(request)
+    if target is not None and project != target:
+        raise EndpointError(
+            403, "target-project-unavailable", "Use the initiating project on this target."
+        )
     # The process and its queue keep the same managed identity for their lifetime.
     if expected is not None:
         active = request.app.get(ACTIVE_ENVIRONMENT_KEY)
@@ -171,6 +187,41 @@ async def validate_project(
         if error.code == "invalid":
             raise web.HTTPBadRequest(text=str(error)) from error
         raise web.HTTPServiceUnavailable(text=str(error)) from error
+
+
+async def validate_run_project(request: web.Request, scope: str, identifier: str) -> None:
+    target = retained_project(request)
+    if target is None:
+        return
+    from .app import STATE_KEY
+    from .history import HISTORY_KEY
+
+    job = request.app[STATE_KEY].queue.job_for_run(identifier)
+    if job is not None:
+        if job.scope == scope and job.project == target:
+            return
+    else:
+        history = request.app.get(HISTORY_KEY)
+        if (
+            history is not None
+            and await asyncio.to_thread(history.get, scope, identifier, project=target) is not None
+        ):
+            return
+    raise EndpointError(404, "unknown-run", "No such project run.")
+
+
+async def validate_record_project(request: web.Request, scope: str, identifier: str) -> None:
+    if retained_project(request) is None:
+        return
+    client = request.app[PROJECTS_KEY]
+    result = await client.call("records.get", scope=scope, id=identifier)
+    record = cast("dict[str, object] | None", result["record"])
+    if record is None:
+        raise EndpointError(404, "missing", "No such project record.")
+    project = record.get("project", "default")
+    if record["mediaType"] == "application/x-dinkster-workflow+json":
+        project = (await client.call("workflows.get", scope=scope, id=identifier))["project"]
+    await validate_project(request, project)
 
 
 async def workflow_project(
@@ -255,6 +306,8 @@ async def project_needs(request: web.Request, identifier: str) -> dict[str, obje
     from .library import LIBRARY_KEY, require_asset_read
     from .workflow_facts import workflow_facts
 
+    if retained_project(request) is not None:
+        await validate_project(request, identifier)
     selected = await request.app[PROJECTS_KEY].call(
         "projects.needs", id=identifier, includeWorkflows=True
     )
@@ -334,6 +387,9 @@ async def call_project(
 
     client = request.app[PROJECTS_KEY]
     identifier = cast(str, arguments.get("id"))
+    caller = request.get(CALLER_KEY)
+    if caller is not None and caller.target_person is not None:
+        await validate_project(request, arguments.get("project", identifier))
     if operation == "projects.needs":
         return await project_needs(request, identifier)
     if operation == "projects.removal":

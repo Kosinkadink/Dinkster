@@ -2967,7 +2967,7 @@ def test_run_cannot_write_an_unrelated_project_with_the_same_id(
             assert (await client.post("/api/jobs", json=payload)).status == 409
             headers = {"X-Dinkster-Home": "home", "X-Dinkster-Selection": "7"}
             route = "/api/project-runs"
-            with hold_selection("home", 7):
+            with hold_selection("home", 7, independent=True):
                 facts = await (await client.get("/api/environment", headers=headers)).json()
                 destination = facts["runDestination"]
                 valid = payload | {"expectedProjectUid": film["uid"], "destination": destination}
@@ -2986,6 +2986,15 @@ def test_run_cannot_write_an_unrelated_project_with_the_same_id(
                 assert (await client.get("/api/jobs/client/collision")).status == 404
                 assert (await client.post("/api/queue/pause")).status == 200
                 assert (await client.post(route, json=valid, headers=headers)).status == 202
+            ordinary = await (
+                await client.get(
+                    "/api/environment",
+                    headers={"X-Dinkster-Home": "ordinary", "X-Dinkster-Selection": "3"},
+                )
+            ).json()
+            assert ordinary["runDestination"]["homeId"] == "ordinary"
+            retired = await (await client.get("/api/environment", headers=headers)).json()
+            assert "runDestination" not in retired
             assert (await client.post("/api/queue/resume")).status == 200
             async with asyncio.timeout(5):
                 while True:
@@ -2997,7 +3006,8 @@ def test_run_cannot_write_an_unrelated_project_with_the_same_id(
             assert job["nodeStates"] == {}
             assert (await (await client.get("/api/projects/film")).json())["project"] == film
 
-    run_scenario(scenario())
+    with hold_selection("ordinary", 3):
+        run_scenario(scenario())
 
 
 @pytest.mark.parametrize("change", ["cancel", "delete", "environment"])

@@ -967,7 +967,7 @@ def test_media_upload_repeated_cancellation_waits_for_spool_write_before_cleanup
         async def iter_chunked(self, _size: int) -> AsyncIterator[bytes]:
             yield _png()
 
-    class Request:
+    class Request(dict[object, object]):
         def __init__(self, library: ServerLibrary) -> None:
             self.app = {LIBRARY_KEY: library}
             self.content_length = len(_png())
@@ -977,7 +977,7 @@ def test_media_upload_repeated_cancellation_waits_for_spool_write_before_cleanup
             )
             self.headers = {"Content-Type": "image/png"}
 
-        def __getitem__(self, key: web.RequestKey[Principal]) -> Principal:
+        def __getitem__(self, key: object) -> Principal:
             assert key is PRINCIPAL_KEY
             return LOCAL_PRINCIPAL
 
@@ -3281,7 +3281,7 @@ def test_default_image_bound_rejects_oversized_content_length_before_reading(
             raise AssertionError("the body must not be read past the length precheck")
             yield b""  # pragma: no cover - makes this an async generator
 
-    class OversizedRequest:
+    class OversizedRequest(dict[object, object]):
         def __init__(self, library: ServerLibrary) -> None:
             self.app = {LIBRARY_KEY: library}
             self.content_length = 256 * 1024 * 1024 + 1
@@ -3291,7 +3291,7 @@ def test_default_image_bound_rejects_oversized_content_length_before_reading(
             )
             self.headers = {"Content-Type": "image/png"}
 
-        def __getitem__(self, key: web.RequestKey[Principal]) -> Principal:
+        def __getitem__(self, key: object) -> Principal:
             assert key is PRINCIPAL_KEY
             return LOCAL_PRINCIPAL
 
@@ -3328,7 +3328,7 @@ def test_media_ingest_interruption_and_store_failure_are_atomic(tmp_path: Path) 
             yield _png()[:10]
             raise web.RequestPayloadError("malformed body at /private/host/path")
 
-    class BrokenRequest:
+    class BrokenRequest(dict[object, object]):
         def __init__(
             self,
             library: ServerLibrary,
@@ -3343,7 +3343,7 @@ def test_media_ingest_interruption_and_store_failure_are_atomic(tmp_path: Path) 
             )
             self.headers = {"Content-Type": "image/png"}
 
-        def __getitem__(self, key: web.RequestKey[Principal]) -> Principal:
+        def __getitem__(self, key: object) -> Principal:
             assert key is PRINCIPAL_KEY
             return LOCAL_PRINCIPAL
 

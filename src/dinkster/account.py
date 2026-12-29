@@ -28,6 +28,7 @@ from uuid import UUID
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from dinkster_library import LibraryClient, LibraryError
+from dinkster_store.account_session import native_session_expiry
 from dinkster_store.primitives import read_bytes, read_text, replace_file
 
 from .services import Services, resolve_services
@@ -628,18 +629,14 @@ class AccountSession:
 
     def matches_session(self, session_id: str) -> bool:
         """Check revocation without refreshing credentials or contacting identity."""
+        return self.session_expiry(session_id) is not None
+
+    def session_expiry(self, session_id: str) -> float | None:
+        """Read the current native lifetime without extending it."""
         try:
-            state = self._read()
-            expiry = state.get("expires_at")
-            return (
-                state.get("session_id") == session_id
-                and isinstance(expiry, (int, float))
-                and not isinstance(expiry, bool)
-                and math.isfinite(expiry)
-                and expiry > time.time()
-            )
+            return native_session_expiry(self._read(), session_id)
         except AccountError:
-            return False
+            return None
 
     def status(self) -> dict[str, object]:
         with hold_lock(self.lock_path, timeout=20):
