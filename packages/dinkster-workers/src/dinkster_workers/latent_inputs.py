@@ -7,8 +7,16 @@ from copy import deepcopy
 from dataclasses import fields, is_dataclass, replace
 from typing import Any, cast
 
-from dinkster_values import LATENT_TYPE, Value, iter_value_tree, replace_value_leaves
+from dinkster_values import (
+    LATENT_TYPE,
+    WAN_CAMERA_EMBEDDING_TYPE,
+    Value,
+    iter_value_tree,
+    replace_value_leaves,
+)
 from dinkster_values.model import PyObjPayload
+
+ISOLATED_TENSOR_TYPES = (LATENT_TYPE, WAN_CAMERA_EMBEDDING_TYPE)
 
 
 class LatentInput(PyObjPayload):
@@ -46,7 +54,7 @@ def _private(obj: object, memo: dict[int, Any]) -> object:
 
 def isolate_latents(value: Value) -> Value:
     def isolate(leaf: Value) -> Value:
-        if leaf.type_id != LATENT_TYPE or not isinstance(leaf.payload, PyObjPayload):
+        if leaf.type_id not in ISOLATED_TENSOR_TYPES or not isinstance(leaf.payload, PyObjPayload):
             return leaf
         return replace(leaf, payload=LatentInput(_private(leaf.payload.obj, {})))
 
@@ -81,10 +89,10 @@ def _unchanged(a: object, b: Any) -> bool:
     )
 
 
-def resident_latent(obj: object, inputs: Mapping[str, Value]) -> Value | None:
+def resident_latent(type_id: str, obj: object, inputs: Mapping[str, Value]) -> Value | None:
     for root in inputs.values():
         for leaf in iter_value_tree(root):
-            if leaf.type_id == LATENT_TYPE and isinstance(leaf.payload, PyObjPayload):
+            if leaf.type_id == type_id and isinstance(leaf.payload, PyObjPayload):
                 if _unchanged(obj, leaf.payload.obj):
                     return leaf
     return None

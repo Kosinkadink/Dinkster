@@ -13,7 +13,6 @@ from dinkster_memory import ReservationRequest
 from dinkster_schema import NodeSchema, Output
 from dinkster_values import (
     IMAGE_TYPE,
-    LATENT_TYPE,
     MASK_TYPE,
     RecordPayload,
     TypeRegistry,
@@ -39,7 +38,7 @@ from dinkster_values.image_edits import is_edited_media
 from dinkster_values.model import PyObjPayload
 from dinkster_values.storage import storage_dtype
 
-from .latent_inputs import LatentInput, resident_latent
+from .latent_inputs import ISOLATED_TENSOR_TYPES, LatentInput, resident_latent
 from .reservations import reserve_image_conversion
 
 
@@ -374,7 +373,9 @@ def prepare_media_output(
             wrapped = _wrap_media_children(obj, prepared, registry)
         elif isinstance(obj.payload, LatentInput):
             latent = obj.payload.obj
-            return resident_latent(latent, inputs) or registry.wrap(obj.type_id, latent)
+            return resident_latent(obj.type_id, latent, inputs) or registry.wrap(
+                obj.type_id, latent
+            )
         elif obj.type_id in (IMAGE_TYPE, MASK_TYPE):
             pixels = obj.resolve()
             if not hasattr(pixels, "shape"):
@@ -409,8 +410,8 @@ def prepare_media_output(
             prepare_media_output(item, element_type, spec, schema, inputs, registry)
             for item in cast("Sequence[object]", obj)
         ]
-    if type_id == LATENT_TYPE:
-        return resident_latent(obj, inputs) or obj
+    if type_id in ISOLATED_TENSOR_TYPES:
+        return resident_latent(type_id, obj, inputs) or obj
     result = apply_alpha_policy(obj, type_id, spec.alpha_policy)
     is_image = type_id == IMAGE_TYPE
     is_mask = type_id == MASK_TYPE
