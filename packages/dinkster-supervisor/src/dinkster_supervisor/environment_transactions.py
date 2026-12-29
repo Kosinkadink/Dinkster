@@ -250,6 +250,7 @@ def activate(root: Path, path: Path, *, revalidate: Callable[[], None]) -> None:
                     cast("int", binding["targetPort"]),
                     tuple(cast("list[str]", binding["gpus"])),
                     activation_journal=path,
+                    replacing_generation=journal.previous,
                     sandbox_packs=binding.get("sandboxPacks") is True,
                 )
                 journal = Journal.read(path)
@@ -314,6 +315,7 @@ def recover_activation(root: Path, path: Path) -> None:
                 cast("str", binding["name"]),
                 cast("int", binding["port"]),
                 tuple(cast("list[str]", binding["gpus"])),
+                replacing_generation=journal.previous,
                 sandbox_packs=binding.get("sandboxPacks") is True,
             )
     target_root = root / "builds" / str(journal.target)
