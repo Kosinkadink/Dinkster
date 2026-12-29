@@ -12,6 +12,7 @@ from contextlib import contextmanager, nullcontext
 from functools import wraps
 from typing import Any, cast
 
+from dinkster_memory import DEFAULT_INFERENCE_RESERVE_BYTES
 from dinkster_schema import Node
 
 _initialization_lock = threading.Lock()
@@ -79,6 +80,20 @@ def _managed_weight_placement() -> Generator[None]:
             yield
 
 
+def _extra_reserved_memory() -> int | float:
+    """Read the live physical base, excluding working and other jobs' reserves."""
+    base = os.environ.get("DINKSTER_ACCELERATOR_HEADROOM_BYTES")
+    if base is not None:
+        return int(base)
+    management = importlib.import_module("dinkster_inference.model_management")
+    return cast("int | float", management.EXTRA_RESERVED_VRAM)
+
+
+def _minimum_inference_memory() -> int | float:
+    management = importlib.import_module("dinkster_inference.model_management")
+    return DEFAULT_INFERENCE_RESERVE_BYTES + cast("int | float", management.extra_reserved_memory())
+
+
 def initialize_inference_process() -> None:
     """Select device policy before the runtime's first device probe.
 
@@ -108,6 +123,8 @@ def initialize_inference_process() -> None:
         cast("Any", management).managed_weight_placement = _managed_weight_placement
         if cli_args.args.cpu or not management.is_nvidia():
             return
+        cast("Any", management).extra_reserved_memory = _extra_reserved_memory
+        cast("Any", management).minimum_inference_memory = _minimum_inference_memory
         memory = cast("Any", importlib.import_module("dinkster_inference.memory_management"))
         if memory.aimdo_enabled:
             return
