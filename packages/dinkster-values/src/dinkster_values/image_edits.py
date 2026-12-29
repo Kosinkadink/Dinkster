@@ -1512,6 +1512,7 @@ class MediaWindowReader:
             raise ValueError(f"max_window_bytes must be between 1 and {MEDIA_MAX_WINDOW_BYTES}")
         self._max_window_bytes = max_window_bytes
         self._closed = False
+        self._borrowed: Any = None
         self._npy_handle_cm: Any = None
         self._npy_handle: Any = None
         self._npy_source: ArrayPixelSource | None = None
@@ -1611,6 +1612,7 @@ class MediaWindowReader:
         if self._closed:
             return
         self._closed = True
+        self._borrowed = None
         self._close_npy()
         self._video_state.pop("container", None)
         handle_cm = self._video_state.pop("handle_cm", None)
@@ -1771,6 +1773,13 @@ class MediaWindowReader:
 
     def read(self, start: int, count: int, *, normalize: bool = True) -> Any:
         """Read output frames ``[start, start + count)`` as a fresh writable numpy array."""
+        return self._read(start, count, normalize=normalize, borrow=False)
+
+    def borrow(self, start: int, count: int) -> Any:
+        """Read native pixels valid only until the next borrow on this reader."""
+        return self._read(start, count, normalize=False, borrow=True)
+
+    def _read(self, start: int, count: int, *, normalize: bool, borrow: bool) -> Any:
         if self._closed:
             raise ValueError("MediaWindowReader is closed")
         if type(start) is not int or start < 0:
@@ -1823,9 +1832,14 @@ class MediaWindowReader:
             and not value.source.fortran_order
             and out_dtype == _numpy_dtype(value.storage_dtype)
         ):
-            # Native contiguous windows already have final order and dtype. Fill the
-            # caller-owned result directly, without stacking or staging it again.
-            result = np.empty(out_shape, dtype=out_dtype)
+            # Native windows have fixed geometry and dtype. Refill the same pages
+            # only when the consumer has released the previous window.
+            if borrow:
+                if self._borrowed is None or len(self._borrowed) < count:
+                    self._borrowed = np.empty(out_shape, dtype=out_dtype)
+                result = self._borrowed[:count]
+            else:
+                result = np.empty(out_shape, dtype=out_dtype)
             self._read_source_frames(list(range(start, start + count)), out=result)
             return copy_media_semantics(value, result)
 

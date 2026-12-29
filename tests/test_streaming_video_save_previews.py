@@ -369,6 +369,28 @@ def test_large_source_resize_streams_and_previews_selected_frame(file_backed: bo
             np.testing.assert_array_equal(np.asarray(preview), expected[index])
 
 
+def test_array_windows_preserve_retained_pixels_and_short_save_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_video_runtime import runtime
+
+    vault = AssetVault(tmp_path / "vault")
+    monkeypatch.setenv("DINKSTER_ASSET_VAULT", str(vault.root))
+    rgb = _asymmetric_rgb_frames(7, 128, 128)
+    pixels = rgb.astype(np.float32) / 255
+    images = edited_image_from_array(pixels)
+    monkeypatch.setattr(runtime, "MEDIA_DEFAULT_WINDOW_BYTES", 3 * images.max_stage_frame_bytes)
+    video = bind_video_value(
+        assemble_video(images, fps=24, bit_depth="8", color_space="sRGB"), vault
+    )
+
+    retained = [frame for _, frame in iter_video_pixels(video)]
+    np.testing.assert_array_equal(np.stack(retained), pixels)
+    output = io.BytesIO()
+    save_video_stream(video, output, container="mkv", codec="ffv1")
+    np.testing.assert_array_equal(_decode_mkv_frames(output.getvalue()), rgb)
+
+
 def test_array_backed_recipe_streams_through_same_video_sink(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

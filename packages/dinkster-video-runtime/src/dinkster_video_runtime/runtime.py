@@ -856,6 +856,7 @@ def _video_frames(
     *,
     transform_pixels: bool = True,
     seek_time: Fraction | None = None,
+    borrow_windows: bool = False,
 ) -> Generator[tuple[Fraction, Any]]:
 
     offset = Fraction(0)
@@ -933,7 +934,11 @@ def _video_frames(
                         for chunk_start in range(first_index, stop_index, chunk_size):
                             check_media_work()
                             count = min(chunk_size, stop_index - chunk_start)
-                            chunk = reader.read(chunk_start, count, normalize=False)
+                            chunk = (
+                                reader.borrow(chunk_start, count)
+                                if borrow_windows
+                                else reader.read(chunk_start, count, normalize=False)
+                            )
                             for local_idx in range(count):
                                 index = chunk_start + local_idx
                                 t = Fraction(index) / rate
@@ -2641,7 +2646,9 @@ def save_video_stream(
                         for t, frame in _video_frames(plan, transform_pixels=False)
                     )
                     if spatial_converter is not None
-                    else _video_frames(plan)
+                    # Encoding consumes one picture before advancing. Inspection
+                    # can lend the source pixels directly to a retained PyAV frame.
+                    else _video_frames(plan, borrow_windows=inspection_video_threads.get() is None)
                 )
             )
             if ping_pong or loop_count:
