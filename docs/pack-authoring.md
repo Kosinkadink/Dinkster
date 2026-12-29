@@ -49,8 +49,14 @@ receives `requested_outputs={"node_id": ["output_id"]}`. Selection keys must
 be target node ids; each selection contains unique declared output ids.
 Region output bindings request only their corresponding body outputs, with
 state and loop conditions retained for iteration. A cached result is reusable only when it
-contains every output the new invocation needs. Otherwise the node executes
-again with the union of the old and new demand, retaining the fuller result.
+contains every output the new invocation needs. On a partial miss an ordinary
+idempotent node executes for the current demand. The cache retains compatible,
+still-valid outputs alongside the fresh ones. For example, requesting only FPS
+after images does not ask the node to make images again. The cache never
+combines results carrying warnings: an estimated count and measured images
+may disagree, so a mixed request needs a single invocation. Output nodes,
+non-idempotent nodes, graph expanders and saved artifacts require a single
+coherent result and can be asked for the union of old and new demand.
 The value of an output that is made must not depend on which other
 outputs were requested, so complete cached results can serve smaller requests.
 
