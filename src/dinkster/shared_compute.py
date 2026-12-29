@@ -543,7 +543,9 @@ async def shared_workers(account: AccountSession, engine: Engine) -> tuple[Worke
         if not account.matches_session(session):
             return ()
         workers: list[WorkerInfo] = []
-        schemas = engine.pin_execution().schemas or {}
+        runtime = engine.pin_execution()
+        schemas = runtime.schemas or {}
+        residents = _resident_types(runtime, engine.registry)
         sinks = tuple(kind for kind, schema in schemas.items() if _local_output(schema))
         for row in cast("list[dict[str, Any]]", directory.get("workers", [])):
             grant = UUID(row["share"])
@@ -558,7 +560,20 @@ async def shared_workers(account: AccountSession, engine: Engine) -> tuple[Worke
                 engine.registry,
                 tuple(row["compute"]),
             )
-            workers.append(WorkerInfo(name, "connected", worker.nodes + sinks, bind=worker.bind))
+            loaders = tuple(
+                kind
+                for kind in worker.nodes
+                if kind in schemas and _loader_kind(schemas[kind], residents)
+            )
+            workers.append(
+                WorkerInfo(
+                    name,
+                    "connected",
+                    worker.nodes + sinks,
+                    bind=worker.bind,
+                    borrowed_model_loaders=loaders,
+                )
+            )
         return tuple(workers)
     except (ValueError, OSError, TypeError, KeyError):
         return ()
