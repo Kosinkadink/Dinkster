@@ -162,6 +162,10 @@ READ_EXCEPTIONS = {
         1,
         "Wheel metadata comes from digest-verified local wheels in place or private downloads",
     ),
+    (WORKERS + "pack_wheel.py", "installed_pack_manifests", "distribution.read_text"): (
+        1,
+        "Distribution metadata uses importlib's reader, including non-path distributions",
+    ),
     (WORKERS + "sandbox.py", "_read_sysctl", "pathlib.Path().read_text"): (
         1,
         "Kernel sysctl files are never replaced by Dinkster",
