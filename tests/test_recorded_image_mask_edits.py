@@ -441,6 +441,62 @@ def test_mask_contract_soft_vs_categorical_and_polarity() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("compact", (False, True))
+@pytest.mark.parametrize("sharded", (False, True))
+def test_vault_windows_preserve_native_pixels_and_own_their_storage(
+    tmp_path: Path, compact: bool, sharded: bool
+) -> None:
+    from dinkster_values.image_codec import media_semantics
+
+    vault = AssetVault(tmp_path / "vault")
+    pixels = (
+        _asymmetric_uint8_image(batch=5, channels=4)
+        if compact
+        else _asymmetric_image(batch=5, channels=4)
+    )
+    parts = (pixels[:3], pixels[3:]) if sharded else (pixels,)
+    sources = tuple(
+        publish_array_source(
+            ArrayPixelSource.from_array(part, is_mask=False, own=True),
+            resolver=vault,
+            vault=vault,
+        )
+        for part in parts
+    )
+    source = (
+        ArrayPixelSource(
+            shape=pixels.shape,
+            storage_dtype=sources[0].storage_dtype,
+            dtype=sources[0].dtype,
+            shards=sources,
+        )
+        if sharded
+        else sources[0]
+    )
+    semantics = {
+        "alpha": "premultiplied",
+        "color": {"primaries": 9, "transfer": 16, "range": 1},
+        "preserve_precision": True,
+    }
+    value = EditedImage(source=source, semantics=semantics)
+    with open_media_window(value, max_window_bytes=3 * pixels[0].size * 4) as reader:
+        for normalize in (False, True):
+            expected = pixels.astype(np.float32) / 255 if normalize and compact else pixels
+            held = reader.read(2, 3, normalize=normalize)
+            np.testing.assert_array_equal(held, expected[2:])
+            assert held.dtype == expected.dtype
+            assert held.flags.writeable and held.flags.c_contiguous
+            assert media_semantics(held) == semantics
+            overlapping = reader.read(1, 3, normalize=normalize)
+            overlapping[:] = 0
+            np.testing.assert_array_equal(held, expected[2:])
+            held[:] = 0
+            np.testing.assert_array_equal(reader.read(2, 3, normalize=normalize), expected[2:])
+        retained = reader.read(4, 1, normalize=False)
+    np.testing.assert_array_equal(retained, pixels[4:])
+    retained[:] = 0
+
+
 def test_metadata_never_opens_asset_and_png_reads_only_requested_frame(tmp_path: Path) -> None:
     vault = AssetVault(tmp_path / "vault")
     pixels = _asymmetric_uint8_image(batch=8, height=16, width=20, channels=3)
