@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import json
 import math
+import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
@@ -394,12 +395,15 @@ class BorrowedWorker:
     async def invoke(
         self, invocation: Invocation, on_event: OnInvocationEvent | None = None
     ) -> InvocationResult:
+        # UUIDv7 on Python 3.12: replace the timestamp and version, keeping
+        # UUIDv4's random tail and RFC variant. All retries use this same key.
+        call = UUID(f"{time.time_ns() // 1_000_000:012x}7{uuid4().hex[13:]}")
         request = partial(
             self.account.compute_request,
             self.session,
             self.enrollment,
             share=self.share,
-            call=uuid4(),
+            call=call,
         )
         try:
             schema = invocation.effective_schema

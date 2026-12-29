@@ -213,6 +213,12 @@ those inputs. Identity temporarily holds the encrypted requests and replies;
 each must fit in 8 MiB including JSON and base64. The two machines need matching
 node interfaces. Files, models, credentials and paid services cannot be sent.
 
+Keep the borrower's clock within one minute of Identity. A compute call uses
+a timestamped UUIDv7 and can start only within that window. Its reply remains
+available for up to five minutes. Identity clears payloads on acknowledgment
+or expiry and keeps the key for two more minutes before cleanup. Saved workflow
+submission keys remain durable.
+
 To lend a model already indexed on this installation, approve both its loader
 and its consumer with `--node` and add `--model-digest blake3:...` for each
 exact file. Without a digest no model is approved. The workflow must select
