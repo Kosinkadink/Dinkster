@@ -45,6 +45,10 @@ delete reservations. Each file is one JSON object:
   instructions in the release notes. The flag stays in the approval; the signed
   offer uses the existing minimum version field. Ordinary updates require a
   lower minimum. Neither mode resets the channel counter or predecessor.
+  Every later RC must keep its minimum at or above the last reviewed manual RC
+  baseline, even after intervening automatic updates. Run `python -m
+  scripts.desktop_handoff check-rc` before reserving a counter. CI and the
+  protected signer both check the RC history. Stable is independent.
 - `prepare`: the approved Desktop handoff pin with `workflow`
   (`.github/workflows/publish-desktop.yml`), `workflowCommit` (Desktop main SHA),
   `runId`, `runAttempt`, `jobId` (numeric `sign` job), `artifactId`,

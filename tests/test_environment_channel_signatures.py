@@ -450,7 +450,17 @@ def test_desktop_transfer_and_last_issuance(tmp_path, monkeypatch, capsys, chann
     previous = json.loads(summary.read_text().split("```json\n")[1].split("```")[0])
     second = ledger / "2.json"
     candidate = "desktop-v1.2.4" + ("-rc.1" if channel == "rc" else "")
-    second.write_bytes(_canonical({**policy, "previous": previous, "release": 2, "tag": candidate}))
+    second.write_bytes(
+        _canonical(
+            {
+                **policy,
+                "previous": previous,
+                "release": 2,
+                "tag": candidate,
+                "manualBaseline": False,
+            }
+        )
+    )
     with pytest.raises(ValueError, match="dispatch"):
         handoff.approval(tmp_path, channel, handoff.sha256(first))
     next_policy = handoff.approval(tmp_path, channel, handoff.sha256(second))
@@ -464,3 +474,25 @@ def test_desktop_transfer_and_last_issuance(tmp_path, monkeypatch, capsys, chann
     next_policy["previous"]["sha256"][f"desktop-{channel}-linux-x64.json"] = "0" * 64
     with pytest.raises(ValueError, match="mixed"):
         handoff.previous_release(next_policy, tmp_path)
+
+
+def test_rc_approval_preserves_manual_floor_across_automatic_updates(tmp_path):
+    ledger = tmp_path / "rc"
+    ledger.mkdir()
+    previous = dict(tag=handoff.BASELINES["rc"], release=0)
+    for release in range(1, 6):
+        version = f"0.2.10-rc.{release}"
+        identity = dict(tag=f"desktop-v{version}", release=release, sourceCommit="a" * 40)
+        policy = dict(**identity, channel="rc", previous=previous, minimumDesktop="0.2.9")
+        if release == 3:
+            policy.update(manualBaseline=True, minimumDesktop=version)
+        path = ledger / f"{release}.json"
+        if release > 3:
+            policy["minimumDesktop"] = "0.2.10-rc.2"
+            path.write_bytes(_canonical(policy))
+            with pytest.raises(ValueError, match="manual RC baseline"):
+                handoff.approval(tmp_path, "rc", handoff.sha256(path))
+            policy["minimumDesktop"] = "0.2.10-rc.3"
+        path.write_bytes(_canonical(policy))
+        assert handoff.approval(tmp_path, "rc", handoff.sha256(path)) == policy
+        previous = identity
