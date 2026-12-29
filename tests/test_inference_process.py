@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
 
@@ -16,9 +17,25 @@ from dinkster_inference_wire import process
 
 
 @pytest.mark.parametrize("entry", ["host", "service"])
-@pytest.mark.parametrize("forwarded", [[], ["--force-fp32", "--use-split-cross-attention"]])
+@pytest.mark.parametrize(
+    "forwarded",
+    [
+        [],
+        [
+            "--bf16-unet",
+            "--use-ck-attention",
+            "--disable-xformers",
+            "--disable-comfy-compiler",
+            "--disable-cuda-graphs",
+            "--deterministic",
+            "--force-non-blocking",
+            "--async-offload",
+            "2",
+        ],
+    ],
+)
 def test_worker_entry_parses_only_forwarded_inference_arguments(
-    entry: str, forwarded: list[str]
+    tmp_path: Path, entry: str, forwarded: list[str]
 ) -> None:
     pytest.importorskip("dinkster_inference")
     result = subprocess.run(
@@ -26,37 +43,82 @@ def test_worker_entry_parses_only_forwarded_inference_arguments(
             sys.executable,
             "-c",
             """
-import importlib, json, os, sys
-entry, forwarded = sys.argv[1], json.loads(sys.argv[2])
-module = importlib.import_module('dinkster_workers.' + entry)
-async def serve(*args, **kwargs):
-    import torch
-    assert torch.cuda.device_count() == 0 and not torch.cuda.is_available()
-    from dinkster_inference_wire.process import initialize_inference_process
-    initialize_inference_process()
-    from dinkster_inference.cli_args import args as policy
-    from dinkster_inference import model_management
-    assert model_management.cpu_mode()
-    assert policy.force_fp32 == bool(forwarded), vars(policy)
-    assert policy.use_split_cross_attention == bool(forwarded), vars(policy)
-    assert policy.reserve_vram is None, policy.reserve_vram
-    assert sys.argv[1:] == forwarded, sys.argv
-    if entry == 'host':
-        assert os.environ['DINKSTER_ACCELERATOR_HEADROOM_BYTES'] == '536870912'
-    print('forwarded policy applied', entry, forwarded)
-if entry == 'host':
-    module.serve = serve
-    sys.argv = ['worker', '--endpoint', 'unused', '--manifest', 'unused',
-                '--aimdo-arm', 'off', '--reserve-vram', '536870912']
-else:
-    module.run_service = serve
-    os.environ['DINKSTER_REMOTE_TOKEN'] = 'local-test-token'
-    sys.argv = ['service', '--listen', '127.0.0.1:12345', '--manifest', 'unused']
-sys.argv += ['--comfy-args-json', json.dumps(forwarded)]
-module.main()
+import asyncio, json, os, sys
+from pathlib import Path
+from dinkster_protocol import Invocation
+from dinkster_values import TypeRegistry, register_core_types
+from dinkster_workers import GroupIsolatedWorker, RemoteWorker
+from dinkster_workers.service import READY_LINE_PREFIX
+entry, forwarded, directory = sys.argv[1], json.loads(sys.argv[2]), Path(sys.argv[3])
+names = ('bf16_unet', 'use_ck_attention', 'disable_xformers', 'disable_comfy_compiler',
+         'disable_cuda_graphs', 'deterministic', 'force_non_blocking')
+manifest = directory / 'dinkster-pack.toml'
+manifest.write_text('[pack]\\nname="policy"\\n[pack.entry]\\nnodes="policy_pack:NODES"\\n')
+(directory / 'policy_pack.py').write_text('''
+import json, os, sys, torch
+assert torch.cuda.device_count() == 0 and not torch.cuda.is_available()
+from dinkster_inference_wire.process import initialize_inference_process
+initialize_inference_process()
+from dinkster_inference import cli_args, model_management
+from dinkster_schema import Node, NodeSchema, Output, TypeExpr
+class Probe(Node):
+    @classmethod
+    def define_schema(cls):
+        return NodeSchema(node_type='policy.probe',
+                          body=(Output('value', TypeExpr.concrete('STRING')),))
+    @classmethod
+    def execute(cls):
+        return cls.outputs(value=json.dumps(dict(vars(cli_args.args),
+            argv=sys.argv[1:], cpu_mode=model_management.cpu_mode(),
+            headroom=os.environ.get('DINKSTER_ACCELERATOR_HEADROOM_BYTES')), default=list))
+NODES = (Probe,)
+''')
+async def run():
+    registry = TypeRegistry()
+    register_core_types(registry)
+    group = service = worker = None
+    try:
+        if entry == 'host':
+            group = GroupIsolatedWorker('shared', (manifest,), registry, aimdo_arm='off',
+                reserve_vram=536870912, comfy_args=tuple(forwarded),
+                extra_env={'PYTHONPATH': os.environ.get('PYTHONPATH', '')})
+            await group.start()
+            worker = group.members['policy']
+        else:
+            service = await asyncio.create_subprocess_exec(sys.executable, '-m',
+                'dinkster_workers.service', '--listen', '127.0.0.1:0', '--manifest', str(manifest),
+                '--comfy-args-json', json.dumps(forwarded), stdout=asyncio.subprocess.PIPE,
+                env=dict(os.environ, DINKSTER_REMOTE_TOKEN='local-test-token'))
+            line = (await asyncio.wait_for(service.stdout.readline(), 30)).decode()
+            assert line.startswith(READY_LINE_PREFIX), line
+            _, host, port = line[len(READY_LINE_PREFIX):].strip().split(':')
+            worker = RemoteWorker(host, int(port), 'local-test-token', registry, name='policy')
+            await worker.start()
+        result = await worker.invoke(Invocation('probe', 'probe', 'policy.probe', {},
+                                               worker.schemas['policy.probe']))
+        assert result.error is None, result.error
+        observed = json.loads(result.outputs['value'].resolve())
+        actual = {name: observed[name] for name in names}
+        assert actual == dict.fromkeys(names, bool(forwarded)), observed
+        assert observed['async_offload'] == (2 if forwarded else None), observed
+        assert observed['reserve_vram'] is None, observed
+        assert observed['argv'] == forwarded and observed['cpu_mode'], observed
+        if entry == 'host':
+            assert observed['headroom'] == '536870912', observed
+        print('real worker policy', entry, observed)
+    finally:
+        if group is not None:
+            await group.close()
+        elif worker is not None:
+            await worker.close()
+        if service is not None and service.returncode is None:
+            service.terminate()
+            await asyncio.wait_for(service.wait(), 10)
+asyncio.run(run())
 """,
             entry,
             json.dumps(forwarded),
+            str(tmp_path),
         ],
         env={
             **os.environ,
