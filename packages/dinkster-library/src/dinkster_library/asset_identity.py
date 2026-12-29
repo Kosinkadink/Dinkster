@@ -83,8 +83,11 @@ def digest_bytes(data: bytes) -> str:
     return DIGEST_PREFIX + _blake3()(data).hexdigest()
 
 
-def digest_file(path: Path, *, progress: Callable[[], None] | None = None) -> str:
-    hasher = _blake3()()
+def digest_file(
+    path: Path, *, progress: Callable[[], None] | None = None, parallel: bool = False
+) -> str:
+    blake3 = _blake3()
+    hasher = blake3(max_threads=blake3.AUTO) if parallel else blake3()
     with open_read(path, "rb") as handle:
         while chunk := handle.read(CHUNK_SIZE):
             hasher.update(chunk)
