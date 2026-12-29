@@ -361,7 +361,11 @@
   preferences narrow existing byte grants; they never authorize a new file.
   Workers receive no installation-wide vault, private local bindings, inherited
   credentials, network or GPU grants, and never fall back to ordinary workers.
-  Calls requiring those unavailable resources fail. Session expiry, permission or
+  Embedding prompt completion reads only the projected selected-folder index.
+  An available index with no visible embedding names returns an empty list;
+  no selected available index fails the lookup instead of reporting empty success.
+  This does not grant tokenizer execution or an embedding directory.
+  Calls requiring other unavailable resources fail. Session expiry, permission or
   folder revocation, project replacement and pack retirement interrupt running
   calls; cancellation kills their process before cleanup. Existing declaration,
   type, time, size, budget, secret and answer-field checks still apply.

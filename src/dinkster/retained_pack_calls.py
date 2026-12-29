@@ -12,6 +12,7 @@ from pathlib import Path
 
 from aiohttp import web
 from dinkster_assets import AssetRef
+from dinkster_assets.declared import PROJECTED_INDEX_KINDS_ENV
 from dinkster_assets.model import AssetResolution, hidden_model_identities, local_file_signature
 from dinkster_protocol.pack_functions import PackFunctionAnswer, PackFunctionRequest
 from dinkster_protocol.pack_surfaces import PackRoute
@@ -102,6 +103,7 @@ async def retained_resources(
     with tempfile.TemporaryDirectory(prefix="pack-call-") as temporary:
         directory = Path(temporary)
         indexes: dict[tuple[str, Path, str], dict[str, object]] = {}
+        indexed_kinds: set[str] = set()
 
         def include(ref: AssetRef, *, kind: str = "", mount_id: str = "") -> None:
             if library is None or scope is None:
@@ -162,9 +164,15 @@ async def retained_resources(
                 return
             if mounts is not None and context is not None:
                 for mount in mounts.table.ready_snapshot():
-                    if mount.mount_id in context.mounts and mounts.table.get(
-                        mount.mount_id
-                    ) == mounts.settings_table.get(mount.mount_id):
+                    definition = mounts.table.get(mount.mount_id)
+                    if (
+                        mount.mount_id in context.mounts
+                        and definition is not None
+                        and definition == mounts.settings_table.get(mount.mount_id)
+                    ):
+                        # A ready, empty catalog is different from unavailable access.
+                        if mounts.table.ready(mount.mount_id) and definition.path.is_dir():
+                            indexed_kinds.add(mount.asset_kind)
                         for ref in mount.refs:
                             include(ref, kind=mount.asset_kind, mount_id=mount.mount_id)
             after: tuple[float, str] | None = None
@@ -195,7 +203,10 @@ async def retained_resources(
                 protected_roots=protected_roots,
                 protected_ro_exceptions=paths,
             ),
-            {"DINKSTER_MOUNTS_SNAPSHOT": str(snapshot)},
+            {
+                "DINKSTER_MOUNTS_SNAPSHOT": str(snapshot),
+                PROJECTED_INDEX_KINDS_ENV: json.dumps(sorted(indexed_kinds)),
+            },
             recheck,
         )
 

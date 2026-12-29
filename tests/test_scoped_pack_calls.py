@@ -51,7 +51,10 @@ def scoped_manifest(tmp_path: Path) -> Path:
         "from pathlib import Path\n"
         "from dinkster_api.v1 import (\n"
         "    ASSET_TYPE, AssetRef, CORE_STRING, TypeExpr, Input, Node, NodeSchema,\n"
-        "    Note, Lookup, lookup)\n"
+        "    Note, Lookup, lookup, asset_selection_names, StringWidget, TextCompletionSource)\n"
+        "@lookup(watches=('model/embedding',))\n"
+        "def embedding_names() -> list[str]:\n"
+        "    return list(asset_selection_names('model/embedding'))\n"
         "count = 0\n"
         "@lookup\n"
         "def read(path: str) -> str:\n"
@@ -73,6 +76,10 @@ def scoped_manifest(tmp_path: Path) -> Path:
         "            Input('path', TypeExpr.concrete(CORE_STRING), default=''),\n"
         "            Input('asset', TypeExpr.concrete(ASSET_TYPE)),\n"
         "            Note('read', Lookup(read, args=('path',))),\n"
+        "            Input('prompt', TypeExpr.concrete(CORE_STRING), default='',\n"
+        "                widget=StringWidget(completions=(TextCompletionSource(\n"
+        "                    Lookup(embedding_names), opening='embedding:',\n"
+        "                    prefix='embedding:', detail='Embedding'),))),\n"
         "            Note('asset_text', Lookup(read_asset, args=('asset',)))))\n"
         "NODES = (Probe,)\n",
         encoding="ascii",
@@ -197,6 +204,36 @@ def test_retained_http_calls_use_project_assets_and_real_declared_handlers(
         )
         assets.extend((folder / "selected.txt", folder / "not-granted.txt"))
         refs.append(ref)
+    for identifier in ("embeddings", "other-embeddings", "empty-embeddings", "pending-embeddings"):
+        folder = tmp_path / identifier
+        folder.mkdir()
+        names = (
+            ("approved.safetensors", "ungranted.bin", "ignore.txt")
+            if identifier == "embeddings"
+            else ("private.safetensors",)
+            if identifier == "other-embeddings"
+            else ()
+        )
+        for name in names:
+            header = json.dumps(
+                {
+                    "__metadata__": {"name": name},
+                    "emb_params": {"dtype": "F32", "shape": [1, 1], "data_offsets": [0, 4]},
+                }
+            ).encode("ascii")
+            header += b" " * (-len(header) % 8)
+            (folder / name).write_bytes(
+                len(header).to_bytes(8, "little") + header + b"\x00\x00\x80\x3e"
+            )
+        table.add(MountDef(identifier, folder), kind="model/embedding")
+        if identifier != "pending-embeddings":
+            table.scan(identifier)
+        for name in names:
+            if name != "ungranted.bin":
+                ref = table.ref(f"mounts/{identifier}/{name}")
+                library.store.grant_asset(
+                    "local", ref.digest, ref, mount=(identifier, str(folder.resolve()))
+                )
     mounts = MountService(table)
     mounts.projects.update("film", ["shared"], available=("shared", "private"), output=None)
     assert mounts.project_context("film").mounts == ("shared",)
@@ -257,6 +294,33 @@ def test_retained_http_calls_use_project_assets_and_real_declared_handlers(
             )
             async with TestClient(TestServer(app)) as client:
                 lookup_path = "/api/lookups"
+                for selected, expected in (
+                    ("embeddings", ["approved.safetensors"]),
+                    ("empty-embeddings", []),
+                    ("pending-embeddings", None),
+                    (None, None),
+                    ("embeddings", ["approved.safetensors"]),
+                ):
+                    mounts.projects.update(
+                        "film",
+                        ["shared", *([selected] if selected else [])],
+                        available=mounts.mount_ids(),
+                        output=None,
+                    )
+                    response = await client.post(
+                        lookup_path,
+                        headers=headers("POST", lookup_path),
+                        json={
+                            "nodeType": "scoped-probe.read",
+                            "function": "scoped_probe.embedding_names",
+                            "args": [],
+                        },
+                    )
+                    if expected is None:
+                        assert response.status == 502, await response.text()
+                    else:
+                        assert response.status == 200, await response.text()
+                        assert (await response.json())["answer"] == expected
                 for path, expected in zip(
                     assets,
                     (
