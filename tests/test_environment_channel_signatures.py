@@ -176,7 +176,7 @@ def test_desktop_offers_bind_the_approved_native_set(tmp_path: Path, channel: st
     previous = {channel: 16, "rc" if channel == "stable" else "stable": 25}
     maximum = "1.2.3" if channel == "rc" else None
 
-    def produce(requested: str, release: int = 17):
+    def produce(requested: str, release: int = 17, *, minimum="1.2.2", manual=False):
         return desktop_offers(
             tmp_path,
             KEY,
@@ -185,7 +185,8 @@ def test_desktop_offers_bind_the_approved_native_set(tmp_path: Path, channel: st
             commit="b" * 40,
             release=release,
             previous_releases=previous,
-            minimum_desktop="1.2.2",
+            minimum_desktop=minimum,
+            manual_baseline=manual,
             maximum_desktop_exclusive=maximum,
             notes="Release notes",
             frontend=frontend,
@@ -222,6 +223,12 @@ def test_desktop_offers_bind_the_approved_native_set(tmp_path: Path, channel: st
         produce("rc" if channel == "stable" else "stable", 26)
     with pytest.raises(ValueError, match="approval"):
         produce(channel, 16)
+    with pytest.raises(ValueError, match="approval"):
+        produce(channel, minimum=version)
+    with pytest.raises(ValueError, match="approval"):
+        produce(channel, manual=True)
+    with pytest.raises(ValueError, match="approval"):
+        produce(channel, minimum=version, manual=json.loads("1"))
     for folder in ("release", "linux-release", "macos-release"):
         receipt = tmp_path / folder / f"desktop-{folder}.json"
         original = receipt.read_bytes()
@@ -307,6 +314,8 @@ def test_desktop_transfer_and_last_issuance(tmp_path, monkeypatch, capsys, chann
         approvedArchives=approved,
         prepare=dict(**pin, jobId=21, recordSha256=hashlib.sha256(_canonical(record)).hexdigest()),
     )
+    if channel == "rc":
+        policy.update(manualBaseline=True, minimumDesktop=version)
     ledger = tmp_path / channel
     ledger.mkdir()
     first = ledger / "1.json"
@@ -396,7 +405,11 @@ def test_desktop_transfer_and_last_issuance(tmp_path, monkeypatch, capsys, chann
     returned = tmp_path / "returned.zip"
     with zipfile.ZipFile(returned, "w") as bundle:
         for path in (root / "offers").iterdir():
-            assert verify_envelope(path.read_bytes(), KEYS)["release"] == 1
+            signed = verify_envelope(path.read_bytes(), KEYS)
+            assert signed["release"] == 1
+            compatibility = signed["compatibility"]
+            assert isinstance(compatibility, dict)
+            assert compatibility["minimumDesktop"] == policy["minimumDesktop"]
             bundle.write(path, path.name)
     summary = tmp_path / "summary"
     for key, value in dict(
