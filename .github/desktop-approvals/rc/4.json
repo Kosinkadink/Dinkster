@@ -1,0 +1,37 @@
+{
+  "channel": "rc",
+  "release": 4,
+  "tag": "desktop-v0.2.10-rc.4",
+  "sourceCommit": "9bb2375ed6498188580b288fdbb145bee74168e7",
+  "minimumDesktop": "0.2.10-rc.3",
+  "notes": "Desktop RC3 can update to RC4 from the RC channel. Save your work and stop running engines before installing.\n\nOn RC1 or RC2, install the verified RC3 baseline manually first. Keep your Home, profiles and projects.\n",
+  "previous": {
+    "tag": "desktop-v0.2.10-rc.3",
+    "release": 3,
+    "sourceCommit": "c9df3b7792fcb4846a74b2064231bb31100298c1",
+    "artifactId": 18132927272,
+    "artifactSha256": "6b6c020ac72fcf9729f269d57d62e10779009abef5ea195c78e2950c7503d704",
+    "sha256": {
+      "desktop-rc-linux-x64.json": "14b6963d6b5099ca9cb4501ecb7b996efe436e48030912a2b46666fc7fb59a3c",
+      "desktop-rc-macos-arm64.json": "5651f841c8278bcfe1bf7ebe85665f487fb96c85cf802bedf81c8f33828b6e0a",
+      "desktop-rc-windows-x64.json": "d11629cea885ea84612a60610218e5bcf95ce06bf13f6101fe71cfbbaf46ee91"
+    }
+  },
+  "prepare": {
+    "workflow": ".github/workflows/publish-desktop.yml",
+    "workflowCommit": "9bb2375ed6498188580b288fdbb145bee74168e7",
+    "runId": 52632699657,
+    "runAttempt": 1,
+    "jobId": 162876338160,
+    "artifactId": 18192157397,
+    "artifactSha256": "162bb1b1c2934829ee7ca9303b4122f3b5cce2943a976a44454d3f6510b0ac87",
+    "recordSha256": "d2dbb152119985e9f92e5249234c4969d8d8b9e3c25e41fa94901881a19a68a7"
+  },
+  "windowsSubject": "CN=Jedrzej Kosinski, O=Jedrzej Kosinski, L=Kansas City, S=mo, C=US",
+  "appleTeam": "A348SD7MWT",
+  "approvedArchives": {
+    "Dinkster-0.2.10-rc.4-Setup.exe": "225904b2cec5b15edc30cbd07b724ff01e4526c3f5ca2cf7cc15291a31530f0f",
+    "Dinkster-0.2.10-rc.4-linux-x86_64.AppImage": "eb02eb06d12beb074b44dbee8465cc614ce73c26b947e5734fa443cc1f71106f",
+    "Dinkster-0.2.10-rc.4-macos-arm64.zip": "672dafb8f95d9e5bfbd2f3f72fb7c5482d1bec6db49718aeb9c836fcf85ec10a"
+  }
+}
