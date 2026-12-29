@@ -86,11 +86,11 @@ def initialize_inference_process() -> None:
         try:
             management = importlib.import_module("dinkster_inference.model_management")
         except ModuleNotFoundError as exc:
-            if exc.name is None or not exc.name.startswith("comfy_aimdo"):
+            if exc.name is None or not exc.name.startswith("dinkster_aimdo"):
                 raise
             raise RuntimeError(
-                "The inference runtime requires comfy-aimdo; install a working "
-                "comfy-aimdo package before starting inference."
+                "The inference runtime requires dinkster-aimdo; install a working "
+                "dinkster-aimdo package before starting inference."
             ) from exc
         cast("Any", management).capture_worker_call = _capture_worker_call
         if cli_args.args.cpu or not management.is_nvidia():
@@ -101,24 +101,24 @@ def initialize_inference_process() -> None:
         if os.environ.get("COMFY_AIMDO_ARM") == "off":
             raise RuntimeError(
                 "NVIDIA inference requires AIMDO dynamic memory; worker bootstrap "
-                "was disabled or failed. Restart with a working comfy-aimdo installation."
+                "was disabled or failed. Restart with a working dinkster-aimdo installation."
             )
         # The worker bootstraps Aimdo before Torch, but only the inference
         # process knows which CUDA devices are visible after device selection.
         try:
-            control = importlib.import_module("comfy_aimdo.control")
+            control = importlib.import_module("dinkster_aimdo.control")
             initialized = control.init_devices(
                 device.index for device in management.get_all_torch_devices()
             )
         except Exception as exc:
             raise RuntimeError(
                 "NVIDIA inference requires AIMDO dynamic memory; device setup failed. "
-                "Check the comfy-aimdo installation and worker bootstrap."
+                "Check the dinkster-aimdo installation and worker bootstrap."
             ) from exc
         if not initialized:
             raise RuntimeError(
                 "NVIDIA inference requires AIMDO dynamic memory; device setup failed. "
-                "Check the comfy-aimdo installation and worker bootstrap."
+                "Check the dinkster-aimdo installation and worker bootstrap."
             )
         patcher = cast("Any", importlib.import_module("dinkster_inference.model_patcher"))
         patcher.CoreModelPatcher = patcher.ModelPatcherDynamic
