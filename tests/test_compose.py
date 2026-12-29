@@ -2051,32 +2051,42 @@ def test_sibling_execution_ownership_and_reload(tmp_path: Path, hosting: str) ->
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("catalog_change", ["deleted", "declarations"])
+@pytest.mark.parametrize(
+    "catalog_change",
+    ["deleted", "declarations", "type_drift", "same_wire", "multiple_groups", "ordinary_group"],
+)
 def test_prelaunch_rechecks_all_catalogs_before_running_pack_entries(
-    tmp_path: Path, catalog_change: str
+    tmp_path: Path, catalog_change: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from dinkster_workers.catalog import catalog_path, read_catalog
+    from dinkster_workers.launch import LaunchSpec, SubprocessLauncher
     from dinkster_workers.manifest import load_manifest
 
     specs = []
     markers = []
-    for name in ("early", "later"):
+    names = (
+        ("early", "later", "extra") if catalog_change == "multiple_groups" else ("early", "later")
+    )
+    for name in names:
         pack = tmp_path / name
         manifest = write_contract_manifest(pack, name, namespace=name, nodes_entry=f"{name}:NODES")
         marker = tmp_path / f"{name}-imported"
         (pack / f"{name}.py").write_text(
-            "import os\n"
             "from pathlib import Path\n"
-            "from dinkster_api.v1 import Node, NodeSchema\n"
-            "Path(os.environ['IMPORT_MARKER']).touch()\n"
+            "from dinkster_api.v1 import Input, Node, NodeSchema, Output, TypeExpr\n"
+            f"Path({str(marker)!r}).touch()\n"
+            "INT = TypeExpr.concrete('INT')\n"
             "class Probe(Node):\n"
             "    @classmethod\n"
             "    def define_schema(cls):\n"
-            f"        return NodeSchema(node_type='{name}.probe', body=())\n"
+            f"        return NodeSchema(node_type='{name}.probe', body=(\n"
+            "            Input('value', INT, default=0), Output('value', INT)))\n"
+            "    @classmethod\n"
+            "    def execute(cls, value): return cls.outputs(value=value + 17)\n"
             "NODES = (Probe,)\n",
             encoding="ascii",
         )
-        environment = {"PYTHONPATH": str(pack), "IMPORT_MARKER": str(marker)}
+        environment = {"PYTHONPATH": str(pack)}
         assert prepare_catalog(manifest, environment=environment).ok
         assert marker.exists()
         marker.unlink()
@@ -2087,10 +2097,33 @@ def test_prelaunch_rechecks_all_catalogs_before_running_pack_entries(
                 env=environment,
                 require_catalog=True,
                 trust_reserved=True,
-                worker_group=name,
-                group_manifests=(manifest,),
             )
         )
+    manifests = tuple(Path(spec.manifest) for spec in specs)
+    environment = {"PYTHONPATH": os.pathsep.join(str(path.parent) for path in manifests)}
+    specs = [
+        replace(
+            spec,
+            env=environment,
+            worker_group="ordinary"
+            if catalog_change == "ordinary_group"
+            else "extra"
+            if index == 2
+            else "dinkster-first-party",
+            group_manifests=(manifests[2],) if index == 2 else manifests[:2],
+        )
+        for index, spec in enumerate(specs)
+    ]
+    processes = []
+    launch = SubprocessLauncher.launch
+
+    async def record_process(self: SubprocessLauncher, spec: LaunchSpec):
+        process = await launch(self, spec)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(SubprocessLauncher, "launch", record_process)
+    refused = catalog_change in ("deleted", "declarations", "type_drift")
 
     async def scenario() -> None:
         composer = ServingComposer()
@@ -2105,21 +2138,44 @@ def test_prelaunch_rechecks_all_catalogs_before_running_pack_entries(
                 if catalog_change == "deleted":
                     target.unlink()
                     assert read_catalog(manifest) is None
-                else:
+                elif catalog_change in ("declarations", "type_drift", "same_wire"):
                     data = json.loads(target.read_text(encoding="utf-8"))
-                    data["declarations"]["schemas"].clear()
-                    target.write_text(json.dumps(data), encoding="utf-8")
+                    if catalog_change == "declarations":
+                        data["declarations"]["schemas"].clear()
+                    elif catalog_change == "type_drift":
+                        data["declarations"]["schemas"]["later.probe"]["body"][0]["default"] = False
+                    target.write_text(json.dumps(data, indent=2), encoding="utf-8")
                     changed = read_catalog(manifest)
-                    assert changed is not None
+                    assert changed is not None and changed is not registered
                     assert changed.source == registered.source
-                    assert changed.declarations != registered.declarations
-                with pytest.raises(
-                    CompositionError, match="later: schema catalog changed or is missing"
-                ):
+                    assert (changed.declarations == registered.declarations) == (
+                        catalog_change != "declarations"
+                    )
+                if refused:
+                    with pytest.raises(
+                        CompositionError, match="later: schema catalog changed or is missing"
+                    ):
+                        await staged.prelaunch_worker_groups()
+                    assert not processes
+                else:
                     await staged.prelaunch_worker_groups()
+                    if catalog_change in ("multiple_groups", "ordinary_group"):
+                        assert not processes
+                    staged.prepare_startup_topology()
+                    await staged.finish_startup()
+                    old = composer.adopt(staged)
+                    await old.close()
+                    engine = composer.composition.make_engine(lambda _event: None)
+                    result = await engine.run(
+                        Graph({name: GraphNode(f"{name}.probe", {"value": 3}) for name in names}),
+                        list(names),
+                    )
+                    assert {
+                        name: output["value"].resolve() for name, output in result.outputs.items()
+                    } == dict.fromkeys(names, 20)
         finally:
             await composer.close()
-        assert not any(marker.exists() for marker in markers)
+        assert all(marker.exists() != refused for marker in markers)
 
     run_scenario(scenario())
 
@@ -2165,6 +2221,7 @@ def test_killed_catalog_worker_starts_again_for_the_next_run(
     for part in (None, "plain"):
         assert prepare_catalog(manifest, part=part, environment=environment).ok
     grouped = hosting != "isolated"
+    group_name = "dinkster-first-party" if hosting == "prelaunched_group" else "respawn"
     specs = tuple(
         PackSpec(
             manifest,
@@ -2172,7 +2229,7 @@ def test_killed_catalog_worker_starts_again_for_the_next_run(
             env=environment,
             require_catalog=True,
             trust_reserved=hosting == "prelaunched_group",
-            worker_group="respawn" if grouped else None,
+            worker_group=group_name if grouped else None,
             group_manifests=(manifest, manifest) if grouped else (),
             group_parts=(None, "plain") if grouped else (),
         )
@@ -2268,7 +2325,7 @@ def test_killed_catalog_worker_starts_again_for_the_next_run(
             broken.touch()
             await kill(restarted_main)
             with pytest.raises(
-                ExecutionError, match="'respawn' failed to start: exited with code 1"
+                ExecutionError, match=f"'{group_name}' failed to start: exited with code 1"
             ):
                 await run(3)
             broken.unlink()

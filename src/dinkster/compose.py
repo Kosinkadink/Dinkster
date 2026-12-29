@@ -8200,44 +8200,45 @@ class ServingComposer:
         return targets
 
     async def prelaunch_worker_groups(self) -> None:
-        """Overlap complete trusted group startup with remaining surface validation."""
-        if not self._startup:
+        """Overlap the serving entry point's complete trusted first-party group."""
+        group = "dinkster-first-party"
+        if not self._startup or set(self._group_owners) != {group}:
+            return
+        owner = self._group_owners[group]
+        if owner._prelaunch_task is not None:
+            return
+        members = [record for record in self._records.values() if record.spec.worker_group == group]
+        if len(members) < 2 or {record.manifest.execution_id for record in members} != set(
+            owner.members
+        ):
+            return
+        if not all(
+            isinstance(record.worker, LazyWorker)
+            and record.spec.trust_reserved
+            and record.spec.require_catalog
+            for record in members
+        ):
             return
         # A child executes pack entry points before hello or session adoption.
-        # Recheck the whole registered batch before launching its first group.
-        for record in self._records.values():
-            if not record.spec.require_catalog or not isinstance(record.worker, LazyWorker):
-                continue
+        # No earlier group launch may suspend between these checks and launch.
+        for record in members:
             catalog = read_catalog(record.manifest)
             registered = record.worker.catalog
-            if (
-                catalog is None
-                or catalog.source != registered.source
-                or catalog.declarations != registered.declarations
+            if catalog is None or (
+                catalog is not registered
+                and (
+                    catalog.source != registered.source
+                    or json.dumps(catalog.declarations, sort_keys=True)
+                    != json.dumps(registered.declarations, sort_keys=True)
+                )
             ):
                 raise CompositionError(
                     f"{record.manifest.name}: schema catalog changed or is missing; "
                     "refresh its catalog and restart"
                 )
-        for group, owner in self._group_owners.items():
-            if owner._prelaunch_task is not None:
-                continue
-            members = [
-                record for record in self._records.values() if record.spec.worker_group == group
-            ]
-            if {record.manifest.execution_id for record in members} != set(owner.members):
-                continue
-            if not all(
-                isinstance(record.worker, LazyWorker)
-                and record.spec.trust_reserved
-                and record.spec.require_catalog
-                for record in members
-            ):
-                continue
-            for member in members:
-                self._check_worker_execution(member.worker)
-                member.worker.validate_source()
-            await owner.prelaunch()
+            self._check_worker_execution(record.worker)
+            record.worker.validate_source()
+        await owner.prelaunch()
 
     async def prewarm_worker_groups(self) -> None:
         """Warm shared worker groups in the background after composition settles."""
