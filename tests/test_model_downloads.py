@@ -2426,8 +2426,8 @@ def test_explicit_digest_requires_enabled_folder_before_consent(
         table.scan("copy")
         snapshot = table.ready_snapshot
 
-        def rescan_after_snapshot():
-            captured = snapshot()
+        def rescan_after_snapshot(*, digest: str | None = None):
+            captured = snapshot(digest=digest)
             (duplicate / "same.safetensors").write_bytes(b"different model")
             table.scan("copy")
             return captured
