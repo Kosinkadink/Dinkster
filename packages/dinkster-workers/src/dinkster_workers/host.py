@@ -134,6 +134,8 @@ from dinkster_values import (
     stamp_resource_producer_arm,
     value_resource_ids,
 )
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 from .aimdo_bootstrap import bootstrap_aimdo
 from .blobs import BlobTransfer, attribute_moved_wire
@@ -1042,6 +1044,20 @@ async def serve_many(
                     dict(pack_load[0].schemas),
                 )
             )
+
+    # Finish device setup once, after AIMDO and worker arguments are applied,
+    # before any member can accept a job. Model weights stay lazy.
+    if any(
+        canonicalize_name(req.name) == "dinkster-inference"
+        and (req.marker is None or req.marker.evaluate())
+        for manifest, *_ in loaded
+        for req in map(Requirement, manifest.requires)
+    ):
+        from dinkster_inference_wire.process import initialize_inference_process
+
+        initialize_inference_process()
+        if any(manifest.name == "dinkster-models" for manifest, *_ in loaded):
+            importlib.import_module("dinkster_inference.sd")
 
     registries = [item[1][1] for item in loaded]
     for registry in registries:
