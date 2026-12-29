@@ -371,9 +371,11 @@ def select_dependency_wheels(root: Path, uv: str, base_manifests: list[Path]) ->
     from packaging.utils import canonicalize_name, parse_wheel_filename
     from packaging.version import Version
 
-    from tools.verify_pinned_inference import PROVIDERS
+    from tools.verify_pinned_inference import provider_pins
 
     lock = tomllib.loads((root / "uv.lock").read_text(encoding="utf-8"))
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    providers = provider_pins(project["project"]["dependencies"])
     if not base_manifests:
         raise ValueError("select at least one published base manifest before selecting wheels")
     with tempfile.TemporaryDirectory(prefix="dinkster-wheel-export-") as directory:
@@ -472,7 +474,7 @@ def select_dependency_wheels(root: Path, uv: str, base_manifests: list[Path]) ->
             if distribution in selected and selected[distribution] != row:
                 raise ValueError(f"conflicting locked artifact: {name}")
             selected[distribution] = row
-        for name in ("dinkster-inference", *PROVIDERS):
+        for name in ("dinkster-inference", *providers):
             if name in owned or name not in selected:
                 raise ValueError(f"{variant} must use the engine lock for {name}")
         variants[variant] = {
