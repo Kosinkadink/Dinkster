@@ -31,6 +31,30 @@ def _fields(value: object) -> dict[str, object]:
     return value
 
 
+def desktop_minimum(
+    tag: str, channel: str, minimum: str, manual: bool, maximum: str | None
+) -> Version:
+    version = tag.removeprefix("desktop-v")
+    bounds = [version, minimum]
+    if maximum is not None:
+        bounds.append(maximum)
+    if (
+        tag != f"desktop-v{version}"
+        or channel != ("rc" if "-rc." in version else "stable")
+        or any(
+            len(v) > 256
+            or not re.fullmatch(VERSION, v)
+            or any(int(n) > MAX_SAFE for n in re.findall(r"[0-9]+", v))
+            for v in bounds
+        )
+        or Version(minimum) > Version(version)
+        or manual is not (minimum == version)
+        or (maximum is not None and Version(maximum) <= Version(minimum))
+    ):
+        raise ValueError("invalid Desktop approval")
+    return Version(minimum)
+
+
 def desktop_offers(
     assets: Path,
     key: Ed25519PrivateKey,
@@ -58,31 +82,15 @@ def desktop_offers(
         raise ValueError("untrusted Desktop signing authority")
     version = tag.removeprefix("desktop-v")
     previous = previous_releases.get(channel)
-    bounds = [version, minimum_desktop]
-    if maximum_desktop_exclusive is not None:
-        bounds.append(maximum_desktop_exclusive)
+    desktop_minimum(tag, channel, minimum_desktop, manual_baseline, maximum_desktop_exclusive)
     frontend_version = frontend.get("version")
     frontend_sha256 = frontend.get("sha256")
     tools_sha256 = _fields(tools.get("manifest")).get("sha256")
     if (
-        tag != f"desktop-v{version}"
-        or channel != ("rc" if "-rc." in version else "stable")
-        or not re.fullmatch(r"[0-9a-f]{40}", commit)
+        not re.fullmatch(r"[0-9a-f]{40}", commit)
         or type(release) is not int
         or type(previous) is not int
         or not 0 <= previous < release <= MAX_SAFE
-        or any(
-            len(v) > 256
-            or not re.fullmatch(VERSION, v)
-            or any(int(n) > MAX_SAFE for n in re.findall(r"[0-9]+", v))
-            for v in bounds
-        )
-        or Version(minimum_desktop) > Version(version)
-        or manual_baseline is not (minimum_desktop == version)
-        or (
-            maximum_desktop_exclusive is not None
-            and Version(maximum_desktop_exclusive) <= Version(minimum_desktop)
-        )
         or len(notes.encode("utf-16-le")) > 2 * 65536
         or not isinstance(frontend_version, str)
         or not re.fullmatch(r"[a-zA-Z0-9.+_-]+", frontend_version)

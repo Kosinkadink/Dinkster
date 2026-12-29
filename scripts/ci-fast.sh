@@ -13,6 +13,8 @@ python scripts/develop.py run -- python scripts/check_extension_factories.py \
   --baseline-ref "origin/${GITHUB_BASE_REF:-main}"
 python scripts/develop.py run -- python scripts/check_builtin_type_spellings.py
 python scripts/develop.py run -- python scripts/check_ci_sibling_pins.py
+git diff --exit-code --no-renames --diff-filter=MDT "origin/${GITHUB_BASE_REF:-main}...HEAD" -- .github/desktop-approvals/rc/
+python scripts/develop.py run -- python -m scripts.desktop_handoff check-rc
 python scripts/develop.py run -- python scripts/check_module_size_ceilings.py
 python scripts/develop.py run -- python scripts/check_storage_primitives.py
 python scripts/develop.py run -- python scripts/check_duplicate_code.py \
