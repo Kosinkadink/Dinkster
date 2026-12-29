@@ -2346,6 +2346,14 @@ class Engine:
         if use_cache and (note_use := self._run_cache_use.get(run_id)) is not None:
             note_use(label, key)
 
+        # Only independent values can be retained across invocations. Side
+        # effects and graph fragments belong to a single execution.
+        combine_outputs = (
+            not generation
+            and schema.idempotent
+            and not schema.may_expand_graph
+            and not schema.output_node
+        )
         while use_cache and not generation and (inflight := self._inflight.get(key)) is not None:
             try:
                 # shield: cancelling THIS run must not cancel the owner's
@@ -2371,8 +2379,10 @@ class Engine:
                 output_types,
             )
             if not self._cache_hit_valid(schema, outputs, output_types, needed_outputs):
-                if needed_outputs is not None and self._cache_hit_valid(
-                    schema, outputs, output_types, ()
+                if (
+                    needed_outputs is not None
+                    and (not combine_outputs or outputs.artifacts)
+                    and self._cache_hit_valid(schema, outputs, output_types, ())
                 ):
                     needed_outputs = tuple(sorted(set(needed_outputs) | set(outputs)))
                 if self._inflight.get(key) not in (None, inflight):
@@ -2443,15 +2453,18 @@ class Engine:
                     if isinstance(reported_layer, str):
                         cache_layer = reported_layer
             entry_problem: str | None = None
+            partial = False
             if (
                 hit is not None
                 and needed_outputs is not None
+                and not set(needed_outputs).issubset(hit)
                 and self._cache_hit_valid(schema, hit, output_types, ())
                 and self._dead_owner(hit) is None
             ):
-                # Recompute the union so a later narrow request cannot replace
-                # an already-made output with an unmade one in the cache.
-                needed_outputs = tuple(sorted(set(needed_outputs) | set(hit)))
+                if combine_outputs and not hit.artifacts:
+                    partial = True
+                else:
+                    needed_outputs = tuple(sorted(set(needed_outputs) | set(hit)))
             if hit is not None and (
                 not self._cache_hit_valid(schema, hit, output_types, needed_outputs)
                 or generation
@@ -2831,8 +2844,35 @@ class Engine:
             if publisher := self._runtime().publish_outputs:
                 await publisher(run_id, label, produced[node_id])
             if use_cache:
-                with use_transient_cache_writes(transient_cache):
-                    await self._cache.put(key, entry)
+                store = True
+                if partial and not entry.artifacts and entry.expansion is None:
+                    # Execution and publication may have suspended across an
+                    # eviction, grant change or worker exit. Read the current
+                    # entry, not the one that missed, and pin before reuse.
+                    previous = await self._cache.get(key)
+                    if (
+                        previous is not None
+                        and not previous.artifacts
+                        and not previous.warnings
+                        and previous.keys() - entry.keys()
+                        and self._cache_hit_valid(schema, previous, output_types, ())
+                        and self._dead_owner(previous) is None
+                        and all(
+                            previous[name].fingerprint == entry[name].fingerprint
+                            for name in previous.keys() & entry.keys()
+                        )
+                        and self._pin_outputs(previous, pinned)
+                    ):
+                        # A warning can qualify a value (e.g. an estimate).
+                        # Keep the reliable entry; a mixed request must run
+                        # coherently rather than inherit a stale warning.
+                        if entry.warnings:
+                            store = False
+                        else:
+                            entry = CachedResult({**previous, **entry})
+                if store:
+                    with use_transient_cache_writes(transient_cache):
+                        await self._cache.put(key, entry)
                 if (
                     generation_identity is not None
                     and entry

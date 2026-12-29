@@ -8,14 +8,17 @@ from pathlib import Path
 import pytest
 from dinkster_api.v1 import (
     CORE_INT,
+    Choice,
     Expansion,
     ExpansionBuilder,
     Input,
     Node,
     NodeSchema,
+    Option,
     Output,
     TypeExpr,
     needed_outputs,
+    report_log,
 )
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine, EngineEvent, ExecutionError
@@ -180,6 +183,128 @@ NODES = [
     IgnoreLazy,
     ExpandSecond,
 ]
+
+
+def test_preview_and_metadata_skip_frame_reads(tmp_path: Path) -> None:
+    frames = tmp_path / "frames"
+    work: list[str] = []
+
+    class Loader(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            integer = TypeExpr.concrete(CORE_INT)
+            return NodeSchema(
+                node_type="demand.loader",
+                body=(
+                    Output("video", integer, preview=True),
+                    Choice(
+                        "frames",
+                        default="on",
+                        options=(
+                            Option("off", rows=()),
+                            Option("on", rows=(Output("fps", integer), Output("pixels", integer))),
+                        ),
+                    ),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, **inputs: object) -> Mapping[str, object]:
+            needed = needed_outputs()
+            outputs = {}
+            if needed is None or "video" in needed:
+                work.append("preview")
+                outputs["video"] = 19
+            parts = {}
+            if needed is None or "frames.fps" in needed:
+                work.append("rate")
+                parts["fps"] = 24
+            if needed is None or "frames.pixels" in needed:
+                work.append("read")
+                parts["pixels"] = sum(frames.read_bytes())
+            return cls.outputs(**outputs, frames=parts)
+
+    async def scenario() -> None:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        classes = [Loader, Consume]
+        worker = InProcessWorker(build_node_types(classes), registry)
+        cache = MemoryLRUCache()
+        engine = Engine(
+            schemas=build_schemas(classes), worker=worker, registry=registry, cache=cache
+        )
+        source = GraphNode("demand.loader", slot_variants={"frames": "on"})
+        graph = Graph(
+            {
+                "box.source": source,
+                "rate": GraphNode("demand.consume", {"value": Link("box.source", "frames.fps")}),
+                "image": GraphNode(
+                    "demand.consume", {"value": Link("box.source", "frames.pixels")}
+                ),
+            }
+        )
+        try:
+            # No frame file exists until the image consumer actually participates.
+            preview = await engine.run(
+                graph, ["box.source"], requested_outputs={"box.source": []}, cache_enabled=False
+            )
+            assert preview.outputs["box.source"]["video"].resolve() == 19
+            assert work == ["preview"]
+            work.clear()
+            rate = await engine.run(graph, ["rate"])
+            assert rate.outputs["rate"]["result"].resolve() == 72
+            assert work == ["preview", "rate"]
+            work.clear()
+            region = RegionNode(
+                kind="repeat",
+                body=Graph({"source": source}),
+                ports={"item": TypeExpr.concrete(CORE_INT)},
+                inputs={"item": [3, 5]},
+                element_ports=("item",),
+                outputs={
+                    "rate": RegionOutput(Link("source", "frames.fps"), "last"),
+                    "image": RegionOutput(Link("source", "frames.pixels"), "last"),
+                },
+            )
+            nested = await engine.run(
+                Graph({"box": region}),
+                ["box"],
+                requested_outputs={"box": ["rate"]},
+                cache_enabled=False,
+            )
+            assert nested.outputs["box"]["rate"].resolve() == 24
+            assert work == ["preview", "rate"] * 2
+            work.clear()
+            frames.write_bytes(bytes([7, 13, 31]))
+            image = await engine.run(graph, ["image"])
+            assert image.outputs["image"]["result"].resolve() == 153
+            assert work.count("read") == 1
+            work.clear()
+            replay = await engine.run(graph, ["rate", "image"])
+            assert "box.source" in replay.cached
+            assert replay.outputs["rate"]["result"].resolve() == 72
+            assert replay.outputs["image"]["result"].resolve() == 153
+            assert not work
+            # Reverse the request order with a cold cache. Filling a missing
+            # rate must neither read frames nor evict the previous image.
+            cache.clear()
+            await engine.run(graph, ["image"])
+            assert work == ["preview", "read"]
+            work.clear()
+            rate = await engine.run(graph, ["rate"])
+            assert rate.outputs["rate"]["result"].resolve() == 72
+            assert work == ["preview", "rate"]
+            work.clear()
+            mixed = await engine.run(graph, ["rate", "image"])
+            assert mixed.outputs["image"]["result"].resolve() == 153
+            assert mixed.outputs["rate"]["result"].resolve() == 72
+            assert not work
+            assert Loader.execute() == {"video": 19, "frames": {"fps": 24, "pixels": 51}}
+            assert work == ["preview", "rate", "read"]
+        finally:
+            await worker.close()
+
+    run_scenario(scenario())
 
 
 @pytest.mark.parametrize("worker_kind", ["in-process", "isolated", "remote"])
@@ -483,12 +608,15 @@ def test_caller_and_region_bindings_select_only_needed_outputs(dynamic: bool) ->
     run_scenario(scenario())
 
 
-def test_concurrent_requests_coalesce_after_output_demand_grows() -> None:
+@pytest.mark.parametrize("estimate", [None, "cheap", "expensive"])
+def test_concurrent_requests_coalesce_after_output_demand_grows(estimate: str | None) -> None:
     async def scenario() -> None:
         entered = asyncio.Event()
         release = asyncio.Event()
+        filling = asyncio.Event()
+        finish = asyncio.Event()
         waiting = {name: asyncio.Event() for name in ("second", "third")}
-        calls = 0
+        calls: list[frozenset[str] | None] = []
 
         class PausedComponents(Node):
             @classmethod
@@ -497,11 +625,16 @@ def test_concurrent_requests_coalesce_after_output_demand_grows() -> None:
 
             @classmethod
             async def execute(cls) -> Mapping[str, object]:
-                nonlocal calls
-                calls += 1
-                if calls == 1:
+                calls.append(needed_outputs())
+                if len(calls) == 1:
                     entered.set()
                     await release.wait()
+                else:
+                    filling.set()
+                    await finish.wait()
+                if estimate and needed_outputs() == {estimate}:
+                    report_log("warning", "Only an estimate")
+                    return {estimate: 29}
                 return Components.execute()
 
         def observe(event: EngineEvent) -> None:
@@ -539,21 +672,26 @@ def test_concurrent_requests_coalesce_after_output_demand_grows() -> None:
                 )
             await asyncio.gather(*(event.wait() for event in waiting.values()))
             release.set()
+            await filling.wait()
+            finish.set()
             results = await asyncio.gather(*tasks)
-            assert results[0].outputs["source"]["cheap"].resolve() == 17
-            assert [result.outputs["source"]["expensive"].resolve() for result in results[1:]] == [
-                83,
-                83,
-            ]
-            assert calls == 2
+            assert results[0].outputs["source"]["cheap"].resolve() == (
+                29 if estimate == "cheap" else 17
+            )
+            for result in results[1:]:
+                assert result.outputs["source"]["expensive"].resolve() == (
+                    29 if estimate == "expensive" else 83
+                )
+            assert calls == [{"cheap"}, {"expensive"}]
             replay = await engine.run(graph, ["source"])
             assert {name: value.resolve() for name, value in replay.outputs["source"].items()} == {
                 "cheap": 17,
                 "expensive": 83,
             }
-            assert replay.executed == ()
+            assert replay.executed == (("source",) if estimate else ())
         finally:
             release.set()
+            finish.set()
             await asyncio.gather(*tasks, return_exceptions=True)
             await worker.close()
 

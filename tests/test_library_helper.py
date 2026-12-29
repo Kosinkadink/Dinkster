@@ -155,7 +155,7 @@ def test_scratch_retirement_requires_owned_verified_handoffs_and_is_retryable(
 
     scratch = tmp_path / "scratch"
     main, preview = AssetVault(tmp_path / "main"), AssetVault(tmp_path / "preview")
-    payloads = (b"main handoff", b"longer preview handoff", b"unoffered work")
+    payloads = (b"main handoff", bytes(8 * 1024 * 1024) + b"preview tail", b"unoffered work")
     digests = [digest_bytes(payload) for payload in payloads]
     with closing(hold_produced_job(scratch, "job")), use_produced_output_job("job", 1):
         temporary = produced_output_scratch(
@@ -250,11 +250,17 @@ main()
                 with pytest.raises(LibraryError) as busy:
                     helper.call("references.retire", lease=held["lease"], **arguments)
                 assert busy.value.code == "busy"
-        with open_verified(staged[0], digests[0]):
-            with pytest.raises(LibraryError) as reading:
-                helper.call("references.retire", lease=held["lease"], **arguments)
-            assert reading.value.code == "busy"
-        durable[1].write_bytes(b"x" * len(payloads[1]))
+        for path in (staged[0], durable[0]):
+            with open_verified(path, digests[0]):
+                with pytest.raises(LibraryError) as reading:
+                    helper.call("references.retire", lease=held["lease"], **arguments)
+                assert reading.value.code == "busy"
+        durable[1].unlink()
+        with pytest.raises(LibraryError) as missing:
+            helper.call("references.retire", lease=held["lease"], **arguments)
+        assert missing.value.code == "collection"
+        assert all(path.exists() for path in staged)
+        durable[1].write_bytes(payloads[1][:-1] + b"x")
         with pytest.raises(LibraryError) as corrupt:
             helper.call("references.retire", lease=held["lease"], **arguments)
         assert corrupt.value.code == "collection"
@@ -650,7 +656,7 @@ from pathlib import Path
 import time
 from dinkster_library import produced_collection
 from dinkster_library.__main__ import main
-def paused(path, *, progress=None):
+def paused(path, **kwargs):
     Path({str(marker)!r}).write_text("hashing")
     while True:
         time.sleep(0.01)

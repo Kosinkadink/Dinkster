@@ -1641,7 +1641,7 @@ class MediaWindowReader:
         self._npy_source = source
         return handle
 
-    def _read_source_frames(self, unique_indices: list[int]) -> dict[int, Any]:
+    def _read_source_frames(self, unique_indices: list[int], *, out: Any = None) -> dict[int, Any]:
         """Load only ``unique_indices`` from the backing source (no spatial edits yet)."""
         np = _numpy()
         if self._value is None:
@@ -1728,7 +1728,7 @@ class MediaWindowReader:
 
         # Read every frame straight into one writable block instead of copying it out of bytes.
         ordered = sorted(unique_indices)
-        block = np.empty((len(ordered), *frame_shape), dtype=dtype)
+        block = np.empty((len(ordered), *frame_shape), dtype=dtype) if out is None else out
         target = memoryview(block).cast("B")
         for position, idx in enumerate(ordered):
             shard, local = source.locate(idx)
@@ -1813,6 +1813,21 @@ class MediaWindowReader:
                 f"single-frame working set ({stage_bytes} bytes) exceeds max_window_bytes "
                 f"({self._max_window_bytes})"
             )
+
+        value = self._value
+        if (
+            value is not None
+            and not value.edits
+            and isinstance(value.source, ArrayPixelSource)
+            and (value.source.asset is not None or value.source.shards)
+            and not value.source.fortran_order
+            and out_dtype == _numpy_dtype(value.storage_dtype)
+        ):
+            # Native contiguous windows already have final order and dtype. Fill the
+            # caller-owned result directly, without stacking or staging it again.
+            result = np.empty(out_shape, dtype=out_dtype)
+            self._read_source_frames(list(range(start, start + count)), out=result)
+            return copy_media_semantics(value, result)
 
         if self._value is None:
             needed_order = list(range(start, start + count))
