@@ -1526,10 +1526,12 @@ def test_installation_job_binds_review_and_cancels_real_cli_without_opening_stop
 ) -> None:
     from dinkster_library import LibraryClient
     from dinkster_supervisor.environment_runtime import (
+        desktop_engines,
         engine_assignments,
         engine_status,
         stop_engine,
     )
+    from dinkster_supervisor.environment_state import writer_lock
 
     fixture = build(tmp_path / "fixture", "fixture-cpu", free_port())
     monkeypatch.setattr(home_setup, "RELEASE_MIRROR", fixture["mirror"])
@@ -1747,6 +1749,10 @@ observed.preparation_progress = progress
                         await asyncio.sleep(0.05)
                     assert home.link.state == "ready", home.link.detail
                     assert home.target is not None and home.target.root == root
+                    with writer_lock(root, operation="desktop-update"):
+                        assert [row["name"] for row in desktop_engines(root, home.home_id)] == [
+                            "main"
+                        ]
                 else:
                     assert home.target is None
                 if cancelling:
