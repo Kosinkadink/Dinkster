@@ -31,19 +31,4 @@ runs:
     - name: Verify published Windows engine dependencies
       if: runner.os == 'Windows'
       shell: bash
-      run: |
-        python scripts/develop.py run -- python - <<'PY'
-        import tomllib
-        from importlib.metadata import version
-        from importlib.util import find_spec
-        from pathlib import Path
-
-        from tools.verify_pinned_inference import provider_pins
-
-        project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
-        for name, pin in provider_pins(project["project"]["dependencies"]).items():
-            assert find_spec(name.replace("-", "_")) is not None, f"{name}: module absent"
-            installed = version(name)
-            print(f"{name}: installed {installed}, required =={pin}", flush=True)
-            assert installed == pin, f"{name}: installed version mismatch"
-        PY
+      run: python scripts/develop.py run -- python tools/verify_pinned_inference.py

@@ -5,6 +5,7 @@ import ast
 import hashlib
 import importlib
 import importlib.metadata
+import importlib.util
 import re
 import subprocess
 import tomllib
@@ -189,6 +190,12 @@ def verify_installed(pin: str) -> None:
     for name, version in pins.items():
         if importlib.metadata.version(name) != version:
             raise RuntimeError(f"installed {name} differs from the inference wheel")
+        if importlib.util.find_spec(name.replace("-", "_")) is None:
+            raise RuntimeError(f"installed {name} module is absent")
+    if "dinkster-aimdo" in pins:
+        control = importlib.import_module("dinkster_aimdo.control")
+        if not callable(getattr(control, "trim_pool", None)):
+            raise RuntimeError("installed dinkster-aimdo lacks the required trim_pool API")
     package_root = Path(distribution.locate_file("dinkster_inference"))
     verify_source_contracts(package_root)
 
