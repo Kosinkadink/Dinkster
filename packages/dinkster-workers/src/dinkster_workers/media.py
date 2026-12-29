@@ -32,6 +32,7 @@ from dinkster_values import (
     parse_asset_type_id,
     parse_list_type_id,
     parse_tuple_type_id,
+    replace_value_leaves,
     runtime_type_atom,
     value_children,
 )
@@ -95,21 +96,27 @@ def record_media_expansion(
             owners[key] = ref(owner)
 
 
-async def reserve_media_input(value: Value, owners: dict[tuple[str, int], object]) -> None:
-    """Admit compact pixels and their float32 expansion before input adaptation."""
+async def reserve_media_input(value: Value, owners: dict[tuple[str, int], object]) -> Value:
+    """Admit pixels and return invocation-local decoded leaves for adaptation."""
     requests: list[ReservationRequest] = []
+    resolved: dict[int, Value] = {}
     for child in iter_value_tree(value):
         if child.type_id not in (IMAGE_TYPE, MASK_TYPE):
             continue
         if child.meta.get("storage_dtype") != "fp16":
             continue
         array = cast("Any", child.resolve())
+        if not isinstance(child.payload, PyObjPayload):
+            resolved[id(child)] = replace(child, payload=PyObjPayload(array))
         if is_edited_media(array):
             continue
         residency = await _reserve_source(array, owners)
         requests.append(ReservationRequest(residency, math.prod(array.shape) * 4))
     if requests:
         await reserve_image_conversion(requests)
+    # Keep codec bytes on the original envelope. Only this invocation reuses
+    # the admitted source; registry conversion still owns writable expansion.
+    return replace_value_leaves(value, lambda child: resolved.get(id(child), child))
 
 
 def _pixel_chunks(array: Any, limit: int = 65536) -> Iterator[Any]:

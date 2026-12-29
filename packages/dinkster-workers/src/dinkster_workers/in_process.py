@@ -1398,12 +1398,13 @@ class InProcessWorker:
         body's tree of values, as ``_build_body_kwargs`` builds it."""
 
         owners: dict[tuple[str, int], object] = {} if storage_owners is None else storage_owners
+        media_values: dict[str, Value] = {}
 
         def unwrap(input_id: str, value: Value) -> object:
             return self._unwrap(
                 invocation,
                 input_id,
-                value,
+                media_values.get(input_id, value),
                 diagnostics,
                 media_inputs,
                 allow_unresolved=base_schema.input_values,
@@ -1422,7 +1423,9 @@ class InProcessWorker:
                     and not spec.secret
                     and not spec.accepts_storage
                 ):
-                    await reserve_media_input(value, owners)
+                    prepared = await reserve_media_input(value, owners)
+                    if prepared is not value:
+                        media_values[input_id] = isolate_latents(prepared)
         invocation = replace(
             invocation,
             inputs={name: isolate_latents(value) for name, value in invocation.inputs.items()},
