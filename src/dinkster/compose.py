@@ -8203,6 +8203,22 @@ class ServingComposer:
         """Overlap complete trusted group startup with remaining surface validation."""
         if not self._startup:
             return
+        # A child executes pack entry points before hello or session adoption.
+        # Recheck the whole registered batch before launching its first group.
+        for record in self._records.values():
+            if not record.spec.require_catalog or not isinstance(record.worker, LazyWorker):
+                continue
+            catalog = read_catalog(record.manifest)
+            registered = record.worker.catalog
+            if (
+                catalog is None
+                or catalog.source != registered.source
+                or catalog.declarations != registered.declarations
+            ):
+                raise CompositionError(
+                    f"{record.manifest.name}: schema catalog changed or is missing; "
+                    "refresh its catalog and restart"
+                )
         for group, owner in self._group_owners.items():
             if owner._prelaunch_task is not None:
                 continue

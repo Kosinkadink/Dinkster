@@ -2051,6 +2051,79 @@ def test_sibling_execution_ownership_and_reload(tmp_path: Path, hosting: str) ->
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("catalog_change", ["deleted", "declarations"])
+def test_prelaunch_rechecks_all_catalogs_before_running_pack_entries(
+    tmp_path: Path, catalog_change: str
+) -> None:
+    from dinkster_workers.catalog import catalog_path, read_catalog
+    from dinkster_workers.manifest import load_manifest
+
+    specs = []
+    markers = []
+    for name in ("early", "later"):
+        pack = tmp_path / name
+        manifest = write_contract_manifest(pack, name, namespace=name, nodes_entry=f"{name}:NODES")
+        marker = tmp_path / f"{name}-imported"
+        (pack / f"{name}.py").write_text(
+            "import os\n"
+            "from pathlib import Path\n"
+            "from dinkster_api.v1 import Node, NodeSchema\n"
+            "Path(os.environ['IMPORT_MARKER']).touch()\n"
+            "class Probe(Node):\n"
+            "    @classmethod\n"
+            "    def define_schema(cls):\n"
+            f"        return NodeSchema(node_type='{name}.probe', body=())\n"
+            "NODES = (Probe,)\n",
+            encoding="ascii",
+        )
+        environment = {"PYTHONPATH": str(pack), "IMPORT_MARKER": str(marker)}
+        assert prepare_catalog(manifest, environment=environment).ok
+        assert marker.exists()
+        marker.unlink()
+        markers.append(marker)
+        specs.append(
+            PackSpec(
+                manifest,
+                env=environment,
+                require_catalog=True,
+                trust_reserved=True,
+                worker_group=name,
+                group_manifests=(manifest,),
+            )
+        )
+
+    async def scenario() -> None:
+        composer = ServingComposer()
+        try:
+            async with composer.stage_startup() as staged:
+                for spec in staged.order_pack_entries(specs):
+                    await staged.add_pack(spec)
+                manifest = load_manifest(specs[-1].manifest)
+                registered = read_catalog(manifest)
+                assert registered is not None
+                target = catalog_path(manifest.path)
+                if catalog_change == "deleted":
+                    target.unlink()
+                    assert read_catalog(manifest) is None
+                else:
+                    data = json.loads(target.read_text(encoding="utf-8"))
+                    data["declarations"]["schemas"].clear()
+                    target.write_text(json.dumps(data), encoding="utf-8")
+                    changed = read_catalog(manifest)
+                    assert changed is not None
+                    assert changed.source == registered.source
+                    assert changed.declarations != registered.declarations
+                with pytest.raises(
+                    CompositionError, match="later: schema catalog changed or is missing"
+                ):
+                    await staged.prelaunch_worker_groups()
+        finally:
+            await composer.close()
+        assert not any(marker.exists() for marker in markers)
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize("hosting", ["isolated", "group", "warming_group", "prelaunched_group"])
 def test_killed_catalog_worker_starts_again_for_the_next_run(
     tmp_path: Path, hosting: str, monkeypatch: pytest.MonkeyPatch
