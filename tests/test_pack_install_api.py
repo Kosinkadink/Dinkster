@@ -63,7 +63,8 @@ def test_browser_pack_space_refusal_preserves_retry_but_not_consumed_failures(
     entered, release = asyncio.Event(), asyncio.Event()
     failure = "pack-space-refused"
 
-    async def command(root: Path, *arguments: str) -> dict[str, object]:
+    async def command(root: Path, *arguments: str, owner: str | None = None) -> dict[str, object]:
+        assert owner is None
         if arguments[0] == "packs-plan":
             return {
                 "status": "planned",
