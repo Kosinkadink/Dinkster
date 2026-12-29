@@ -344,6 +344,8 @@ def parse_comfy_args(entry: str) -> tuple[str, ...]:
 def configure_comfy_args(arguments: Sequence[str]) -> None:
     """Enable inference parsing only after replacing the worker entry point's CLI."""
     sys.argv[:] = [sys.argv[0], *arguments]
+    if not arguments:
+        return
     try:
         options = importlib.import_module("dinkster_inference.options")
     except ModuleNotFoundError as exc:
