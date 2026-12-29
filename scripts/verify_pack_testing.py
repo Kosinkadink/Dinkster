@@ -19,7 +19,7 @@ def verify(wheels: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="pack-testing-", dir=root.parent) as directory:
         work = Path(directory)
         environment = work / "venv"
-        subprocess.run(["uv", "venv", "--python", "3.12", str(environment)], check=True)
+        subprocess.run(["uv", "venv", "--python", "3.14.10", str(environment)], check=True)
         python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         subprocess.run(
             ["uv", "pip", "install", "--python", str(python), *map(str, companions), "pytest"],

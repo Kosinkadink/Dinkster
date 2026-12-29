@@ -64,7 +64,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@v7
         with:
-          python-version: "3.12"
+          python-version: "3.14.10"
           activate-environment: true
       - name: Read the pinned sibling revisions
         run: jq -r 'to_entries[] | "\(.key)=\(.value)"' .github/ci-siblings.json >> "$GITHUB_ENV"
@@ -158,7 +158,7 @@ jobs:
         run: bash scripts/setup_probe_jail.sh
       - uses: astral-sh/setup-uv@v7
         with:
-          python-version: "3.12"
+          python-version: "3.14.10"
           activate-environment: true
       - name: Prepare contributor admission tooling
         run: |

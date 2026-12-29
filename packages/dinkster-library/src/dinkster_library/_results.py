@@ -151,6 +151,32 @@ def results(
 ) -> dict[str, object]:
     if operation in ("results.terminal.put", "results.terminal.get"):
         return _terminal(records, engine, operation, arguments)
+    if operation == "results.offers.put_many":
+        if set(arguments) != {"scope", "offers"} or not isinstance(arguments["offers"], list):
+            raise LibraryError("invalid", "result offer batch requires scope and offers")
+        scope = text(arguments["scope"], "result scope").strip()
+        documents = [_offer(raw, scope, engine) for raw in cast(list[object], arguments["offers"])]
+        encoded = [
+            json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            for document in documents
+        ]
+        with records.db:
+            records.db.execute("BEGIN IMMEDIATE")
+            records.db.executemany(
+                "INSERT INTO result_offers VALUES (?,?,?,?) ON CONFLICT(engine,token) DO NOTHING",
+                [
+                    (engine, scope, document["token"], raw)
+                    for document, raw in zip(documents, encoded, strict=True)
+                ],
+            )
+            for document, raw in zip(documents, encoded, strict=True):
+                saved = records.db.execute(
+                    "SELECT document FROM result_offers WHERE engine=? AND scope=? AND token=?",
+                    (engine, scope, document["token"]),
+                ).fetchone()
+                if saved is None or saved[0] != raw:
+                    raise LibraryError("conflict", "result publication is immutable")
+        return {"offers": documents}
     if operation not in (
         "results.offers.put",
         "results.offers.get",

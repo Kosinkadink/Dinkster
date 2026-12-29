@@ -2336,17 +2336,23 @@ def test_result_publications_keep_engine_scope_immutable_retries_and_reference_r
             pending = [
                 pool.submit(
                     first.call,
-                    "results.renditions.put",
+                    "results.offers.put_many",
                     scope="local",
-                    token=token,
-                    cacheKey="next",
-                    rendition=dict(rendition, digests=[later]),
+                    offers=[dict(offer, token="9a" * 16, digests=[later])],
                 ),
                 pool.submit(
                     second.call,
                     "results.offers.put",
                     scope="private",
                     offer=dict(second_offer, token="78" * 16, digests=[later]),
+                ),
+                pool.submit(
+                    first.call,
+                    "results.renditions.put",
+                    scope="local",
+                    token=token,
+                    cacheKey="next",
+                    rendition=dict(rendition, digests=[later]),
                 ),
             ]
             try:
@@ -2356,7 +2362,8 @@ def test_result_publications_keep_engine_scope_immutable_retries_and_reference_r
                 assert collector.call("projects.get", id="default")["project"] is not None
             finally:
                 collector.call("references.release", lease=reserved["lease"])
-            assert all(write.result(timeout=5)["created"] is True for write in pending)
+            assert len(cast(list[object], pending[0].result(timeout=5)["offers"])) == 1
+            assert all(write.result(timeout=5)["created"] is True for write in pending[1:])
         os.kill(first.pid, signal.SIGTERM)
         first.close()
         with LibraryClient(tmp_path) as restarted:
@@ -2383,6 +2390,104 @@ def test_result_publications_keep_engine_scope_immutable_retries_and_reference_r
             assert reserved["digests"] == [source, other, derived, child, later]
             collector.call("references.release", lease=reserved["lease"])
     assert not (tmp_path / "library.sqlite").exists()
+
+
+def test_result_offer_batch_rolls_back_conflicts_and_keeps_engine_scope(tmp_path: Path) -> None:
+    from dinkster_assets.records import ResultAssetOffer
+
+    engine = "12" * 16
+    digest = "blake3:" + "34" * 32
+    first = ResultAssetOffer.create("local", "run", 1, "node", "INT", 1, [], complete=True)
+    second = ResultAssetOffer.create("local", "run", 1, "node", "FILE", 1, [digest], complete=True)
+    third = ResultAssetOffer.create("local", "run", 1, "node", "BOOL", 1, [], complete=True)
+    documents = [offer.to_wire() for offer in (first, second)]
+    with LibraryClient(tmp_path) as helper, LibraryClient(tmp_path) as peer:
+        helper.call("references.engine.attach", engine=engine)
+        peer.call("references.engine.attach", engine="56" * 16)
+        arguments = {"scope": "local", "offers": documents}
+        saved = helper.call("results.offers.put_many", **arguments)
+        assert helper.call("results.offers.put_many", **arguments) == saved
+        for invalid in (
+            dict(second.to_wire(), outputId="changed"),
+            dict(second.to_wire(), scope="private"),
+            dict(second.to_wire(), engine="56" * 16),
+        ):
+            with pytest.raises(LibraryError):
+                helper.call(
+                    "results.offers.put_many", scope="local", offers=[third.to_wire(), invalid]
+                )
+            assert helper.call("results.offers.get", scope="local", token=third.token) == {
+                "offer": None
+            }
+        assert helper.call("results.offers.put_many", **arguments) == saved
+        assert peer.call("results.offers.get", scope="local", token=second.token) == {"offer": None}
+        assert helper.call("results.offers.get", scope="private", token=second.token) == {
+            "offer": None
+        }
+    with LibraryClient(tmp_path) as restarted:
+        restarted.call("references.engine.attach", engine=engine)
+        for offer, document in zip((first, second), documents, strict=True):
+            assert restarted.call("results.offers.get", scope="local", token=offer.token) == {
+                "offer": dict(document, engine=engine)
+            }
+
+
+@pytest.mark.parametrize("batch_capable", [False, True])
+def test_store_publications_work_with_optional_batch_capability(
+    tmp_path: Path, batch_capable: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_assets import AssetError, LibraryStore
+    from dinkster_assets.records import ResultAssetOffer
+
+    # A retained older helper neither advertises nor accepts the batch operation.
+    command = (
+        None
+        if batch_capable
+        else [
+            sys.executable,
+            "-c",
+            """
+import dinkster_library.client as client
+from dinkster_library._records import Records
+client.CAPABILITIES = tuple(c for c in client.CAPABILITIES if c != 'results.offers.put_many')
+dispatch = Records.dispatch
+def single_only(self, operation, *args, **kwargs):
+    if operation == 'results.offers.put_many':
+        raise client.LibraryError('operation', 'unsupported batch')
+    return dispatch(self, operation, *args, **kwargs)
+Records.dispatch = single_only
+from dinkster_library.__main__ import main
+main()
+""",
+        ]
+    )
+    with LibraryClient(tmp_path, command=command) as helper:
+        helper.call("references.engine.attach", engine="12" * 16)
+        store = LibraryStore(helper)
+        offers = [
+            ResultAssetOffer.create("local", "run", 1, "node", output, 1, [], complete=True)
+            for output in ("INT", "BOOL")
+        ]
+        assert store.record_result_offers("local", offers) == offers
+        single = store.offer_result_assets("local", "run", 1, "other", "INT", 1, [], complete=True)
+        assert store.result_asset_offer("local", single.token) == single
+        for offer in offers:
+            assert store.result_asset_offer("local", offer.token) == offer
+            assert store.result_asset_offer("private", offer.token) is None
+        if batch_capable:
+            call = helper.call
+
+            def ambiguous(operation: str, **arguments: object) -> dict[str, object]:
+                result = call(operation, **arguments)
+                if operation == "results.offers.put_many":
+                    raise LibraryError("timeout", "reply lost after commit")
+                return result
+
+            monkeypatch.setattr(helper, "call", ambiguous)
+            with pytest.raises(AssetError, match="reply lost after commit"):
+                store.record_result_offers("local", offers)
+            for offer in offers:
+                assert store.result_asset_offer("local", offer.token) == offer
 
 
 @pytest.mark.parametrize("state", ["completed", "failed", "cancelled"])

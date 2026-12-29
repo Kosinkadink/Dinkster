@@ -239,6 +239,9 @@ and the [registry operating notes](registry-operations.md).
 
 Run `./run.sh` on Linux/macOS or `.\run.ps1` on Windows. The launcher builds
 the pinned frontend and prepares a contributor snapshot with a live engine.
+Contributor bootstrap and CI use standard GIL CPython 3.14.10 and require uv
+0.13.6 or newer. Only Python 3.14 is tested; older versions may still work
+where the package minimum allows them.
 For setup and tools without a frontend build:
 
 ```sh
@@ -611,7 +614,7 @@ the pins together and remove the override, retaining the functional check.
 | Windows full-validation shards, PR runtime job and release install | Verified private Windows interpreter | Patched 3.53.1 |
 | Windows dependency receipt job | Published Windows CPU base | Patched 3.53.1 |
 | Windows acquisition bootstrap | uv CPython 3.14.10; no Dinkster database use | Unpatched bootstrap may carry 3.53.1 |
-| Linux root CI/full-validation and macOS release smoke | Floating uv `3.12` | PBS 20261026 CPython 3.12.14 carries 3.53.1 |
+| Linux root CI/full-validation and macOS release smoke | CPython 3.14.10 / cp314 | PBS 20261026 carries 3.53.1 |
 | Linux release runtime | CPython 3.14.10 | PBS 20261026 carries 3.53.1 |
 | OpenTimelineIO-only dependency checks, including Windows ARM64 | Floating uv `3.14`; no Dinkster stores | PBS 20261026 carries 3.53.1 |
 | Desktop environment client | Published platform base through `dinkster-env` | Windows base carries patched 3.53.1 |

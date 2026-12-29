@@ -192,7 +192,7 @@ jobs:
             python: "3.14.10"
           - os: macos
             runner: macos-latest
-            python: "3.12"
+            python: "3.14.10"
     steps:
       - name: Expose Git Bash on Windows
         if: runner.os == 'Windows'
