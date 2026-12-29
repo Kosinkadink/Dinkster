@@ -271,12 +271,18 @@ def probe(manifest_path: str, *, part: str | None = None) -> dict[str, Any]:
             from dinkster_protocol.lookups import lookup_functions, lookup_marks
 
             from .catalog import worker_declarations
-            from .host import load_choices, load_extension_contributions, load_skips
+            from .host import (
+                load_choices,
+                load_extension_contributions,
+                load_partner_catalog,
+                load_skips,
+            )
 
             choices = load_choices(manifest)
             report["catalog"] = worker_declarations(
                 SimpleNamespace(
                     schemas=pack_schemas,
+                    partner_catalog=load_partner_catalog(manifest),
                     combo_choices=choices.static,
                     lazy_choice_ids=tuple(choices.lazy),
                     compat_skips=load_skips(manifest),

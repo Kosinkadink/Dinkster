@@ -2197,6 +2197,103 @@ def test_killed_catalog_worker_starts_again_for_the_next_run(
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("grouped", [False, True])
+def test_partner_policy_reloads_with_worker_snapshot_and_keeps_admitted_runtime(
+    tmp_path: Path,
+    grouped: bool,
+) -> None:
+    from dinkster_registry import artifact_digest
+    from dinkster_schema import Input, NodeSchema, Output, TypeExpr, schema_to_wire
+    from dinkster_values import CORE_STRING
+
+    schema = NodeSchema(
+        "dinkster.remote.future.snapshot",
+        body=(
+            Input("quality", TypeExpr.concrete(CORE_STRING), default="fine"),
+            Output("result", TypeExpr.concrete(CORE_STRING)),
+        ),
+        io_bound=True,
+        idempotent=False,
+    )
+    manifest = tmp_path / "dinkster-pack.toml"
+    manifest.write_text(
+        '[pack]\nname="dinkster-nodes-remote"\nversion="0.0.26"\npublisher="dinkster"\n'
+        'engine=">=0.0.2.dev0,<2"\n'
+        'namespaces=["dinkster.remote"]\nnode-source="remote-gateway-catalog"\n'
+        '[pack.capabilities]\n"remote.partner-catalog"="1.0.0"\n'
+        '[pack.entry]\nnodes="snapshot_pack:NODES"\npartner_catalog="snapshot_pack:policy"\n'
+    )
+    (tmp_path / "schema.json").write_text(json.dumps(schema_to_wire(schema)))
+    (tmp_path / "snapshot_pack.py").write_text(
+        "import json\nfrom pathlib import Path\nfrom dataclasses import replace\n"
+        "from dinkster_api.v1 import Node, schema_from_wire\n"
+        "ROOT = Path(__file__).parent\n"
+        "class Remote(Node):\n"
+        "    @classmethod\n"
+        "    def define_schema(cls):\n"
+        "        schema = schema_from_wire(json.loads((ROOT / 'schema.json').read_text()))\n"
+        "        return replace(schema, input_values=False)\n"
+        "NODES = [Remote]\n"
+        "def policy(): return json.loads((ROOT / 'policy.json').read_text())\n"
+    )
+    policy = {
+        "version": 1,
+        "generation": True,
+        "selectors": ["quality"],
+        "presence": [],
+        "nativeAssetInputs": {},
+        "unit": "image",
+    }
+    snapshot = {
+        "epoch": 1,
+        "nodes": {
+            schema.node_type: {
+                "schema": schema_to_wire(schema),
+                "signature": schema_signature(schema),
+                "partner": policy,
+            }
+        },
+    }
+    (tmp_path / "policy.json").write_text(json.dumps(snapshot))
+
+    async def scenario() -> None:
+        composer = ServingComposer()
+        spec = PackSpec(
+            manifest,
+            trust_reserved=True,
+            env={"PYTHONPATH": os.pathsep.join((str(tmp_path), os.environ.get("PYTHONPATH", "")))},
+            worker_group="partner" if grouped else None,
+            group_manifests=(manifest,) if grouped else (),
+            packs={
+                "dinkster-nodes-remote": PackInfo(
+                    "Remote",
+                    publisher="dinkster",
+                    version="0.0.26",
+                    artifact_digest=artifact_digest(b"synthetic installed artifact"),
+                )
+            },
+        )
+        try:
+            await composer.add_pack(spec)
+            pinned = composer.composition.make_engine(lambda event: None).pin_execution()
+            assert pinned.partner_nodes[schema.node_type].generation
+            policy["generation"] = False
+            snapshot["epoch"] = 2
+            (tmp_path / "policy.json").write_text(json.dumps(snapshot))
+            await composer.reload_pack("dinkster-nodes-remote", spec)
+            current = composer.composition.make_engine(lambda event: None).pin_execution()
+            assert not current.partner_nodes[schema.node_type].generation
+            assert pinned.partner_nodes[schema.node_type].generation
+            assert pinned.schemas is not None and current.schemas is not None
+            assert schema_signature(pinned.schemas[schema.node_type]) == schema_signature(
+                current.schemas[schema.node_type]
+            )
+        finally:
+            await composer.close()
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize("offline", [False, True])
 def test_remote_catalog_pack_announces_live_nodes_instead_of_prepared_schemas(
     tmp_path: Path,

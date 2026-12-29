@@ -2608,6 +2608,8 @@ def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str,
         # attaches pack ids at collection, so a node cannot claim a pack.
         # The key is always present ("core" included) by frontend contract.
         entry["pack"] = pack_id
+        if partner := execution.partner_nodes.get(type_id):
+            entry["partner"] = partner.to_wire()
         if native_inputs := execution.native_asset_inputs.get(type_id):
             entry["nativeAssetInputs"] = dict(native_inputs)
         if (pack_id, type_id) in documented_nodes:
@@ -3866,6 +3868,7 @@ async def handle_submit(
                 preflight_graph,
                 targets,
                 execution.schemas,
+                partner_nodes=execution.partner_nodes,
                 native_asset_inputs=execution.native_asset_inputs,
             )
             if plan["calls"] and (

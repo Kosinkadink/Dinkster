@@ -530,6 +530,7 @@ def load_pack(
                 manifest.choices_entry,
                 manifest.consumers_entry,
                 manifest.reservations_entry,
+                manifest.partner_catalog_entry,
             )
             if entry is not None
         )
@@ -611,6 +612,7 @@ def load_pack(
         # served per fetch by the in-process worker itself.
         choices = load_choices(manifest, resolve=resolve_pack_entry)
         consumers = load_consumers(manifest, resolve=resolve_pack_entry)
+        partner_catalog = load_partner_catalog(manifest, resolve=resolve_pack_entry)
         # Boundary workers acquire their lease in serve_connection instead.
         planner = (
             load_planner(manifest, resolve=resolve_pack_entry) if reservations is not None else None
@@ -641,6 +643,7 @@ def load_pack(
                 )
             ),
             schemas=default_schemas,
+            partner_catalog=partner_catalog,
         )
         arm_workers: dict[str, InProcessWorker] = {}
         declared_arms = dict(manifest.arms)
@@ -788,6 +791,17 @@ class LoadedChoices(NamedTuple):
 
     static: dict[str, tuple[str, ...]]
     lazy: dict[str, Callable[[], Sequence[str]]]
+
+
+def load_partner_catalog(
+    manifest: PackManifest, *, resolve: Callable[[str], object] | None = None
+) -> object:
+    if manifest.partner_catalog_entry is None:
+        return None
+    provider = (resolve or resolve_entry)(manifest.partner_catalog_entry)
+    if not callable(provider):
+        raise ManifestError("partner_catalog entry must be callable")
+    return provider()
 
 
 def load_choices(
@@ -1395,6 +1409,9 @@ async def serve_connection(
         "lazyStatus": True,
         "imageStorageFloat16": True,
         "partnerOperations": PARTNER_OPERATIONS_VERSION,
+        **(
+            {"partnerCatalog": worker.partner_catalog} if worker.partner_catalog is not None else {}
+        ),
         **({"softHandles": True} if use_soft_handles else {}),
         # This process lifetime's identity: the same token resident codecs
         # stamp as RESOURCE_OWNER_META_KEY on the envelopes they produce, so

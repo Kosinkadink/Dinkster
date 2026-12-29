@@ -154,6 +154,11 @@ def worker_declarations(worker: Any) -> dict[str, Any]:
     arms = cast("Mapping[str, tuple[str, ...]]", worker.body_arms or {})
     return {
         "schemas": {name: schema_to_wire(schema) for name, schema in worker.schemas.items()},
+        **(
+            {"partnerCatalog": worker.partner_catalog}
+            if getattr(worker, "partner_catalog", None) is not None
+            else {}
+        ),
         "registeredTypes": sorted(getattr(worker, "registered_types", ())),
         "residentTypes": sorted(getattr(worker, "resident_types", ())),
         "comboChoices": {name: list(values) for name, values in worker.combo_choices.items()},

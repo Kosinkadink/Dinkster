@@ -150,6 +150,7 @@ from dinkster_protocol.pack_functions import (
     declared_call,
 )
 from dinkster_protocol.pack_surfaces import PACK_EVENTS_SURFACE, PACK_ROUTES_SURFACE, PackRoute
+from dinkster_protocol.partner_operations import PartnerMetadata
 from dinkster_registry import (
     ComposedPack,
     CompositionGeneration,
@@ -268,7 +269,8 @@ from .extension_assets import read_module, resolve_frontend_modules
 from .lazy_worker import CatalogTypeRegistry, LazyWorker
 from .native_policy import NativeDispatchPolicy, select_resident_producer
 from .pack_spec import PackSpec, shared_process_refusal
-from .packs import first_party_pack_metadata, native_asset_inputs, pack_info_from_manifest
+from .packs import first_party_pack_metadata, pack_info_from_manifest
+from .partner_catalog import load_partner_catalog
 from .remotes import RemoteSpec
 from .scoped_pack_calls import ScopedPackResources, ScopedPackWorker, scoped_pack_worker
 
@@ -1214,6 +1216,7 @@ class _PackRecord:
     tenant_registrations: _PackTenantRegistry | None = None
     owns_tenant_registrations: bool = True
     record_makers: Mapping[str, type[Node]] = field(default_factory=dict)
+    partner_nodes: Mapping[str, PartnerMetadata] = field(default_factory=dict)
 
 
 PackContractInput = tuple[PackManifest, PackSpec]
@@ -3895,16 +3898,19 @@ class ServingComposer:
         self._runtime_seat.publish(
             ExecutionRuntime(
                 worker=worker,
+                partner_nodes=MappingProxyType(
+                    {
+                        node_type: partner
+                        for record in self._records.values()
+                        for node_type, partner in record.partner_nodes.items()
+                    }
+                ),
                 native_asset_inputs=MappingProxyType(
                     {
-                        node_type: MappingProxyType(inputs)
+                        node_type: partner.native_asset_inputs
                         for record in self._records.values()
-                        for node_type, inputs in native_asset_inputs(
-                            record.manifest,
-                            record.worker.schemas,
-                            record.delta.packs.get(record.manifest.name, PackInfo(display_name="")),
-                            trusted=record.spec.trust_reserved,
-                        ).items()
+                        for node_type, partner in record.partner_nodes.items()
+                        if partner.native_asset_inputs
                     }
                 ),
                 node_unavailability={
@@ -5606,6 +5612,13 @@ class ServingComposer:
             self._validate_body_arms(manifest, worker)
             self._validate_schema_only(manifest, worker)
             self._validate_executes(manifest, worker)
+            partner_nodes = load_partner_catalog(
+                manifest,
+                worker.schemas,
+                spec_packs.get(manifest.name, PackInfo(display_name="")),
+                getattr(worker, "partner_catalog", None) if not self._runtime_offline else None,
+                trusted=spec.trust_reserved,
+            )
             self._register_worker_types(staged_registry, manifest, worker)
             delta_schemas: dict[str, NodeSchema] = {}
             delta_node_packs: dict[str, str] = {}
@@ -5741,6 +5754,7 @@ class ServingComposer:
             ),
             owns_tenant_registrations=reused_in_process is None,
             record_makers=makers,
+            partner_nodes=partner_nodes,
         )
         staged_records = {**self._records, manifest.execution_id: record}
         topology: Topology | None = None
@@ -6730,6 +6744,13 @@ class ServingComposer:
                 self._validate_body_arms(manifest, worker)
                 self._validate_schema_only(manifest, worker)
                 self._validate_executes(manifest, worker, replacing=name)
+                partner_nodes = load_partner_catalog(
+                    manifest,
+                    worker.schemas,
+                    spec_packs.get(manifest.name, PackInfo(display_name="")),
+                    getattr(worker, "partner_catalog", None) if not self._runtime_offline else None,
+                    trusted=spec.trust_reserved,
+                )
                 delta_schemas: dict[str, NodeSchema] = {}
                 delta_node_packs: dict[str, str] = {}
                 for node_type, schema in worker.schemas.items():
@@ -6850,6 +6871,7 @@ class ServingComposer:
                 extension=manifest.extension if manifest.extension_declared else None,
                 extension_contributions=worker.extension_contributions,
                 record_makers=makers,
+                partner_nodes=partner_nodes,
             )
             staged_records = dict(self._records)
             del staged_records[name]
@@ -7222,6 +7244,15 @@ class ServingComposer:
                     extension=manifest.extension if manifest.extension_declared else None,
                     extension_contributions=member.extension_contributions,
                     record_makers=makers,
+                    partner_nodes=load_partner_catalog(
+                        manifest,
+                        member.schemas,
+                        spec_packs.get(manifest.name, PackInfo(display_name="")),
+                        getattr(member, "partner_catalog", None)
+                        if not self._runtime_offline
+                        else None,
+                        trusted=member_spec.trust_reserved,
+                    ),
                 )
             staged_owners = {
                 node_type: pack

@@ -260,6 +260,10 @@ class IsolatedWorker(SessionWorker):
         """RPC-clean extension contribution descriptors from worker hello."""
         return self._session.extension_contributions
 
+    @property
+    def partner_catalog(self) -> object:
+        return self._session.partner_catalog
+
     async def start(self) -> None:
         if self._proc is not None:
             raise RuntimeError("IsolatedWorker already started")
@@ -519,6 +523,10 @@ class GroupMemberWorker(SessionWorker):
     @property
     def extension_contributions(self):
         return self._session.extension_contributions
+
+    @property
+    def partner_catalog(self) -> object:
+        return self._session.partner_catalog
 
     async def prepare(self, node_types: Sequence[str]) -> None:
         await self._session.prepare(node_types)

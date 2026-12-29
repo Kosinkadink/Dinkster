@@ -117,6 +117,9 @@ class BoundPartnerOperation:
         selectors = cast(Mapping[str, object], call["inputs"])
         if any(bound.inputs.get(name) != value for name, value in selectors.items()):
             raise AccountError("Partner selectors differ from the admitted call plan")
+        provided = cast(Mapping[str, object], call.get("providedInputs", {}))
+        if any(bool(bound.inputs.get(name)) != value for name, value in provided.items()):
+            raise AccountError("Partner input presence differs from the admitted call plan")
         previous = run._operations.setdefault(invocation.node_id, bound)
         if previous.inputs != bound.inputs or previous.step_id != bound.step_id:
             raise AccountError("Partner retry changed the original invocation")

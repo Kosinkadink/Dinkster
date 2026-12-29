@@ -147,6 +147,7 @@ class LazyWorker:
     def __getattr__(self, name: str) -> Any:
         if name in (
             "schemas",
+            "partner_catalog",
             "combo_choices",
             "lazy_choice_ids",
             "compat_skips",

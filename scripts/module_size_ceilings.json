@@ -1,7 +1,7 @@
 {
   "packages/dinkster-engine/src/dinkster_engine/engine.py": 4700,
   "packages/dinkster-engine/src/dinkster_engine/engine.py::Engine._execute_dag": 650,
-  "packages/dinkster-engine/src/dinkster_engine/engine.py::Engine._run_node": 924,
+  "packages/dinkster-engine/src/dinkster_engine/engine.py::Engine._run_node": 925,
   "packages/dinkster-engine/src/dinkster_engine/engine.py::Engine._run_region": 550,
   "packages/dinkster-schema/src/dinkster_schema/model.py": 3400,
   "packages/dinkster-schema/src/dinkster_schema/replace.py::validate_replacement_references": 750,

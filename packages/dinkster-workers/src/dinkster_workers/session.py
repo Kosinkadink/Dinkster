@@ -417,6 +417,7 @@ class PackDeclarations:
         self, declarations: Mapping[str, Any], *, role: str = "catalog", pack: str = "pack"
     ) -> None:
         self.declarations = dict(declarations)
+        self.partner_catalog: object = declarations.get("partnerCatalog")
         schemas_wire = declarations.get("schemas")
         if not isinstance(schemas_wire, dict):
             raise RuntimeError(f"{role} '{pack}' hello carried no schemas")
@@ -683,6 +684,7 @@ class BoundarySession:
         self._blob_store: ValueStore | None = None
         self._blob_transfer: BlobTransfer | None = None
         self._schemas: dict[str, NodeSchema] | None = None
+        self.partner_catalog: object = None
         self._combo_choices: dict[str, tuple[str, ...]] = {}
         self._renditions: tuple[RenditionDeclaration, ...] = ()
         self._registered_types: tuple[str, ...] = ()
@@ -1107,6 +1109,7 @@ class BoundarySession:
                     f"{self._role} '{self._pack}' hello carried malformed declaredAssets: {exc}"
                 ) from exc
         self._extension_contributions = declarations.extension_contributions
+        self.partner_catalog = declarations.partner_catalog
         if "attentionRouteToken" in header:
             try:
                 self._attention_route_token = attention_route_token_from_wire(

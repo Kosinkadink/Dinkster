@@ -103,7 +103,7 @@ from dinkster_protocol import (
     resolve_attention_runtime_status,
     use_transient_cache_writes,
 )
-from dinkster_protocol.partner_operations import PARTNER_GENERATION_NODES, PartnerOperation
+from dinkster_protocol.partner_operations import PartnerMetadata, PartnerOperation
 from dinkster_protocol.run_control import InvocationLease
 from dinkster_schema import (
     ColorWidget,
@@ -340,6 +340,8 @@ class ExecutionRuntime:
     graph_compiler_registry: GraphCompilerRegistrySnapshot = GraphCompilerRegistrySnapshot()
     graph_compile_transport: GraphCompileTransport | None = None
     schemas: Mapping[str, NodeSchema] | None = None
+    partner_nodes: Mapping[str, PartnerMetadata] = field(default_factory=dict[str, PartnerMetadata])
+    """Host-validated Gateway policy, pinned with the installed schema generation."""
     native_asset_inputs: Mapping[str, Mapping[str, str]] = field(
         default_factory=dict[str, Mapping[str, str]]
     )
@@ -2312,7 +2314,8 @@ class Engine:
             for output in schema.outputs
         )
         generation_scope = self._runtime().partner_generation_scope
-        generation = generation_scope is not None and node.node_type in PARTNER_GENERATION_NODES
+        partner = self._runtime().partner_nodes.get(node.node_type)
+        generation = generation_scope is not None and partner is not None and partner.generation
         generation_identity = json.dumps((generation_scope, label)) if generation else None
         key = self._cache_key(
             schema,

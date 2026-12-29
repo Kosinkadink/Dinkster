@@ -2208,6 +2208,8 @@ class PackManifest:
     """Internal execution selector; publication identity remains ``name``."""
     parts: tuple[PackManifest, ...] = ()
     """Additional execution parts from the same artifact and version."""
+    partner_catalog_entry: str | None = None
+    """Optional snapshot-bound partner declarations; authority is checked by the host."""
 
     @property
     def execution_id(self) -> str:
@@ -2826,6 +2828,13 @@ def _parse_manifest(pack: dict[str, object], manifest_path: Path) -> PackManifes
         raise ManifestError(
             f"{manifest_path}: [pack.entry] schema_reload must be a 'module:attr' string"
         )
+    partner_catalog_entry = entry.get("partner_catalog")
+    if partner_catalog_entry is not None and (
+        not isinstance(partner_catalog_entry, str) or ":" not in partner_catalog_entry
+    ):
+        raise ManifestError(
+            f"{manifest_path}: [pack.entry] partner_catalog must be a 'module:attr' string"
+        )
     source_staging_entry = entry.get("source_staging")
     if source_staging_entry is not None and (
         not isinstance(source_staging_entry, str) or ":" not in source_staging_entry
@@ -2909,6 +2918,7 @@ def _parse_manifest(pack: dict[str, object], manifest_path: Path) -> PackManifes
         skips_entry=skips_entry,
         telemetry_entry=telemetry_entry,
         schema_reload_entry=schema_reload_entry,
+        partner_catalog_entry=partner_catalog_entry,
         arm_nodes_entry=arm_nodes_entry,
         source_staging_entry=source_staging_entry,
         requires=tuple(cast("list[str]", requires_raw)),

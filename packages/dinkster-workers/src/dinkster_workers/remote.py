@@ -471,6 +471,10 @@ class RemoteWorker(SessionWorker):
         return self._session.extension_contributions
 
     @property
+    def partner_catalog(self) -> object:
+        return self._session.partner_catalog
+
+    @property
     def instance_token(self) -> str | None:
         return self._session.instance_token
 

@@ -12,6 +12,7 @@ from dinkster_graph import AbsentInput, Graph, GraphNode, Link, RegionNode, vali
 from dinkster_graph.counts import ListCounts
 from dinkster_graph.model import PORTS_NODE_ID, literal_value
 from dinkster_graph.plan import output_node_targets, reachable_from
+from dinkster_protocol.partner_operations import PartnerMetadata
 from dinkster_schema import NodeSchema
 from dinkster_schema.formula import UNKNOWN
 
@@ -25,23 +26,6 @@ class PartnerRunService(Protocol):
     async def finish_run(self, run_id: str) -> None: ...
 
 
-PARTNER_SELECTORS = {
-    "dinkster.remote.nanobanana.image": ("model",),
-    "dinkster.remote.nanobanana3.image": ("resolution",),
-    "dinkster.remote.kling45.video": ("resolution", "duration"),
-    "dinkster.remote.seedance26.video": ("resolution", "duration"),
-    "dinkster.remote.seedance.video": ("model", "task_type", "draft", "draft_job_id"),
-    "dinkster.remote.seedance.asset_group": (),
-    "dinkster.remote.seedance.image_asset": (),
-    "dinkster.remote.seedance.video_asset": (),
-}
-_MEDIA = (
-    "image",
-    "first_frame_asset_id",
-    "reference_images",
-    "reference_videos",
-    "reference_audios",
-)
 _ITERATION_VALUE = object()
 _MAX_PLAN_VISITS = 10_000
 
@@ -123,6 +107,7 @@ def partner_call_plan(
     targets: Sequence[str],
     schemas: Mapping[str, NodeSchema],
     *,
+    partner_nodes: Mapping[str, PartnerMetadata] | None = None,
     native_asset_inputs: Mapping[str, Mapping[str, str]] | None = None,
 ) -> dict[str, object]:
     """Draft call specifications, not a gateway manifest or execution authority."""
@@ -311,18 +296,19 @@ def partner_call_plan(
                         port: child.output(node.outputs[port].source) for port in node.state_ports
                     }
                 continue
-            selecting = PARTNER_SELECTORS.get(node.node_type)
-            if selecting is None:
+            partner = (partner_nodes or {}).get(node.node_type)
+            if partner is None:
                 if node.node_type.startswith("dinkster.remote."):
                     problem(document_path, "partner-unsupported-operation")
                 continue
             schema = schemas[node.node_type]
             inputs: dict[str, object] = {}
             unresolved = False
-            for port in selecting:
-                if schema.input(port) is None:
-                    continue
+            for port in partner.selectors:
                 value = scope.input(node_id, port)
+                spec = schema.input(port)
+                if value is None and spec is not None and not spec.required:
+                    continue
                 if value is UNKNOWN or value is _ITERATION_VALUE:
                     if value is _ITERATION_VALUE:
                         binding_reads += 1
@@ -331,32 +317,23 @@ def partner_call_plan(
                 else:
                     inputs[port] = value
             provided: dict[str, bool] = {}
-            if (
-                node.node_type == "dinkster.remote.nanobanana3.image"
-                and schema.input("mask") is not None
-                and isinstance(node.inputs.get("mask"), Link)
-            ):
-                provided["mask"] = True
-            if node.node_type == "dinkster.remote.seedance.video":
-                for port in _MEDIA:
-                    if schema.input(port) is not None:
-                        raw = node.inputs.get(port)
-                        provided[port] = isinstance(raw, Link) or bool(literal_value(raw))
-                if schema.input("reference_assets") is not None:
-                    value = scope.input(node_id, "reference_assets")
-                    if (
-                        value is UNKNOWN or value is _ITERATION_VALUE
-                    ) and "reference_assets" in node.inputs:
-                        if value is _ITERATION_VALUE:
-                            binding_reads += 1
-                        problem(document_path, "partner-executed-selector", "reference_assets")
-                        unresolved = True
-                    elif value is not UNKNOWN:
-                        inputs["reference_assets"] = value
+            for port in partner.presence:
+                spec = schema.input(port)
+                raw = node.inputs.get(port, spec.default if spec is not None else None)
+                provided[port] = isinstance(raw, Link) or (
+                    not isinstance(raw, AbsentInput) and bool(literal_value(raw))
+                )
             if maximum is None:
                 for loop in unbounded_loops:
                     problem(loop, "partner-unbounded-count")
             if unresolved:
+                continue
+            try:
+                partner.validate_settings(
+                    schema, partner.selectors, inputs, authenticated_legacy=not partner.generation
+                )
+            except ValueError:
+                problem(document_path, "partner-invalid-selector")
                 continue
             calls.append(
                 {

@@ -274,8 +274,10 @@ class InProcessWorker:
         reservations: ReservationService | None = None,
         planner: ReservationPlanner | None = None,
         schemas: Mapping[str, NodeSchema] | None = None,
+        partner_catalog: object = None,
     ) -> None:
         self._node_types = dict(node_types)
+        self.partner_catalog = partner_catalog
         self._reservations = reservations
         self._planner = planner
         self._governor: MemoryGovernor | None = None

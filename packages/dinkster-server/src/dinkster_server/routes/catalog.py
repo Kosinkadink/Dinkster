@@ -11,6 +11,7 @@ from typing import cast
 
 from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, DummyCookieJar, web
 from dinkster_library import LibraryError
+from dinkster_protocol.partner_operations import PartnerMetadata
 from dinkster_schema import combo_choices_json_bytes
 from dinkster_store.http_endpoints import EndpointError, Routes
 
@@ -44,26 +45,20 @@ class NodesQuery:
 class EstimateQuery:
     node_type: str
     schema_version: int
-    resolution: str
-    duration: int | None = None
+    settings: str
+    provided_inputs: str
 
     def __post_init__(self) -> None:
         if (
             not self.node_type.startswith("dinkster.remote.")
             or len(self.node_type) > 256
             or self.schema_version < 1
-            or not 1 <= len(self.resolution) <= 32
-            or not self.resolution.isascii()
-            or not self.resolution.isalnum()
         ):
-            raise ValueError("Choose a remote node version and resolution.")
-        if self.duration is not None:
-            minimum, maximum = {
-                "dinkster.remote.kling45.video": (3, 45),
-                "dinkster.remote.seedance26.video": (4, 30),
-            }.get(self.node_type, (1, 0))
-            if not minimum <= self.duration <= maximum:
-                raise ValueError("Choose a supported integer video duration.")
+            raise ValueError("Choose a remote node version.")
+        for document in (self.settings, self.provided_inputs):
+            if len(document.encode("utf-8")) > 8192 or not isinstance(json.loads(document), dict):
+                raise ValueError("Estimate selections must be bounded JSON objects.")
+            json.dumps(json.loads(document), allow_nan=False)
 
 
 async def _estimate_document(response: ClientResponse) -> dict[str, object]:
@@ -72,6 +67,7 @@ async def _estimate_document(response: ClientResponse) -> dict[str, object]:
     except asyncio.IncompleteReadError as error:
         value: object = json.loads(error.partial)
         if isinstance(value, dict):
+            json.dumps(value, allow_nan=False)
             return cast("dict[str, object]", value)
         raise ValueError("Estimate response must be an object.") from error
     raise ValueError("Estimate response exceeds 64 KiB.")
@@ -87,19 +83,19 @@ async def _estimate_document(response: ClientResponse) -> dict[str, object]:
 async def estimate(request: web.Request, *, query: EstimateQuery) -> web.Response:
     """Read advisory retail data without crossing execution or credential boundaries."""
     headers = {"Cache-Control": "no-store"}
-    settings: dict[str, object] = {"resolution": query.resolution}
+    settings = cast("dict[str, object]", json.loads(query.settings))
+    provided = cast("dict[str, object]", json.loads(query.provided_inputs))
     params = {
         "nodeType": query.node_type,
         "schemaVersion": str(query.schema_version),
-        "resolution": query.resolution,
+        "settings": json.dumps(settings, allow_nan=False, separators=(",", ":")),
+        "providedInputs": json.dumps(provided, allow_nan=False, separators=(",", ":")),
     }
-    if query.duration is not None:
-        settings["duration"] = query.duration
-        params["duration"] = str(query.duration)
     selection: dict[str, object] = {
         "nodeType": query.node_type,
         "schemaVersion": query.schema_version,
         "settings": settings,
+        "providedInputs": provided,
     }
 
     def unavailable(reason: str) -> web.Response:
@@ -110,6 +106,25 @@ async def estimate(request: web.Request, *, query: EstimateQuery) -> web.Respons
     schema = request.app[STATE_KEY].schemas.get(query.node_type)
     if schema is None or schema.version != query.schema_version:
         return unavailable("node_unavailable")
+    partner = request.app[STATE_KEY].engine.pin_execution().partner_nodes.get(query.node_type)
+    if partner is None:
+        return unavailable("node_unavailable")
+    if (
+        set(settings) - set(partner.selectors)
+        or set(provided) - set(partner.presence)
+        or any(type(value) is not bool for value in provided.values())
+    ):
+        raise EndpointError(
+            400,
+            "invalid-estimate-selection",
+            "Choose declared partner selectors and input presence.",
+        )
+    try:
+        PartnerMetadata.validate_settings(schema, partner.selectors, settings)
+    except ValueError:
+        raise EndpointError(
+            400, "invalid-estimate-selection", "Choose valid partner selectors."
+        ) from None
     services = request.app.get(ESTIMATE_SERVICES_KEY)
     if services is None:
         return unavailable("service_unavailable")
@@ -138,7 +153,11 @@ async def estimate(request: web.Request, *, query: EstimateQuery) -> web.Respons
                 value = await _estimate_document(response)
     except (ClientError, TimeoutError, ValueError):
         return unavailable("estimate_unavailable")
-    if any(value.get(key) != item for key, item in selection.items()):
+    if any(
+        json.dumps(value.get(key), sort_keys=True, allow_nan=False)
+        != json.dumps(item, sort_keys=True, allow_nan=False)
+        for key, item in selection.items()
+    ):
         return unavailable("estimate_unavailable")
     amount = value.get("amountUc")
     reason = value.get("unavailableReason")
@@ -182,7 +201,13 @@ async def nodes(request: web.Request, *, query: NodesQuery) -> web.Response:
     wire = nodes_wire(state, enabled)
     consent = request.app.get(RUN_CONSENT_KEY)
     if consent is not None:
-        discovery = consent.discovery(cast("dict[str, object]", wire["nodes"]))
+        discovery = consent.discovery(
+            [
+                node_type
+                for node_type, entry in cast("dict[str, dict[str, object]]", wire["nodes"]).items()
+                if "partner" in entry
+            ]
+        )
         if discovery is not None:
             wire["runConsent"] = discovery
     library = request.app.get(LIBRARY_KEY)
