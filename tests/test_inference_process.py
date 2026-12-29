@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import importlib
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from types import ModuleType, SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from dinkster_inference_wire import process
@@ -126,3 +127,52 @@ def test_inference_requires_dynamic_cuda_and_retries_failed_setup(
         assert not memory.aimdo_enabled
         assert patcher.CoreModelPatcher is static
         assert args.cpu is (device == "cpu")
+
+
+@pytest.mark.parametrize(
+    ("inference", "grad"), [(False, True), (False, False), (True, False), (True, True)]
+)
+def test_managed_weight_placement_tracks_inference_copies_and_preserves_explicit_grad(
+    inference: bool, grad: bool
+) -> None:
+    torch = cast("Any", pytest.importorskip("torch"))
+    process.initialize_inference_process()
+    management = cast("Any", importlib.import_module("dinkster_inference.model_management"))
+    source = torch.tensor([2.0, -5.0], requires_grad=True)
+
+    def modes() -> tuple[bool, bool]:
+        return torch.is_inference_mode_enabled(), torch.is_grad_enabled()
+
+    def copy_weight(fail: bool = False) -> Any:
+        assert modes() == ((inference, grad) if grad else (False, False))
+        weight = source.to(dtype=torch.float64, copy=True)
+        if fail:
+            raise RuntimeError("placement failed")
+        return weight
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker_modes = pool.submit(modes).result(timeout=10)
+        with torch.inference_mode(inference), torch.set_grad_enabled(grad):
+            with management.managed_weight_placement():
+                copy = management.capture_worker_call(copy_weight)
+            assert modes() == (inference, grad)
+            weight = pool.submit(copy).result(timeout=10)
+            with pytest.raises(RuntimeError, match="placement failed"):
+                with management.managed_weight_placement():
+                    raise RuntimeError("placement failed")
+            assert modes() == (inference, grad)
+            with pytest.raises(RuntimeError, match="placement failed"):
+                pool.submit(copy, True).result(timeout=10)
+            assert modes() == (inference, grad)
+        assert pool.submit(modes).result(timeout=10) == worker_modes
+    assert torch.is_inference(weight) is (inference and grad)
+    if not torch.is_inference(weight):
+        version = weight._version
+        with torch.no_grad():
+            weight.add_(3)
+        assert weight._version == version + 1
+    if grad and not inference:
+        weight.sum().backward()
+        torch.testing.assert_close(source.grad, torch.ones_like(source), rtol=0, atol=0)
+    else:
+        assert weight.grad_fn is None and source.grad is None
