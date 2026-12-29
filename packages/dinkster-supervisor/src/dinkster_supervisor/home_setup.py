@@ -65,7 +65,9 @@ def library_refusal(root: Path | None = None) -> dict[str, str] | None:
     }
 
 
-async def environment_command(root: Path, *arguments: str) -> dict[str, object]:
+async def environment_command(
+    root: Path, *arguments: str, owner: str | None = None
+) -> dict[str, object]:
     context = installation_context(root)
     command = [
         sys.executable,
@@ -92,6 +94,7 @@ async def environment_command(root: Path, *arguments: str) -> dict[str, object]:
             "--json",
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
+            env={**os.environ, "DINKSTER_LAUNCHING_HOME": owner} if owner else None,
         )
     )
     planning = "--plan" in arguments
@@ -290,6 +293,7 @@ class SetupJobs:
         self,
         completed: Callable[[Path], Awaitable[None]],
         *,
+        owner: str,
         prepare: Callable[[str], Awaitable[None]] | None = None,
         installations: Callable[[], frozenset[Path]] | None = None,
         updated: Callable[[Path], Awaitable[None]] | None = None,
@@ -298,6 +302,7 @@ class SetupJobs:
         removed: Callable[[Path], Awaitable[None]] | None = None,
     ) -> None:
         self._completed = completed
+        self._owner = owner
         self._prepare = prepare
         self._installations = installations
         self._updated = updated
@@ -944,6 +949,8 @@ class SetupJobs:
                         if operation not in {"check", "packs-plan", "packs-apply"}
                         else ()
                     ),
+                    # Setup launches the first engine before Home opens the installation.
+                    owner=self._owner if operation == "setup" and context is None else None,
                 )
             if result["status"] == "cancelled":
                 identity = (
