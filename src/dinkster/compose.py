@@ -270,6 +270,7 @@ from .native_policy import NativeDispatchPolicy, select_resident_producer
 from .pack_spec import PackSpec, shared_process_refusal
 from .packs import first_party_pack_metadata, native_asset_inputs, pack_info_from_manifest
 from .remotes import RemoteSpec
+from .scoped_pack_calls import ScopedPackResources, ScopedPackWorker, scoped_pack_worker
 
 T = TypeVar("T")
 
@@ -4466,8 +4467,34 @@ class ServingComposer:
             settings.append((key, value))
         return tuple(settings)
 
+    @asynccontextmanager
+    async def _scoped_call_worker(
+        self, record: _PackRecord, resources: ScopedPackResources
+    ) -> AsyncIterator[ScopedPackWorker]:
+        async def recheck() -> None:
+            await resources.recheck()
+            if self._records.get(record.manifest.execution_id) is not record:
+                raise RuntimeError("pack call generation ended")
+            self._check_worker_execution(record.worker)
+
+        async with scoped_pack_worker(
+            record.spec,
+            record.manifest,
+            self.composition._registry,
+            replace(resources, recheck=recheck),
+            providers=self._type_providers((record.manifest,)),
+            scratch_root=self._worker_temporary_root,
+        ) as worker:
+            yield worker
+
     async def call_pack_route(
-        self, pack: str, route: PackRoute, data: Mapping[str, object], snapshot_digest: str
+        self,
+        pack: str,
+        route: PackRoute,
+        data: Mapping[str, object],
+        snapshot_digest: str,
+        *,
+        resources: ScopedPackResources | None = None,
     ) -> dict[str, object]:
         async with self._mutate:
             if self._runtime_seat.pin().extension_snapshot_digest != snapshot_digest:
@@ -4476,10 +4503,17 @@ class ServingComposer:
             if record is None or record.extension is None or route not in record.extension.routes:
                 raise KeyError("pack route is no longer active")
             self._check_worker_execution(record.worker)
-            return await record.worker.call_pack_route(route, data)
+            if resources is None:
+                return await record.worker.call_pack_route(route, data)
+        async with self._scoped_call_worker(record, resources) as scoped:
+            return await scoped.run(lambda worker: worker.call_pack_route(route, data))
 
     async def call_pack_function(
-        self, request: PackFunctionRequest, on_progress: Callable[[float, str], None]
+        self,
+        request: PackFunctionRequest,
+        on_progress: Callable[[float, str], None],
+        *,
+        resources: ScopedPackResources | None = None,
     ) -> PackFunctionAnswer:
         """Run a button's ``Call`` on the worker of the pack that owns its node type.
 
@@ -4497,6 +4531,11 @@ class ServingComposer:
                 )
             self._check_worker_execution(record.worker)
             worker = record.worker
+        if resources is not None:
+            async with self._scoped_call_worker(record, resources) as scoped:
+                return await scoped.run(
+                    lambda worker: worker.call_pack_function(request, on_progress)
+                )
         return await worker.call_pack_function(request, on_progress)
 
     def secret_workers(
@@ -4530,7 +4569,14 @@ class ServingComposer:
         worker = self._lookup_worker(node_type)
         return cast("Mapping[str, LookupMark]", getattr(worker, "lookup_marks", {}))
 
-    async def call_lookup(self, node_type: str, function: str, args: Sequence[object]) -> object:
+    async def call_lookup(
+        self,
+        node_type: str,
+        function: str,
+        args: Sequence[object],
+        *,
+        resources: ScopedPackResources | None = None,
+    ) -> object:
         """Call one declared lookup in the worker of the pack that owns ``node_type``.
 
         The composition lock is held only to find the worker, so independent
@@ -4541,6 +4587,12 @@ class ServingComposer:
             if function not in getattr(worker, "lookup_marks", {}):
                 raise LookupCallError("lookup-unknown", f"{node_type} declares no {function}")
             self._check_worker_execution(worker)
+            record = self._records.get(self._owners.get(node_type, ""))
+        if resources is not None:
+            if record is None:
+                raise LookupCallError("lookup-failed", "no local scoped pack worker")
+            async with self._scoped_call_worker(record, resources) as scoped:
+                return await scoped.run(lambda worker: worker.call_lookup(function, args))
         ensure_started = getattr(worker, "ensure_started", None)
         if ensure_started is not None:
             await ensure_started()

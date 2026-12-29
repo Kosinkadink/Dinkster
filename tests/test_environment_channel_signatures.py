@@ -176,7 +176,7 @@ def test_desktop_offers_bind_the_approved_native_set(tmp_path: Path, channel: st
     previous = {channel: 16, "rc" if channel == "stable" else "stable": 25}
     maximum = "1.2.3" if channel == "rc" else None
 
-    def produce(requested: str, release: int = 17):
+    def produce(requested: str, release: int = 17, *, minimum="1.2.2", manual=False):
         return desktop_offers(
             tmp_path,
             KEY,
@@ -185,7 +185,8 @@ def test_desktop_offers_bind_the_approved_native_set(tmp_path: Path, channel: st
             commit="b" * 40,
             release=release,
             previous_releases=previous,
-            minimum_desktop="1.2.2",
+            minimum_desktop=minimum,
+            manual_baseline=manual,
             maximum_desktop_exclusive=maximum,
             notes="Release notes",
             frontend=frontend,
@@ -222,6 +223,12 @@ def test_desktop_offers_bind_the_approved_native_set(tmp_path: Path, channel: st
         produce("rc" if channel == "stable" else "stable", 26)
     with pytest.raises(ValueError, match="approval"):
         produce(channel, 16)
+    with pytest.raises(ValueError, match="approval"):
+        produce(channel, minimum=version)
+    with pytest.raises(ValueError, match="approval"):
+        produce(channel, manual=True)
+    with pytest.raises(ValueError, match="approval"):
+        produce(channel, minimum=version, manual=json.loads("1"))
     for folder in ("release", "linux-release", "macos-release"):
         receipt = tmp_path / folder / f"desktop-{folder}.json"
         original = receipt.read_bytes()
@@ -307,6 +314,8 @@ def test_desktop_transfer_and_last_issuance(tmp_path, monkeypatch, capsys, chann
         approvedArchives=approved,
         prepare=dict(**pin, jobId=21, recordSha256=hashlib.sha256(_canonical(record)).hexdigest()),
     )
+    if channel == "rc":
+        policy.update(manualBaseline=True, minimumDesktop=version)
     ledger = tmp_path / channel
     ledger.mkdir()
     first = ledger / "1.json"
@@ -396,7 +405,11 @@ def test_desktop_transfer_and_last_issuance(tmp_path, monkeypatch, capsys, chann
     returned = tmp_path / "returned.zip"
     with zipfile.ZipFile(returned, "w") as bundle:
         for path in (root / "offers").iterdir():
-            assert verify_envelope(path.read_bytes(), KEYS)["release"] == 1
+            signed = verify_envelope(path.read_bytes(), KEYS)
+            assert signed["release"] == 1
+            compatibility = signed["compatibility"]
+            assert isinstance(compatibility, dict)
+            assert compatibility["minimumDesktop"] == policy["minimumDesktop"]
             bundle.write(path, path.name)
     summary = tmp_path / "summary"
     for key, value in dict(
@@ -437,7 +450,17 @@ def test_desktop_transfer_and_last_issuance(tmp_path, monkeypatch, capsys, chann
     previous = json.loads(summary.read_text().split("```json\n")[1].split("```")[0])
     second = ledger / "2.json"
     candidate = "desktop-v1.2.4" + ("-rc.1" if channel == "rc" else "")
-    second.write_bytes(_canonical({**policy, "previous": previous, "release": 2, "tag": candidate}))
+    second.write_bytes(
+        _canonical(
+            {
+                **policy,
+                "previous": previous,
+                "release": 2,
+                "tag": candidate,
+                "manualBaseline": False,
+            }
+        )
+    )
     with pytest.raises(ValueError, match="dispatch"):
         handoff.approval(tmp_path, channel, handoff.sha256(first))
     next_policy = handoff.approval(tmp_path, channel, handoff.sha256(second))
@@ -451,3 +474,25 @@ def test_desktop_transfer_and_last_issuance(tmp_path, monkeypatch, capsys, chann
     next_policy["previous"]["sha256"][f"desktop-{channel}-linux-x64.json"] = "0" * 64
     with pytest.raises(ValueError, match="mixed"):
         handoff.previous_release(next_policy, tmp_path)
+
+
+def test_rc_approval_preserves_manual_floor_across_automatic_updates(tmp_path):
+    ledger = tmp_path / "rc"
+    ledger.mkdir()
+    previous = dict(tag=handoff.BASELINES["rc"], release=0)
+    for release in range(1, 6):
+        version = f"0.2.10-rc.{release}"
+        identity = dict(tag=f"desktop-v{version}", release=release, sourceCommit="a" * 40)
+        policy = dict(**identity, channel="rc", previous=previous, minimumDesktop="0.2.9")
+        if release == 3:
+            policy.update(manualBaseline=True, minimumDesktop=version)
+        path = ledger / f"{release}.json"
+        if release > 3:
+            policy["minimumDesktop"] = "0.2.10-rc.2"
+            path.write_bytes(_canonical(policy))
+            with pytest.raises(ValueError, match="manual RC baseline"):
+                handoff.approval(tmp_path, "rc", handoff.sha256(path))
+            policy["minimumDesktop"] = "0.2.10-rc.3"
+        path.write_bytes(_canonical(policy))
+        assert handoff.approval(tmp_path, "rc", handoff.sha256(path)) == policy
+        previous = identity

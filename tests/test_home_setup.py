@@ -1526,10 +1526,12 @@ def test_installation_job_binds_review_and_cancels_real_cli_without_opening_stop
 ) -> None:
     from dinkster_library import LibraryClient
     from dinkster_supervisor.environment_runtime import (
+        desktop_engines,
         engine_assignments,
         engine_status,
         stop_engine,
     )
+    from dinkster_supervisor.environment_state import writer_lock
 
     fixture = build(tmp_path / "fixture", "fixture-cpu", free_port())
     monkeypatch.setattr(home_setup, "RELEASE_MIRROR", fixture["mirror"])
@@ -1747,6 +1749,10 @@ observed.preparation_progress = progress
                         await asyncio.sleep(0.05)
                     assert home.link.state == "ready", home.link.detail
                     assert home.target is not None and home.target.root == root
+                    with writer_lock(root, operation="desktop-update"):
+                        assert [row["name"] for row in desktop_engines(root, home.home_id)] == [
+                            "main"
+                        ]
                 else:
                     assert home.target is None
                 if cancelling:
@@ -1818,7 +1824,9 @@ def test_setup_job_is_shared_between_screens_and_finishes_cleanup_before_cancell
                 raise LookupError("installation registration is unavailable")
             opened.append(root)
 
-        async def command(root: Path, *arguments: str) -> dict[str, object]:
+        async def command(
+            root: Path, *arguments: str, owner: str | None = None
+        ) -> dict[str, object]:
             if "--plan" in arguments:
                 return {
                     "runtimeDownloadBytes": 4096,
@@ -1842,7 +1850,7 @@ def test_setup_job_is_shared_between_screens_and_finishes_cleanup_before_cancell
 
         monkeypatch.setattr(home_setup, "environment_command", command)
         home = Home(installations=frozenset)
-        home.setup = home_setup.SetupJobs(completed)
+        home.setup = home_setup.SetupJobs(completed, owner=home.home_id)
         async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
             plan = await (await client.get("/supervisor/setup", params={"root": str(root)})).json()
             assert plan["plan"]["downloadBytes"] is None
@@ -2049,8 +2057,8 @@ def test_setup_details_follow_the_selected_build_not_the_planning_host(
 def test_setup_route_runs_real_cli_completion_or_cancellation_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: str | None, occupied: bool
 ) -> None:
-    from dinkster_supervisor.environment_runtime import engine_status, stop_engine
-    from dinkster_supervisor.environment_state import shared_library
+    from dinkster_supervisor.environment_runtime import desktop_engines, engine_status, stop_engine
+    from dinkster_supervisor.environment_state import EnvironmentError, shared_library, writer_lock
     from dinkster_supervisor.home import known_installations
 
     fixture = build(tmp_path / "fixture", "fixture-cpu", free_port())
@@ -2111,12 +2119,14 @@ environment.preparation_progress = progress
         competitor.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
     command = home_setup.environment_command
 
-    async def competing_command(root: Path, *arguments: str) -> dict[str, object]:
+    async def competing_command(
+        root: Path, *arguments: str, owner: str | None = None
+    ) -> dict[str, object]:
         if "--yes" in arguments:
             port = int(arguments[arguments.index("--port") + 1])
             competitor.bind(("127.0.0.1", port))
             competitor.listen()
-        return await command(root, *arguments)
+        return await command(root, *arguments, owner=owner)
 
     if occupied:
         monkeypatch.setattr(home_setup, "environment_command", competing_command)
@@ -2301,6 +2311,10 @@ environment.preparation_progress = progress
             assert (root / "current").read_text().strip() == "1"
             assert home.target is not None and home.target.root == root
             assert engine_status(root)[0]["state"] == "ready"
+            with writer_lock(root, operation="desktop-update"):
+                with pytest.raises(EnvironmentError, match="Cannot prove ownership"):
+                    desktop_engines(root, "another-home")
+                assert [row["name"] for row in desktop_engines(root, home.home_id)] == ["main"]
             ended = await (await client.get("/supervisor/setup", params={"root": str(root)})).json()
             assert ended["plan"]["refusal"]["code"] == "invalid-root"
             other = tmp_path / "another-installation"

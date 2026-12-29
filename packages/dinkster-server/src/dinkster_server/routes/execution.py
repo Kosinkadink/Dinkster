@@ -21,6 +21,7 @@ from ..auth import LOCAL_PRINCIPAL, principal_for, resolve_scope
 from ..execution_journal import EXECUTION_JOURNAL_KEY
 from ..history import HISTORY_KEY
 from ..paging import decode_cursor, encode_cursor
+from ..projects import retained_project, validate_run_project
 from ..queue import Job
 from ..run_consent import RUN_CONSENT_KEY
 
@@ -147,6 +148,8 @@ class ValueQuery:
 
 @routes.get("/api/values", audience={"frontend"}, capability="jobs:read", query=ValueQuery)
 async def value(request: web.Request, *, query: ValueQuery) -> web.StreamResponse:
+    if retained_project(request) is not None:
+        _job(request, JobParams(query.client_id, query.job_id))
     return await handle_value(request, query=query)
 
 
@@ -186,7 +189,13 @@ def _job(request: web.Request, params: JobParams | JobRefParams) -> Job:
         if job is None:
             # The by-ref URL overlaps the keyed route for clientId="by-ref".
             job = state.queue.get("by-ref", params.job_ref)
-    if job is None or not principal_for(request).allows_in(job.scope, "jobs:read"):
+    target = retained_project(request)
+    if (
+        job is None
+        or target is not None
+        and job.project != target
+        or not principal_for(request).allows_in(job.scope, "jobs:read")
+    ):
         raise EndpointError(404, "unknown-job", "no such job")
     return job
 
@@ -268,7 +277,13 @@ class ReplayQuery:
 async def events(request: web.Request, *, params: JobRefParams, query: ReplayQuery) -> web.Response:
     state = request.app[STATE_KEY]
     job = state.queue.job_for_run(params.job_ref)
-    if job is None or not principal_for(request).allows_in(job.scope, "jobs:read"):
+    target = retained_project(request)
+    if (
+        job is None
+        or target is not None
+        and job.project != target
+        or not principal_for(request).allows_in(job.scope, "jobs:read")
+    ):
         raise EndpointError(404, "unknown-job", "no such job")
     events = state.replay_events(job.run_id, int(query.after))
     if events is None:
@@ -396,8 +411,11 @@ class HistoryQuery(ScopeQuery):
 async def history(request: web.Request, *, query: HistoryQuery) -> web.Response:
     store = request.app[HISTORY_KEY]
     scope = _scope(request, query.scope, "history:read")
+    project = retained_project(request)
     limit = min(200, max(1, query.limit))
     bound = {"s": scope, "c": query.client_id, "d": query.source_document, "t": query.state}
+    if project is not None:
+        bound["project"] = project
     after = None
     if query.cursor:
         after = decode_cursor(query.cursor, bound)
@@ -405,6 +423,7 @@ async def history(request: web.Request, *, query: HistoryQuery) -> web.Response:
         await asyncio.to_thread(
             lambda: store.query(
                 scope,
+                project=project,
                 client_id=query.client_id,
                 source_document=query.source_document,
                 state=query.state,
@@ -434,7 +453,9 @@ async def history_record(
 ) -> web.Response:
     scope = _scope(request, query.scope, "history:read")
     record = (
-        await asyncio.to_thread(request.app[HISTORY_KEY].get, scope, params.run_id)
+        await asyncio.to_thread(
+            request.app[HISTORY_KEY].get, scope, params.run_id, project=retained_project(request)
+        )
         if _scope_allowed(request, scope, "history:read")
         else None
     )
@@ -454,6 +475,7 @@ async def delete_history_record(
     request: web.Request, *, params: RunParams, query: ScopeQuery
 ) -> web.Response:
     scope = _scope(request, query.scope, "jobs:cancel")
+    await validate_run_project(request, scope, params.run_id)
     deleted = (
         await asyncio.to_thread(request.app[HISTORY_KEY].delete, scope, params.run_id)
         if _scope_allowed(request, scope, "jobs:cancel")
@@ -513,6 +535,7 @@ class JournalQuery(ScopeQuery):
 )
 async def journal(request: web.Request, *, params: RunParams, query: JournalQuery) -> web.Response:
     scope = _scope(request, query.scope, "jobs:read")
+    await validate_run_project(request, scope, params.run_id)
     page = (
         await asyncio.to_thread(
             request.app[EXECUTION_JOURNAL_KEY].read_scoped,

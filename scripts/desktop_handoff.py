@@ -21,7 +21,7 @@ from dinkster_supervisor.security.signatures import canonical, parse_signed_json
 from packaging.version import Version
 
 from scripts.build_release import sha256
-from scripts.desktop_offers import MAX_SAFE, REPOSITORY, VERSION, desktop_offers
+from scripts.desktop_offers import MAX_SAFE, REPOSITORY, VERSION, desktop_minimum, desktop_offers
 
 SIGNER = "Kosinkadink/Dinkster"
 WORKFLOW = ".github/workflows/desktop-offers.yml"
@@ -62,6 +62,22 @@ def positive(value: object) -> int:
     return value
 
 
+def check_rc_baselines(ledger: Path) -> None:
+    floor = None
+    for number in range(1, len(list(ledger.glob("*.json"))) + 1):
+        row: dict = parse_signed_json((ledger / f"{number}.json").read_bytes())
+        if row["channel"] != "rc" or positive(row["release"]) != number:
+            raise ValueError("unexpected Desktop RC counter")
+        manual = row.get("manualBaseline", False)
+        minimum = desktop_minimum(
+            row["tag"], "rc", row["minimumDesktop"], manual, row.get("maximumDesktopExclusive")
+        )
+        if floor is not None and minimum < floor:
+            raise ValueError(f"Desktop minimum predates manual RC baseline {floor}")
+        if manual:
+            floor = minimum
+
+
 def approval(directory: Path, channel: str, digest: str) -> dict:
     if channel not in BASELINES:
         raise ValueError("unknown Desktop channel")
@@ -92,6 +108,8 @@ def approval(directory: Path, channel: str, digest: str) -> dict:
             raise ValueError("previous Desktop issuance differs from approval history")
     if policy["channel"] != channel or positive(policy["release"]) != count:
         raise ValueError("unexpected Desktop counter")
+    if channel == "rc":
+        check_rc_baselines(ledger)
     return policy
 
 
@@ -320,6 +338,7 @@ def sign(policy: dict, root: Path) -> None:
         release=policy["release"],
         previous_releases=json.loads((root / "previous").read_bytes()),
         minimum_desktop=policy["minimumDesktop"],
+        manual_baseline=policy.get("manualBaseline", False),
         maximum_desktop_exclusive=policy.get("maximumDesktopExclusive"),
         notes=policy["notes"],
         windows_subject=policy["windowsSubject"],
@@ -376,6 +395,9 @@ def announce(policy: dict, root: Path) -> None:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["check-rc"]:
+        check_rc_baselines(Path(".github/desktop-approvals/rc"))
+        sys.exit(0)
     policy = approval(
         Path(".github/desktop-approvals"), os.environ["CHANNEL"], os.environ["APPROVAL_SHA256"]
     )

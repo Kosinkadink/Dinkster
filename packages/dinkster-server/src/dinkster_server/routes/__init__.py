@@ -13,6 +13,7 @@ from __future__ import annotations
 from dinkster_shared_routes.identity import routes as principal_list_routes
 from dinkster_shared_routes.library import availability_routes
 from dinkster_shared_routes.library import routes as library_browse_routes
+from dinkster_shared_routes.pack_jobs import install_routes_group
 from dinkster_shared_routes.projects import routes as project_routes
 from dinkster_shared_routes.records import routes as record_routes
 from dinkster_shared_routes.records import upload_routes
@@ -84,7 +85,7 @@ ENGINE_ROUTES: tuple[Routes, ...] = (
     pack_extensions.function_routes,
     pack_extensions.routes,
     packs.routes,
-    packs.install_routes_group,
+    install_routes_group,
     packs.activation_routes,
     packs.reload_routes,
     project_environment.environment_routes,

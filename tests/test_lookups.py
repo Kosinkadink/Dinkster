@@ -109,9 +109,12 @@ def test_equal_requests_share_one_call_and_leaving_cancels_only_when_last() -> N
         )
         other_user = asyncio.create_task(calls.call("someone", 1, "pack", same))
         other_catalog = asyncio.create_task(calls.call("user", 2, "pack", same))
+        other_project = asyncio.create_task(
+            calls.call("user", 1, "pack", same, partition=("other-project",))
+        )
         await asyncio.sleep(0)
         await asyncio.sleep(0)
-        assert len(started) == 4
+        assert len(started) == 5
 
         waiters[0].cancel()
         await asyncio.sleep(0)
@@ -120,14 +123,14 @@ def test_equal_requests_share_one_call_and_leaving_cancels_only_when_last() -> N
         answers = await asyncio.gather(*waiters[1:])
         assert set(answers) == {"answer ('sd', 0.0, False)"}
         assert await other_args == "answer ('sdxl', 0.0, False)"
-        await asyncio.gather(other_user, other_catalog)
+        await asyncio.gather(other_user, other_catalog, other_project)
 
         release.clear()
         lonely = asyncio.create_task(calls.call("user", 1, "pack", same))
         await asyncio.sleep(0)
         lonely.cancel()
         await asyncio.wait_for(cancelled.wait(), 1)
-        assert len(started) == 5
+        assert len(started) == 6
 
     run_scenario(scenario())
 

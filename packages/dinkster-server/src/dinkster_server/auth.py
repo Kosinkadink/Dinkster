@@ -29,6 +29,7 @@ from aiohttp import web
 from aiohttp.web_urldispatcher import ResourceRoute, SystemRoute
 from dinkster_library import LibraryClient, LibraryError
 from dinkster_store.http_endpoints import EndpointError, endpoint_for
+from dinkster_store.machine_authority import CALLER_KEY, TARGET_CONTEXT_HEADER
 from dinkster_store.primitives import open_sqlite, read_text
 from dinkster_token_verifier import TokenVerifier  # pyright: ignore[reportMissingTypeStubs]
 
@@ -1064,6 +1065,92 @@ def required_capability(method: str, path: str) -> str | object | None:
     return None
 
 
+# Retained installation routes are a project editor, not another machine-wide
+# administration entry. Each exposed resource handler still checks its project
+# and ordinary permissions; new or unscoped routes refuse by default.
+_TARGET_READ_PATHS = frozenset(
+    {
+        "/api/health",
+        "/api/account",
+        "/api/auth/authority",
+        "/api/environment",
+        "/api/nodes",
+        "/api/nodes/replacements/{hash}",
+        "/api/choices/{choiceId}",
+        "/api/extension-assets/{pack_id}/{digest}/{entry_id}.js",
+        "/api/extensions/snapshot",
+        "/api/templates",
+        "/api/packs/{packId}/templates/{templateId}",
+        "/api/packs/{packId}/templates/{templateId}/thumbnail",
+        "/api/packs/{packId}/blueprints/{blueprintId}",
+        "/api/packs/{packId}/icon",
+        "/api/packs/{packId}/locales/{digest}",
+        "/api/packs/{packId}/docs/assets/{digest}",
+        "/api/packs/{packId}/docs/pages/{digest}",
+        "/api/docs",
+        "/packs/{packId}/static/{path:.*}",
+        "/api/projects/{project}",
+        "/api/projects/{project}/needs",
+        "/api/projects/{project}/outputs",
+        "/api/mounts",
+        "/api/mounts/locations",
+        "/api/mounts/entries",
+        "/api/mounts/{mountId}/entries",
+        "/api/mounts/{mountId}/list",
+        "/api/mounts/{mountId}/place-count",
+        "/api/assets/upload-limits",
+        "/api/assets/availability",
+        "/api/assets/catalog",
+        "/api/assets/selections",
+        "/api/assets/{digest}",
+        "/api/assets/{digest}/metadata",
+        "/api/assets/{digest}/thumbnail",
+        "/api/assets/{digest}/preview",
+        "/api/assets/{digest}/video",
+        "/api/assets/{digest}/dependencies",
+        "/api/output-profiles/model",
+        "/api/library",
+        "/api/library/{recordId}",
+        "/api/library/terminal-results/{jobRef}",
+        "/api/library/result-offers/{token}",
+        "/api/events",
+        "/api/values",
+        "/api/jobs/{clientId}/{jobId}",
+        "/api/jobs/by-ref/{jobRef}",
+        "/api/jobs/by-ref/{jobRef}/events",
+        "/api/history",
+        "/api/history/{runId}",
+        "/api/runs/{runId}/journal",
+    }
+)
+_TARGET_WRITES = frozenset(
+    {
+        ("POST", "/api/account/sign-in"),
+        ("DELETE", "/api/account/sign-in"),
+        ("POST", "/api/account/sign-in/code"),
+        ("POST", "/api/account/sign-out"),
+        ("POST", "/api/auth/ws-ticket"),
+        ("POST", "/api/project-runs"),
+        ("POST", "/api/workflows/check"),
+        ("POST", "/api/models/presence"),
+        ("POST", "/api/mounts/locations"),
+        ("POST", "/api/mounts/resolve-path"),
+        ("POST", "/api/projects/{project}/opened"),
+        ("PATCH", "/api/projects/{project}"),
+        ("POST", "/api/assets"),
+        ("POST", "/api/assets/access"),
+        ("POST", "/api/assets/media"),
+        ("POST", "/api/assets/latent"),
+        ("POST", "/api/library"),
+        ("PATCH", "/api/library/{recordId}"),
+        ("DELETE", "/api/library/{recordId}"),
+        ("DELETE", "/api/jobs/{clientId}/{jobId}"),
+        ("DELETE", "/api/jobs/by-ref/{jobRef}"),
+        ("DELETE", "/api/history/{runId}"),
+    }
+)
+
+
 def install_auth(
     app: web.Application,
     authenticator: Authenticator | None = None,
@@ -1096,6 +1183,7 @@ def install_auth(
     app.on_cleanup.append(close_delegations)
     from dinkster_store.http_endpoints import install_routes
 
+    from .pack_call_context import PACK_CALL_CONTEXT_KEY
     from .routes.identity import auth_routes
 
     install_routes(app, auth_routes)
@@ -1214,6 +1302,55 @@ def install_auth(
         raw = request[RAW_PRINCIPAL_KEY]
         if raw.browser_session_id is not None and browser_principal is None:
             return refusal(401, "account-session-ended")
+        caller = request.get(CALLER_KEY)
+        if (
+            caller is not None
+            and caller.target_person is not None
+            and request.path
+            not in {
+                "/api/account",
+                "/api/account/sign-in",
+                "/api/account/sign-in/code",
+                "/api/account/sign-out",
+                "/api/health",
+            }
+        ):
+            # A completed installation only chooses a route. It never recovers
+            # the source identity or substitutes the target's unsigned operator.
+            if not caller.local:
+                return refusal(403, "local-operator-required", "Local target access is required.")
+            if (
+                raw is LOCAL_PRINCIPAL
+                or not raw.is_person
+                or raw.principal_id != caller.target_person
+                or (caller.target_issuer is not None and raw.issuer != caller.target_issuer)
+            ):
+                return refusal(
+                    401, "target-sign-in-required", "Sign in normally on the installed engine."
+                )
+            from .projects import validate_project
+
+            try:
+                await validate_project(request, caller.target_project)
+            except (EndpointError, web.HTTPException):
+                return refusal(
+                    403, "target-project-unavailable", "The initiating project is unavailable."
+                )
+        if (
+            caller is not None
+            and caller.target_person is not None
+            and (
+                endpoint is None
+                or not (
+                    request.method in {"GET", "HEAD"}
+                    and endpoint.path in _TARGET_READ_PATHS
+                    or (request.method, endpoint.path) in _TARGET_WRITES
+                    or endpoint.pack_surface in {"lookup", "function", "route"}
+                    and PACK_CALL_CONTEXT_KEY in request.app
+                )
+            )
+        ):
+            return refusal(403, "target-route-unavailable", "Use the initiating project editor.")
         if (
             authenticator is not None
             and raw.kind != "agent"
@@ -1316,3 +1453,10 @@ def install_auth(
     if federated_asset_paths:
         app.middlewares.append(federated_authority_errors)
     app.middlewares.append(authenticate)
+
+    async def target_context(request: web.Request, response: web.StreamResponse) -> None:
+        caller = request.get(CALLER_KEY)
+        if caller is not None and caller.target_person is not None:
+            response.headers[TARGET_CONTEXT_HEADER] = "1"
+
+    app.on_response_prepare.append(target_context)

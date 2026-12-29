@@ -7,11 +7,9 @@ import io
 import itertools
 import logging
 import math
-import os
 import tempfile
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing
-from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import TYPE_CHECKING, Any, BinaryIO, cast
@@ -47,7 +45,11 @@ from dinkster_values.media_edits import (
     validate_flip,
     validate_rotate_90,
 )
-from dinkster_values.media_work import check_media_work
+from dinkster_values.media_work import (
+    check_media_work,
+    inspection_video_threads,
+    video_thread_count,
+)
 from dinkster_values.registry import InvalidRenditionRequest
 from dinkster_values.storage import image_input
 from dinkster_values.transport_stream import transport_frames
@@ -627,18 +629,6 @@ def _transform(
     return np.ascontiguousarray(array)
 
 
-inspection_video_threads: ContextVar[int | None] = ContextVar(
-    "inspection_video_threads", default=None
-)
-
-
-def _video_thread_count() -> int:
-    inspection_limit = inspection_video_threads.get()
-    if inspection_limit is not None:
-        return inspection_limit
-    return min(max(2, os.cpu_count() or 4), 16)
-
-
 def _try_crop_planar_frame(frame: Any, box: tuple[int, int, int, int]) -> Any | None:
     """Slice true-planar VideoFrame planes directly without YUV->float32 RGB round-trips."""
     import av
@@ -760,10 +750,7 @@ class _FrameTransform:
 def _decoded_video(container: Any, stream: Any) -> Iterator[Any]:
     import av
 
-    threads = _video_thread_count()
-    # Extra frame threads retain additional decoder pictures during thumbnailing.
-    if inspection_video_threads.get() is not None and stream.width * stream.height >= 3840 * 2160:
-        threads = 1
+    threads = video_thread_count(stream.width * stream.height)
     stream.codec_context.thread_count = threads
     if container.format.name == "mpegts":
         yield from transport_frames(container, stream)
@@ -1044,7 +1031,7 @@ def _audio_frames(segments: list[_Segment], index: int) -> Generator[tuple[Fract
             with open_video_source(video_source(value)) as handle, av.open(handle) as opened:
                 container = cast(Any, opened)
                 stream = container.streams.audio[index]
-                stream.codec_context.thread_count = _video_thread_count()
+                stream.codec_context.thread_count = video_thread_count()
                 origin = cast(Fraction, mapping(value["probe"], "probe")["start_time"])
                 resampler = av.AudioResampler(
                     format="fltp", layout=stream.layout.name, rate=stream.rate
@@ -2600,7 +2587,7 @@ def save_video_stream(
             video.width, video.height = facts["width"], facts["height"]
             video.pix_fmt = pixel_format
             if not source_components:
-                video.codec_context.thread_count = _video_thread_count()
+                video.codec_context.thread_count = video_thread_count()
                 video.codec_context.max_b_frames = 0
                 video.codec_context.time_base = Fraction(1, 1_000_000)
             for key, attr in zip(
@@ -2775,7 +2762,7 @@ def save_video_stream(
             )
             audio.layout = layout
             if not source_components:
-                audio.codec_context.thread_count = _video_thread_count()
+                audio.codec_context.thread_count = video_thread_count()
             streams.append(audio)
             iterators.append(itertools.chain([first], iterator))
             resamplers.append(

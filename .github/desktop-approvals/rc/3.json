@@ -1,0 +1,38 @@
+{
+  "channel": "rc",
+  "release": 3,
+  "tag": "desktop-v0.2.10-rc.3",
+  "sourceCommit": "c9df3b7792fcb4846a74b2064231bb31100298c1",
+  "manualBaseline": true,
+  "minimumDesktop": "0.2.10-rc.3",
+  "notes": "RC1/RC2 cannot auto-install RC3. Save work, stop engines and quit Desktop fully including tray.\n\nUse verified Windows Setup over the existing installation, replace the Mac app from the notarized ZIP or replace the Linux AppImage in its writable location.\n\nPreserve Home, profiles and projects. Never bypass platform signature checks. Reopen and check project and output.\n",
+  "previous": {
+    "tag": "desktop-v0.2.10-rc.2",
+    "release": 2,
+    "sourceCommit": "bda9af22e798bb92f8bcc732f11da225512b0041",
+    "artifactId": 18028506418,
+    "artifactSha256": "68722caf6affa5ef5af116786884954c36db4833fb2b1add3ad30fdfefeb2a0d",
+    "sha256": {
+      "desktop-rc-linux-x64.json": "6e1056afa67e13163cb40b9961d420f52df2b3fdd53d7f011d3000564984045f",
+      "desktop-rc-macos-arm64.json": "9e0708c6566146f23607dcdfb7088866852da19620143dd1d861339e281b5ee3",
+      "desktop-rc-windows-x64.json": "ac0c91bdb6b5920867563cd8d36541a6a6cef148f0183439ce0b79221a8655ee"
+    }
+  },
+  "prepare": {
+    "workflow": ".github/workflows/publish-desktop.yml",
+    "workflowCommit": "c9df3b7792fcb4846a74b2064231bb31100298c1",
+    "runId": 52488211286,
+    "runAttempt": 1,
+    "jobId": 162380989376,
+    "artifactId": 18132101501,
+    "artifactSha256": "1884bc81f43dbb56c0b1cae36b62c9aecd48f9dc3a2809857b391992f9fd57b2",
+    "recordSha256": "0d5c9bf4037d25573eb279af0b5e7cf392bae430b26508f5d675c49f098e96c1"
+  },
+  "windowsSubject": "CN=Jedrzej Kosinski, O=Jedrzej Kosinski, L=Kansas City, S=mo, C=US",
+  "appleTeam": "A348SD7MWT",
+  "approvedArchives": {
+    "Dinkster-0.2.10-rc.3-Setup.exe": "11176a55137c3131177be09ed252df01a184017c5eac8ff97ec1d6f7618f0614",
+    "Dinkster-0.2.10-rc.3-linux-x86_64.AppImage": "4b1dc74d2ef8f4b52bf16779eaeeab5a38a8d2401554fc41a033d9307e5adb22",
+    "Dinkster-0.2.10-rc.3-macos-arm64.zip": "a82294b3544ec9f2d76830bffc8a2709438392968a02a8054c16e9c41d3d76c8"
+  }
+}

@@ -23,12 +23,12 @@ class ProjectParams:
 
 @dataclass(frozen=True)
 class ProjectQuery:
-    project: str = "default"
+    project: str | None = None
 
 
 @dataclass(frozen=True)
 class LocationsQuery:
-    project: str = "default"
+    project: str | None = None
     scope: str | None = None
     digest: str | None = None
 

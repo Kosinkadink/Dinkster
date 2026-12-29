@@ -30,6 +30,7 @@ from dinkster_store.http_endpoints import EndpointError, Handler, install_routes
 
 from .auth import principal_for
 from .call_budget import CallBudgets, call_budgets
+from .pack_call_context import pack_call_context
 
 _log = logging.getLogger("dinkster.server.lookups")
 
@@ -61,15 +62,24 @@ class LookupCalls:
     def __init__(self, dispatch: LookupDispatch, budgets: CallBudgets | None = None) -> None:
         self._dispatch = dispatch
         self._budgets = budgets or call_budgets()
-        self._calls: dict[tuple[str, int, str, str], _Call] = {}
+        self._calls: dict[tuple[str, int, str, str, tuple[str, ...]], _Call] = {}
 
-    async def call(self, principal: str, epoch: int, pack: str, request: LookupRequest) -> object:
-        key = (principal, epoch, pack, request.key())
+    async def call(
+        self,
+        principal: str,
+        epoch: int,
+        pack: str,
+        request: LookupRequest,
+        *,
+        partition: tuple[str, ...] = (),
+        dispatch: LookupDispatch | None = None,
+    ) -> object:
+        key = (principal, epoch, pack, request.key(), partition)
         call = self._calls.get(key)
         if call is None:
             release = self._budgets[request.asked_by].admit(principal)
             task = asyncio.create_task(
-                self._dispatch(request.node_type, request.function, request.args)
+                (dispatch or self._dispatch)(request.node_type, request.function, request.args)
             )
             call = _Call(task)
             self._calls[key] = call
@@ -181,12 +191,15 @@ def install_lookups(
         schema = schemas().get(parsed.node_type)
         if calls is None or schema is None or parsed.function not in lookup_names(schema):
             raise failure("lookup-unknown")
+        context = pack_call_context(request)
         try:
             answer = await calls.call(
                 principal_for(request).authority_id,
                 current,
                 node_pack(parsed.node_type),
                 parsed,
+                partition=context.partition if context is not None else (),
+                dispatch=context.lookup if context is not None else None,
             )
             typed_answer = value_to_wire(answer)
             if (

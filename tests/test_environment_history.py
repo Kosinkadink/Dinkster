@@ -1027,6 +1027,10 @@ def test_managed_pack_install_requires_exact_security_approval(
     def run(root: Path, *arguments, **kwargs):
         if not arguments or arguments[0] != "packs-apply":
             return original_run(root, *arguments, **kwargs)
+        if "--progress" in arguments:
+            progress = Path(arguments[arguments.index("--progress") + 1])
+            if progress.with_name(progress.name + ".cancel").exists():
+                return original_run(root, *arguments, **kwargs)
         api_wheel = next((tmp_path / "api-wheels").glob("*.whl"))
         engine_range = f">={parse_wheel_filename(api_wheel.name)[1]},<3"
         registry = tomllib.loads((root / "registries.toml").read_text())["registries"]["official"][
@@ -1943,6 +1947,36 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
                 for name in ("current", "environment.json", "environment-id", "store")
             }
             if pack_route == "project-fork":
+                from dinkster_supervisor.environment_pack_install import apply_pack_install
+
+                needed = planned["packPlan"]["installationSpaceBytes"]
+                assert needed > planned["packPlan"]["ownEnvironmentBytes"]
+                with monkeypatch.context() as space:
+                    refused_review = tmp_path / "space-refused-review"
+                    space.setattr(
+                        "dinkster_supervisor.home_sources.destination_space",
+                        lambda _: {"freeBytes": 0},
+                    )
+                    code, refused = _run(
+                        root,
+                        "packs-plan",
+                        "healthy@1.0.0",
+                        "--output",
+                        str(refused_review),
+                        *project_arguments,
+                    )
+                    assert code == 1 and "insufficient-space" in refused["error"], refused
+                    assert not refused_review.exists()
+                    space.setattr(
+                        "dinkster_supervisor.home_sources.destination_space",
+                        lambda _: {"freeBytes": needed - 1},
+                    )
+                    with pytest.raises(EnvironmentError, match="insufficient-space"):
+                        apply_pack_install(root, review, planned["approval"], scope="only-project")
+                assert not fork_destination.exists()
+                assert not (review / "consumed").exists()
+                assert history(root) == source_history
+                assert {name: (root / name).read_bytes() for name in protected} == protected
                 saved_plan = (review / "plan.json").read_bytes()
                 substituted = json.loads(saved_plan)
                 substituted["fork"]["destination"] = str(tmp_path / "substituted-environment")
@@ -1961,6 +1995,10 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
                 (review / "plan.json").write_bytes(saved_plan)
                 with monkeypatch.context() as fault:
                     fault.setenv("DINKSTER_TEST_FAIL_PACK", "healthy")
+                    fault.setattr(
+                        "dinkster_supervisor.home_sources.destination_space",
+                        lambda _: {"freeBytes": needed},
+                    )
                     code, refused = _run(
                         root,
                         "packs-apply",
@@ -2188,7 +2226,7 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
                             return response.status, await response.json()
 
                     async def settled(
-                        job: dict[str, object], *, private: bool = False
+                        job: dict[str, object], *, private: bool = False, failed: bool = False
                     ) -> dict[str, object]:
                         async with asyncio.timeout(120):
                             while job["state"] in {"preparing", "applying", "cancelling"}:
@@ -2197,24 +2235,39 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
                                     "status", preparation=job["preparation"], private=private
                                 )
                                 assert status == 200, job
-                        assert job["state"] in {"ready", "applied"}, job
+                        assert job["state"] in ({"failed"} if failed else {"ready", "applied"}), job
                         return job
 
                     try:
-                        for cancel_review in (True, False):
+                        reviewed_destinations: set[Path] = set()
+                        attempts = (
+                            ("cancel", "collision", "apply")
+                            if pack_route == "project-fork"
+                            else ("cancel", "apply")
+                        )
+                        for attempt in attempts:
                             status, job = await call(
                                 "prepare",
                                 packs=["healthy@1.0.0"],
                                 project="film",
                                 revision=2,
-                                destination=str(fork_destination)
+                                scope="only-project"
                                 if pack_route == "project-fork"
-                                else None,
+                                else "every-project",
                             )
                             assert status == 202, job
                             job = await settled(job)
                             preparation = job["preparation"]
                             proposal = cast("dict[str, object]", job["result"])
+                            destination: Path | None = None
+                            if pack_route == "project-fork":
+                                plan = cast("dict[str, object]", proposal["plan"])
+                                fork = cast("dict[str, object]", plan["fork"])
+                                destination = Path(cast("str", fork["destination"]))
+                                assert destination.parent == root.parent
+                                assert destination != root and not destination.exists()
+                                assert destination not in reviewed_destinations
+                                reviewed_destinations.add(destination)
                             assert (await call("status", owner="other", preparation=preparation))[
                                 0
                             ] == 404
@@ -2225,7 +2278,7 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
                                     preparation=preparation,
                                 )
                             )[0] == 404
-                            if cancel_review:
+                            if attempt == "cancel":
                                 status, cancelled = await call("cancel", preparation=preparation)
                                 assert status == 200 and cancelled["state"] == "cancelled"
                                 assert (
@@ -2237,6 +2290,35 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
                                     )
                                 )[0] == 409
                                 assert (root / "current").read_text().strip() == "2"
+                                assert not any(path.exists() for path in reviewed_destinations)
+                                continue
+                            if attempt == "collision":
+                                assert destination is not None
+                                destination.mkdir()
+                                marker = destination / "retained.txt"
+                                marker.write_text("Do not overwrite")
+                                try:
+                                    status, job = await call(
+                                        "apply",
+                                        preparation=preparation,
+                                        confirmation=proposal["confirmation"],
+                                        scope=proposal["scope"],
+                                    )
+                                    assert status == 202, job
+                                    await settled(job, private=True, failed=True)
+                                    assert marker.read_text() == "Do not overwrite"
+                                    assert list(destination.iterdir()) == [marker]
+                                    assert (root / "current").read_text().strip() == "2"
+                                finally:
+                                    marker.unlink()
+                                    destination.rmdir()
+                                await client.close()
+                                await managed.close()
+                                await engine.close()
+                                await composer.close()
+                                incarnation = "replacement-after-refusal"
+                                composer, engine, managed, client = await connect()
+                                await channel.bind(root, "main")
                                 continue
                             assert (
                                 await call(
@@ -2297,7 +2379,16 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
                                     scope=proposal["scope"],
                                 )
                             )[0] == 409
-                            return cast("dict[str, object]", job["result"])
+                            result = cast("dict[str, object]", job["result"])
+                            if pack_route == "project-fork":
+                                assert destination is not None
+                                assert result["destination"] == str(destination)
+                                assert not any(
+                                    path.exists()
+                                    for path in reviewed_destinations
+                                    if path != destination
+                                )
+                            return result
                         raise AssertionError("No installation was applied")
                     finally:
                         await client.close()
@@ -2321,7 +2412,8 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
                 )
             if pack_route == "project-fork":
                 assert code == 0 and result["current"] == 1, result
-                assert result["destination"] == str(fork_destination)
+                fork_destination = Path(cast("str", result["destination"]))
+                assert fork_destination.parent == root.parent and fork_destination != root
                 fork_id = (fork_destination / "environment-id").read_text().strip()
                 assert fork_id != identity
                 assert history(root) == source_history

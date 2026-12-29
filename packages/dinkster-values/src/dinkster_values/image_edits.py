@@ -17,7 +17,6 @@ import contextlib
 import importlib
 import io
 import math
-import os
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
@@ -43,6 +42,7 @@ from .media_edits import (
     effective_media_facts,
     map_output_indices,
 )
+from .media_work import video_thread_count
 from .storage import BFLOAT16_FIELD, storage_array, storage_dtype
 
 __all__ = [
@@ -1350,7 +1350,8 @@ def _decode_video_frames_by_index(
             handle = handle_cm.enter_context(open_video_source(cast(Any, source.source)))
             container = handle_cm.enter_context(open_video_container(handle))
             stream = container.streams.video[0]
-            stream.codec_context.thread_count = min(max(2, os.cpu_count() or 4), 16)
+            threads = video_thread_count(stream.width * stream.height)
+            stream.codec_context.thread_count = threads
             if (
                 stream.codec_context.codec.canonical_name == "vp9"
                 and stream.metadata.get("alpha_mode") == "1"
@@ -1358,7 +1359,7 @@ def _decode_video_frames_by_index(
 
                 def _vp9_iter(cont: Any, st: Any) -> Iterator[Any]:
                     dec = av.CodecContext.create("libvpx-vp9", "r")
-                    dec.thread_count = min(max(2, os.cpu_count() or 4), 16)
+                    dec.thread_count = threads
                     dec.extradata = st.codec_context.extradata
                     for pkt in cont.demux(st):
                         if pkt.dts is not None:

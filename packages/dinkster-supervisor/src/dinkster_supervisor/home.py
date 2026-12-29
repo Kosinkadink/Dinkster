@@ -204,6 +204,13 @@ from dinkster_library.previews import (
 )
 from dinkster_shared_routes.identity import PRINCIPALS_KEY
 from dinkster_shared_routes.library import AVAILABLE_ASSETS_KEY, LIBRARY_LIST_KEY, LibraryQuery
+from dinkster_shared_routes.pack_jobs import (
+    READBACK_PATHS,
+    RECONNECT_PATH,
+    TARGET_PREFIX,
+    TARGET_RESOLVER_KEY,
+    PackTargetRequest,
+)
 from dinkster_shared_routes.projects import PROJECT_CALL_KEY
 from dinkster_shared_routes.records import RECORD_CONTROLS_KEY, RecordControls
 from dinkster_store.http_endpoints import (
@@ -294,6 +301,8 @@ from .supervisor import (
     LINK_KEY,
     SESSION_KEY,
     STATUS_PATH,
+    TARGET_SOCKETS_KEY,
+    TARGET_TASKS_KEY,
     WEBSOCKETS_KEY,
     EngineLink,
     install_cors,
@@ -847,6 +856,7 @@ class Home:
         self._changing = asyncio.Lock()
         self.setup = SetupJobs(
             lambda root: self.open(root, "main"),
+            owner=self.home_id,
             prepare=self._prepare_setup,
             installations=self._installations,
             updated=self._updated,
@@ -854,7 +864,18 @@ class Home:
             moved=self._moved,
             removed=self._removed,
         )
-        self.pack_jobs = PackJobs(self.setup, self.machine_authority.public_key)
+        self.pack_jobs = PackJobs(self.setup, self.machine_authority, self._open_pack_target)
+
+    async def _open_pack_target(self, root: Path) -> None:
+        resolved = await asyncio.to_thread(resolve_installation_root, root)
+        if resolved != root or root not in await self.installations():
+            raise LookupError("The reviewed sibling is not a registered installation.")
+        target = OpenTarget(root, "main")
+        if target not in self.opened:
+            self.opened.append(target)
+        # Opening a project-specific proxy must not change Home's shared selection
+        # or disconnect another editor. The launcher retains normal admission.
+        await self._start(target, lambda url: None)
 
     async def _removed(self, root: Path) -> None:
         async with self._changing:
@@ -1581,6 +1602,8 @@ async def _served(request: web.Request) -> FrontendSource | None:
 
 
 async def _route(request: web.Request) -> web.StreamResponse:
+    if request.path.startswith(TARGET_PREFIX):
+        return await proxy_to_engine(request)
     source = await _served(request)
     if source is not None and source.kind == "dev":
         if not is_engine_path(request.path):
@@ -1628,6 +1651,13 @@ async def _route(request: web.Request) -> web.StreamResponse:
             return EndpointError(
                 503, "installation-manager-unavailable", "A local managed installation is required."
             ).response()
+        if request.method == "POST" and request.path in READBACK_PATHS | {RECONNECT_PATH}:
+            try:
+                answer = await home.pack_jobs.proxy_readback(request, target.root, target.engine)
+            except EndpointError as error:
+                return error.response()
+            if answer is not None and (answer.status != 404 or home.link.state != "ready"):
+                return answer
         try:
             connection = await home.pack_jobs.bind(target.root, target.engine)
         except (OSError, ValueError):
@@ -2718,8 +2748,15 @@ def create_home_app(
         app[LIBRARY_KEY] = shared = HomeLibrary(library, home)
         home.on_change(shared.close)
     app[LINK_KEY] = home.link
+
+    async def resolve_target(request: web.Request, body: PackTargetRequest) -> dict[str, object]:
+        return await home.pack_jobs.resolve_target(None, body)
+
+    app[TARGET_RESOLVER_KEY] = resolve_target
     app[WEBSOCKETS_KEY] = set()
     app[HTTP_TASKS_KEY] = set()
+    app[TARGET_SOCKETS_KEY] = set()
+    app[TARGET_TASKS_KEY] = set()
     app[CORS_KEY] = frozenset(allow_origins)
     app[INSTANCE_KEY] = instance
     install_host_validation(app, (host, *allow_hosts))
@@ -2779,10 +2816,12 @@ def create_home_app(
             *(
                 ws.close(code=ENGINE_CHANGED, message=b"engine changed")
                 for ws in tuple(app[WEBSOCKETS_KEY])
+                if ws not in app[TARGET_SOCKETS_KEY]
             )
         )
         for task in tuple(app[HTTP_TASKS_KEY]):
-            task.cancel()
+            if task not in app[TARGET_TASKS_KEY]:
+                task.cancel()
 
     home.on_change(disconnect_engine_clients)
 

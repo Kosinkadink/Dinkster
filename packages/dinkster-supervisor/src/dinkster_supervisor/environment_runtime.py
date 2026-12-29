@@ -312,6 +312,7 @@ def start_engine(
     gpus: tuple[str, ...] = (),
     *,
     activation_journal: Path | None = None,
+    replacing_generation: int | None = None,
     frontend_root: str | None = None,
     frontend_dev: str | None = None,
     sandbox_packs: bool = False,
@@ -340,6 +341,7 @@ def start_engine(
             port,
             gpus,
             activation_journal,
+            replacing_generation,
             frontend_root,
             frontend_dev,
             sandbox_packs,
@@ -356,6 +358,7 @@ def _start_engine(
     port: int,
     gpus: tuple[str, ...],
     activation_journal: Path | None,
+    replacing_generation: int | None,
     frontend_root: str | None,
     frontend_dev: str | None,
     sandbox_packs: bool,
@@ -459,6 +462,11 @@ def _start_engine(
     library_path = Path(library).resolve()
     library_path.mkdir(parents=True, exist_ok=True)
     library_stat = library_path.stat()
+    home_owner: object = os.environ.pop("DINKSTER_LAUNCHING_HOME", None)
+    # Maintenance replaces each binding on behalf of its original Home, if any.
+    if replacing_generation is not None:
+        source = _load_record(root, name, replacing_generation)
+        home_owner = source.get("homeOwner") if source else None
     record: dict[str, object] = {
         "publicListener": listener.document(),
         "responseCompression": compression,
@@ -476,7 +484,7 @@ def _start_engine(
         "gpus": list(gpus),
         "instance": instance,
         "shutdownToken": token,
-        "homeOwner": os.environ.pop("DINKSTER_LAUNCHING_HOME", None),
+        "homeOwner": home_owner,
         "pid": 0,
         "url": url,
         "state": "starting",

@@ -6,6 +6,8 @@ import asyncio
 import ipaddress
 import secrets
 import socket
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from typing import cast
 from urllib.parse import urlsplit
@@ -17,6 +19,7 @@ from dinkster_server.auth import (
     AGENT_ID_PREFIX,
     BROWSER_AUTH_KEY,
     BROWSER_ORIGINS_KEY,
+    LOCAL_PRINCIPAL,
     Principal,
     principal_for,
 )
@@ -30,7 +33,9 @@ from dinkster_server.routes.identity import (
     RemoteProjectsBody,
     account_routes,
 )
-from dinkster_store.http_endpoints import EndpointError, install_routes
+from dinkster_shared_routes.pack_jobs import PACK_REVOKE_KEY, PACK_SESSION_KEY, PackContinuation
+from dinkster_store.http_endpoints import EndpointError, Handler, install_routes
+from dinkster_store.machine_authority import CALLER_KEY, credential_verifier
 
 from .account import (
     AccountError,
@@ -87,6 +92,7 @@ def _same_origin(request: web.Request) -> bool:
 @dataclass
 class _BrowserAccount:
     account: AccountSession
+    invalidated: Callable[[str], None] = field(repr=False)
     token: str = field(default="", repr=False)
     revision: str = field(default_factory=lambda: secrets.token_hex(16))
     native_session: str | None = field(default=None, repr=False)
@@ -120,6 +126,7 @@ class _BrowserAccount:
         if principal.browser_session_id != self.revision or self.native_session is None:
             return False
         if not self.account.matches_session(self.native_session):
+            self.invalidated(self.revision)
             self.end()
             return False
         return True
@@ -206,10 +213,121 @@ class _SignIn:
 def add_account_routes(app: web.Application, account: AccountSession | None) -> None:
     pending: _SignIn | None = None
     control = asyncio.Lock()
-    browser = _BrowserAccount(account) if account is not None else None
+    source = secrets.token_hex(16)
+    invalidations: dict[str, asyncio.Task[None]] = {}
+
+    async def invalidate(revision: str) -> None:
+        if (revoke := app.get(PACK_REVOKE_KEY)) is not None:
+            await revoke(source, revision)
+
+    def invalidated(revision: str) -> None:
+        task = asyncio.create_task(invalidate(revision))
+        # A stream can discover invalidation before its HTTP handler finishes.
+        # Retain failures for the request/cleanup boundary instead of losing them.
+        task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        invalidations[revision] = task
+
+    async def settle_invalidations() -> None:
+        for revision, task in tuple(invalidations.items()):
+            if task.done() and not task.cancelled() and task.exception() is not None:
+                task = asyncio.create_task(invalidate(revision))
+                invalidations[revision] = task
+            await asyncio.shield(task)
+            invalidations.pop(revision, None)
+
+    @web.middleware
+    async def account_lifecycle(request: web.Request, handler: Handler) -> web.StreamResponse:
+        signing_out = request.path == "/api/account/sign-out"
+        fenced = (
+            request.path.startswith("/api/packs/install/")
+            or request.path == "/api/account/sign-in"
+            or (browser is not None and browser.owns(request))
+        )
+        try:
+            if fenced and not signing_out:
+                await settle_invalidations()
+            try:
+                return await handler(request)
+            finally:
+                try:
+                    if fenced or signing_out:
+                        await settle_invalidations()
+                except EndpointError:
+                    # A reachable native logout must run even if the manager
+                    # cannot acknowledge revocation. Keep the failed fence.
+                    if not signing_out:
+                        raise
+        except EndpointError as error:
+            return error.response()
+
+    # Authentication itself can discover native expiry or replacement. Complete
+    # its surviving-host revocation before acknowledging that observation.
+    app.middlewares.insert(0, account_lifecycle)
+
+    async def close_lifecycle(app: web.Application) -> None:
+        try:
+            await settle_invalidations()
+        except EndpointError:
+            pass
+
+    app.on_shutdown.append(close_lifecycle)
+    browser = _BrowserAccount(account, invalidated=invalidated) if account is not None else None
     if account is not None and browser is not None:
         app[BROWSER_AUTH_KEY] = browser
         app[INSTALL_ACCOUNT_KEY] = _InstallAccount(account)
+
+    @asynccontextmanager
+    async def pack_session(request: web.Request) -> AsyncIterator[PackContinuation | None]:
+        # Retaining an owned job and rotating the initiating browser are one
+        # serialized lifecycle, including acknowledgement from the surviving host.
+        async with control:
+            principal = principal_for(request)
+            caller = request.get(CALLER_KEY)
+            if (
+                caller is None
+                or caller.origin is None
+                or not principal.is_operator
+                or principal.authorization_error is not None
+                or (pending is not None and pending.task is not None and not pending.task.done())
+            ):
+                yield None
+            elif principal is LOCAL_PRINCIPAL:
+                yield PackContinuation(source, source, caller.origin, credential_verifier(request))
+            elif (
+                browser is not None
+                and browser.initiator is LOCAL_PRINCIPAL
+                and browser.owns(request)
+                and browser.current(principal)
+                and browser.native_session is not None
+                and browser.account.setup_session is None
+                and principal.issuer == browser.account.services.identity_base
+            ):
+                expiry = browser.account.session_expiry(browser.native_session)
+                if expiry is None:
+                    yield None
+                else:
+                    yield PackContinuation(
+                        source,
+                        browser.revision,
+                        caller.origin,
+                        credential_verifier(request),
+                        expires=min(expiry, principal.expires_at)
+                        if principal.expires_at is not None
+                        else expiry,
+                        issuer=principal.issuer,
+                        native_path=str(browser.account.state_path),
+                        native_session=browser.native_session,
+                    )
+            else:
+                # Other authenticators keep their existing engine admission;
+                # unknown current entitlement cannot survive the source engine.
+                yield None
+
+    app[PACK_SESSION_KEY] = pack_session
+
+    async def revoke_pack_session() -> None:
+        if browser is not None and (revoke := app.get(PACK_REVOKE_KEY)) is not None:
+            await revoke(source, browser.revision)
 
     def authority(request: web.Request) -> str:
         if request.method not in {"GET", "HEAD"} and not _same_origin(request):
@@ -334,6 +452,7 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
                     return reply({"error": "account-sign-in-owner-required"}, 403)
                 return reply({**await snapshot(request), "authorizationUrl": pending.url}, 202)
             assert browser is not None
+            await revoke_pack_session()
             browser.begin(principal_for(request))
             owner = browser.revision
             flow = _SignIn(owner)
@@ -403,6 +522,7 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
             )
             await stop(owner)
             if was_pending and browser is not None:
+                await revoke_pack_session()
                 browser.end()
             response = reply(await snapshot(request))
             if was_pending:
@@ -433,6 +553,12 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
                 except (AccountError, OSError):
                     return reply({"error": "account-sign-out-failed"}, 503)
             if browser is not None:
+                # Native logout already withdrew the credential, so an absent
+                # manager cannot turn successful native logout into a false failure.
+                try:
+                    await revoke_pack_session()
+                except EndpointError:
+                    pass
                 browser.end()
             response = reply(await snapshot(request))
             response.del_cookie(_COOKIE, path="/")

@@ -531,9 +531,12 @@ def test_variant_accepts_edits_wire_and_worker_delivery() -> None:
 
 
 def test_http_editor_previews_metadata_cache_identity_cancellation_and_replay(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """HTTP /api/values serves edited previews, cache identity, cancellation, and replay."""
+    # Even on small CI hosts, expose a large CPU count to the inspection
+    # subprocess. Its nested video reader must stay within the worker budget.
+    monkeypatch.setenv("PYTHON_CPU_COUNT", "16")
     vault = AssetVault(tmp_path / "vault")
     rgb_src = _asymmetric_rgb_frames(6, 24, 32)
     mkv_ref = _publish_bytes(vault, _make_lossless_mkv(rgb_src, fps=30, alpha=False), "src.mkv")

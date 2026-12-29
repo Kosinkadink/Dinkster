@@ -526,11 +526,14 @@ class HistoryStore:
             self._conn.execute("DELETE FROM accepted")
         return tuple(records)
 
-    def get(self, scope: str, run_id: str) -> HistoryRecord | None:
+    def get(self, scope: str, run_id: str, *, project: str | None = None) -> HistoryRecord | None:
         """Scoped lookup: a wrong scope is a miss, never a hint that the
         run exists elsewhere."""
         with self._lock:
-            document = self._helper.call("history.get", scope=scope, id=run_id)["record"]
+            result = self._helper.call("history.get", scope=scope, id=run_id)
+            document = (
+                result["record"] if project is None or result.get("project") == project else None
+            )
         return _from_document(cast("dict[str, object]", document)) if document else None
 
     def delete(self, scope: str, run_id: str) -> bool:
@@ -574,6 +577,7 @@ class HistoryStore:
         self,
         scope: str,
         *,
+        project: str | None = None,
         client_id: str = "",
         source_document: str = "",
         state: str = "",
@@ -590,6 +594,8 @@ class HistoryStore:
             "sourceDocument": source_document,
             "state": state,
         }
+        if project is not None:
+            arguments["project"] = project
         if after is not None:
             arguments["after"] = list(after)
         selected: list[HistoryRecord] = []

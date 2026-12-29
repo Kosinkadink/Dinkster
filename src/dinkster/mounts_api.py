@@ -95,7 +95,12 @@ from dinkster_server import STATE_KEY, decode_cursor, encode_cursor
 from dinkster_server.auth import principal_for, resolve_scope
 from dinkster_server.library import ASSET_GRANTS_KEY, LIBRARY_KEY, import_file, run_owned_thread
 from dinkster_server.lookups import announce_asset_kinds
-from dinkster_server.projects import PROJECTS_KEY, STARTUP_GRANTS_KEY, validate_project
+from dinkster_server.projects import (
+    PROJECTS_KEY,
+    STARTUP_GRANTS_KEY,
+    retained_project,
+    validate_project,
+)
 from dinkster_server.routes.mounts import (
     MOUNT_CONTROLS_KEY,
     AccessBody,
@@ -198,7 +203,7 @@ class MountService:
         )
         self._settings_folder_modes: dict[str, str] | None = self._live_folder_modes
         self._cached_file_selections_key: object = None
-        self._mounts_list_cache: dict[tuple[str, bool], tuple[tuple[object, ...], bytes]] = {}
+        self._mounts_list_cache: dict[tuple[str, bool, bool], tuple[tuple[object, ...], bytes]] = {}
         self._model_lock = RLock()
         self.table = table
         self.allow_changes = allow_changes
@@ -936,11 +941,34 @@ class MountService:
             announce_asset_kinds(app, changed)
 
 
+def mount_project(request: web.Request, project: str | None) -> str:
+    return project if project is not None else retained_project(request) or "default"
+
+
+def confine_mount_response(service: MountService, project: str, body: dict[str, object]) -> None:
+    """Retained editors see active project folders, not pending machine settings."""
+    context = service.project_context(project)
+    allowed = set(context.mounts)
+    available = {str(row["id"]): row for row in service.table.descriptors()}
+    rows = [available[mount_id] for mount_id in context.mounts if mount_id in available]
+    body["mounts"] = rows
+    if "activeMounts" in body:
+        body["activeMounts"] = [dict(row) for row in rows]
+    for key in ("inputMount", "importMount", "outputMount", "activeOutputMount"):
+        if key in body and body[key] not in allowed:
+            body[key] = None
+    body["mountChangesAllowed"] = False
+    # Pending machine settings are deliberately absent from this entry.
+    body.pop("pendingRemovals", None)
+    body.pop("restartRequired", None)
+
+
 async def handle_mounts_list(request: web.Request, query: ProjectQuery) -> web.Response:
     service = request.app[MOUNTS_KEY]
-    project = query.project
+    project = mount_project(request, query.project)
     await validate_project(request, project)
-    is_operator = _is_operator(request)
+    retained = retained_project(request) is not None
+    is_operator = _is_operator(request) and not retained
     library = request.app.get(LIBRARY_KEY)
     try:
         service.refresh_models()
@@ -972,7 +1000,7 @@ async def handle_mounts_list(request: web.Request, query: ProjectQuery) -> web.R
             service.restart_for_changes,
             service.allow_changes,
         )
-        cache_slot = (project, is_operator)
+        cache_slot = (project, is_operator, retained)
         if not active_scans:
             cached = service._mounts_list_cache.get(cache_slot)
             if cached is not None and cached[0] == cache_key:
@@ -999,6 +1027,9 @@ async def handle_mounts_list(request: web.Request, query: ProjectQuery) -> web.R
             rows = cast(list[dict[str, object]], body["mounts"])
         if import_mount is not None:
             body["importMount"] = import_mount
+        if retained:
+            confine_mount_response(service, project, body)
+            rows = cast(list[dict[str, object]], body["mounts"])
         for row in rows:
             mount_id = str(row["id"])
             row["folderSize"] = (
@@ -1156,8 +1187,9 @@ async def _resolve_digest_locations(
 
 async def handle_mount_locations(request: web.Request, query: LocationsQuery) -> web.Response:
     service = request.app[MOUNTS_KEY]
-    project = query.project
+    project = mount_project(request, query.project)
     await validate_project(request, project)
+    retained = retained_project(request) is not None
     body: dict[str, object] = {
         "importMount": None,
         "resolvePath": True,
@@ -1169,8 +1201,8 @@ async def handle_mount_locations(request: web.Request, query: LocationsQuery) ->
         body["vault"] = str(library.vault.root.resolve())
         if library.upload_writer is not None and library.project_folders_for is not None:
             body["importMount"] = library.import_mount_for(project)
-            body["importFile"] = service.allow_changes
-            body["importProgress"] = service.allow_changes
+            body["importFile"] = service.allow_changes and not retained
+            body["importProgress"] = service.allow_changes and not retained
     if query.digest is not None:
         scope = resolve_scope(principal_for(request), "assets:read", query.scope)
         try:
@@ -1194,6 +1226,11 @@ async def handle_mount_locations(request: web.Request, query: LocationsQuery) ->
     table = service.settings_table
     rows = service.settings_descriptors()
     active_rows = service.table.descriptors()
+    if retained:
+        confine_mount_response(service, project, body)
+        rows = cast(list[dict[str, object]], body["mounts"])
+        active_rows = [dict(row) for row in rows]
+        table = service.table
     for current_table, current_rows in ((table, rows), (service.table, active_rows)):
         for row in current_rows:
             mount_id = str(row["id"])
@@ -1205,7 +1242,9 @@ async def handle_mount_locations(request: web.Request, query: LocationsQuery) ->
                 if row["state"] == "ready" and mount == grants.get(mount_id)
                 else {"status": "unavailable"}
             )
-    body.update(mounts=rows, activeMounts=active_rows, **service.pending_changes())
+    body.update(mounts=rows, activeMounts=active_rows)
+    if not retained:
+        body.update(service.pending_changes())
     return web.json_response(body, headers={"Cache-Control": "no-store"})
 
 
@@ -1778,7 +1817,7 @@ async def handle_mount_access(
     service = request.app[MOUNTS_KEY]
     if not service.allow_changes:
         raise EndpointError(403, "mount-changes-disabled", "Mount changes are disabled.")
-    project = query.project
+    project = mount_project(request, query.project)
     await validate_project(request, project)
     mount_id = params.mount_id
     try:

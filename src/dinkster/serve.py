@@ -3029,6 +3029,16 @@ def _serve(
             # GET routes serve everyone; the mutation half answers 403
             # mount-changes-disabled unless --allow-mount-changes opted in.
             add_mount_routes(app, mount_service)
+        from dinkster_server.pack_call_context import PACK_CALL_CONTEXT_KEY
+
+        from .retained_pack_calls import retained_pack_context
+
+        app[PACK_CALL_CONTEXT_KEY] = lambda request: retained_pack_context(
+            request,
+            composer,
+            mount_service,
+            sandbox_policy.protected_roots if sandbox_policy is not None else (),
+        )
         if model_downloads is not None:
             add_model_download_routes(app, model_downloads)
             add_model_license_routes(app, model_downloads)
