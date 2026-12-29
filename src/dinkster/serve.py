@@ -3265,6 +3265,12 @@ def _serve(
                             pack_report_keys[delta.pack] = key
                             log.debug("pack %s staged (%d/%d)", delta.pack, done, total)
                         state.narrate_composition(done, total)
+                    if (
+                        args.strict_packs
+                        and args.trusted_installed_pack
+                        and os.environ.get("DINKSTER_DISABLE_PREWARM") != "1"
+                    ):
+                        await staged.prelaunch_worker_groups()
                     # Dial concurrently, then validate each remote in configured order.
                     dialed_remotes: tuple[RemoteWorker | BaseException, ...] = ()
                     if len(remote_specs) > 1:

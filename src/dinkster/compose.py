@@ -2651,13 +2651,15 @@ class ServingComposer:
                 for record in self._records.values()
                 if record.spec.worker_group == group_name and isinstance(record.worker, LazyWorker)
             ]
-            for member in members:
-                self._check_worker_execution(member.worker)
-                member.worker.validate_source()
             # Group processes are single-use: a group that died after starting
             # is replaced by a fresh one whose sessions every member adopts.
-            target = self._group_worker(members[0].spec) if replace_dead else current
+            target = current
             try:
+                for member in members:
+                    self._check_worker_execution(member.worker)
+                    member.worker.validate_source()
+                if replace_dead:
+                    target = self._group_worker(members[0].spec)
                 await target.start()
                 if replace_dead:
                     check_replaceable(current)
@@ -2683,7 +2685,7 @@ class ServingComposer:
             worker = current.members[manifest.execution_id]
             task = self._group_activations.get(current)
             # A live session can precede adoption of the shared execution domain.
-            if not worker.alive or (task is not None and not task.done()):
+            if task is None or not worker.alive or not task.done():
                 if current._close_task is not None:
                     raise CompositionError(f"worker group {group_name!r} is closed")
                 if task is None or task.done():
@@ -2699,7 +2701,10 @@ class ServingComposer:
             return worker
 
         async def close_execution() -> None:
-            pass  # The composition owns the shared process, not an individual member.
+            current = current_owner()
+            # Source refusal can precede the shared activation task entirely.
+            if current._prelaunch_task is not None and current not in self._group_activations:
+                await current.close()
 
         lazy = LazyWorker(
             manifest,
@@ -8193,6 +8198,30 @@ class ServingComposer:
                 continue
             targets[name] = manifest_path.parent
         return targets
+
+    async def prelaunch_worker_groups(self) -> None:
+        """Overlap complete trusted group startup with remaining surface validation."""
+        if not self._startup:
+            return
+        for group, owner in self._group_owners.items():
+            if owner._prelaunch_task is not None:
+                continue
+            members = [
+                record for record in self._records.values() if record.spec.worker_group == group
+            ]
+            if {record.manifest.execution_id for record in members} != set(owner.members):
+                continue
+            if not all(
+                isinstance(record.worker, LazyWorker)
+                and record.spec.trust_reserved
+                and record.spec.require_catalog
+                for record in members
+            ):
+                continue
+            for member in members:
+                self._check_worker_execution(member.worker)
+                member.worker.validate_source()
+            await owner.prelaunch()
 
     async def prewarm_worker_groups(self) -> None:
         """Warm shared worker groups in the background after composition settles."""

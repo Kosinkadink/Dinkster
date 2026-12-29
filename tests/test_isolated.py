@@ -257,10 +257,12 @@ def test_group_worker_selects_distinct_entries_from_one_pack(
 
     async def scenario() -> None:
         registry = core_registry()
-        for _ in range(2):
+        for prelaunch in (False, True):
             group = GroupIsolatedWorker(
                 "parts", (manifest,) * len(parts), registry, parts=parts, aimdo_arm="off"
             )
+            if prelaunch:
+                await group.prelaunch()
             await group.start()
             try:
                 assert set(group.members) == {

@@ -2051,7 +2051,7 @@ def test_sibling_execution_ownership_and_reload(tmp_path: Path, hosting: str) ->
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("hosting", ["isolated", "group", "warming_group"])
+@pytest.mark.parametrize("hosting", ["isolated", "group", "warming_group", "prelaunched_group"])
 def test_killed_catalog_worker_starts_again_for_the_next_run(
     tmp_path: Path, hosting: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2098,6 +2098,7 @@ def test_killed_catalog_worker_starts_again_for_the_next_run(
             part=part,
             env=environment,
             require_catalog=True,
+            trust_reserved=hosting == "prelaunched_group",
             worker_group="respawn" if grouped else None,
             group_manifests=(manifest, manifest) if grouped else (),
             group_parts=(None, "plain") if grouped else (),
@@ -2108,8 +2109,18 @@ def test_killed_catalog_worker_starts_again_for_the_next_run(
     async def scenario() -> None:
         composer = ServingComposer()
         try:
-            for spec in composer.order_pack_entries(specs):
-                await composer.add_pack(spec)
+            if hosting == "prelaunched_group":
+                async with composer.stage_startup() as staged:
+                    for spec in staged.order_pack_entries(specs):
+                        await staged.add_pack(spec)
+                    await staged.prelaunch_worker_groups()
+                    staged.prepare_startup_topology()
+                    await staged.finish_startup()
+                    old = composer.adopt(staged)
+                    await old.close()
+            else:
+                for spec in composer.order_pack_entries(specs):
+                    await composer.add_pack(spec)
             engine = composer.composition.make_engine(lambda _event: None)
 
             async def run(number: int) -> tuple[int, int]:

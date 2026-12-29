@@ -662,6 +662,8 @@ class GroupIsolatedWorker:
         self._scratch_root = scratch_root
         self._scratch_directory: Path | None = None
         self._close_task: asyncio.Task[None] | None = None
+        self._prelaunch_task: asyncio.Task[None] | None = None
+        self._launched = asyncio.Event()
 
     def _death_detail(self, pack: str) -> str:
         code = self._proc.returncode if self._proc is not None else None
@@ -681,7 +683,27 @@ class GroupIsolatedWorker:
         for session in self._sessions:
             session.report_network_denied(origin, candidates=candidates, packs=packs)
 
+    async def prelaunch(self) -> None:
+        """Spawn this complete group; leave session adoption to validated activation."""
+        if self._close_task is not None:
+            raise RuntimeError(f"worker group {self.name!r} is closed")
+        if self._prelaunch_task is None:
+            self._prelaunch_task = asyncio.create_task(self.start())
+        launched = asyncio.create_task(self._launched.wait())
+        try:
+            done, _ = await asyncio.wait(
+                (self._prelaunch_task, launched), return_when=asyncio.FIRST_COMPLETED
+            )
+            if self._prelaunch_task in done:
+                await asyncio.shield(self._prelaunch_task)
+        finally:
+            launched.cancel()
+            await asyncio.gather(launched, return_exceptions=True)
+
     async def start(self) -> None:
+        if self._prelaunch_task is not None and self._prelaunch_task is not asyncio.current_task():
+            await asyncio.shield(self._prelaunch_task)
+            return
         if self._proc is not None:
             raise RuntimeError(f"worker group {self.name!r} already started")
         try:
@@ -735,20 +757,36 @@ class GroupIsolatedWorker:
             env = dict(self._extra_env)
             for listener in self._listeners:
                 env.update(listener.child_env)
-            self._proc = await self._launcher.launch(
-                LaunchSpec(
-                    command=tuple(command),
-                    env=env,
-                    endpoint_dir=self._tmpdir,
-                    temporary_directory=self._scratch_directory,
-                    pack_root=self._manifests[0].root,
-                    python=self._python,
-                    use_shm=self._use_shm,
-                    on_network_denied=self._report_network_denied,
+            launch = asyncio.create_task(
+                self._launcher.launch(
+                    LaunchSpec(
+                        command=tuple(command),
+                        env=env,
+                        endpoint_dir=self._tmpdir,
+                        temporary_directory=self._scratch_directory,
+                        pack_root=self._manifests[0].root,
+                        python=self._python,
+                        use_shm=self._use_shm,
+                        on_network_denied=self._report_network_denied,
+                    )
                 )
             )
+            try:
+                process = await asyncio.shield(launch)
+            except asyncio.CancelledError:
+                # A launcher may already have spawned before returning its process.
+                # Recover that handle so cancellation still reaps the child.
+                while not launch.done():
+                    try:
+                        await asyncio.shield(launch)
+                    except asyncio.CancelledError:
+                        continue
+                self._proc = launch.result()
+                raise
+            self._proc = process
+            self._launched.set()
             connecting = asyncio.gather(*(listener.connected for listener in self._listeners))
-            exited = asyncio.ensure_future(self._proc.wait())
+            exited = asyncio.ensure_future(process.wait())
             try:
                 done, _ = await asyncio.wait(
                     {connecting, exited},
@@ -759,9 +797,10 @@ class GroupIsolatedWorker:
                 for waiter in (connecting, exited):
                     if not waiter.done():
                         waiter.cancel()
+                await asyncio.gather(connecting, exited, return_exceptions=True)
             if connecting not in done:
                 detail = (
-                    f"exited with code {self._proc.returncode}"
+                    f"exited with code {process.returncode}"
                     if exited in done
                     else f"did not connect within {self._start_timeout}s"
                 )
@@ -776,7 +815,6 @@ class GroupIsolatedWorker:
                 ),
                 self._start_timeout,
             )
-            process = self._proc
 
             async def watch_process() -> None:
                 await process.wait()
@@ -794,6 +832,10 @@ class GroupIsolatedWorker:
             raise
 
     async def close(self) -> None:
+        if self._prelaunch_task is not None and self._prelaunch_task is not asyncio.current_task():
+            if not self._prelaunch_task.done():
+                self._prelaunch_task.cancel()
+            await asyncio.gather(self._prelaunch_task, return_exceptions=True)
         if self._close_task is None:
             self._close_task = asyncio.create_task(self._close())
         await _await_close(self._close_task)
