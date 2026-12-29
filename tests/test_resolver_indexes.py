@@ -56,7 +56,6 @@ def resolver_settings() -> RuntimeSettings:
         {
             "memory-budgets": {},
             "memory-headroom": 256 * 1024**2,
-            "aimdo-policy": "auto",
             "dtype-policy": {"diffusion": "auto", "textEncoder": "auto", "vae": "auto"},
             "fp8-matmul": False,
             "worker-comfy-args": (),

@@ -15,7 +15,6 @@ by the server; hiding a frontend menu is not a security boundary.
     "available": [
       "memory-budgets",
       "memory-headroom",
-      "aimdo-policy",
       "dtype-policy",
       "fp8-matmul",
       "worker-comfy-args",
@@ -38,7 +37,7 @@ by the server; hiding a frontend menu is not a security boundary.
 }
 ```
 
-The actual response contains all eleven sections. `source` is one of
+The actual response contains all ten sections. `source` is one of
 `cli`, `persisted`, `config`, `default`, or `runtime`. `writable` is true
 only when the category was granted with `--allow-settings-changes`.
 `persistence.available` is false when `--library-root ''` disabled the
@@ -54,7 +53,6 @@ section in the same shape used by GET.
 | --- | --- | --- |
 | `memory-budgets` | Object mapping device names to integer bytes or K/M/G/T strings, for example `{"ram":"24G"}` | live admission; residency on worker restart |
 | `memory-headroom` | Integer bytes or a K/M/G/T string, for example `"256M"` | live |
-| `aimdo-policy` | `"auto"`, `"on"`, or `"off"`; Aimdo provides partial weight offload on supported NVIDIA Linux and Windows workers and otherwise explicitly falls back to eager residency | on-worker-restart |
 | `dtype-policy` | `{"diffusion":"auto","textEncoder":"float16","vae":"float32"}`; each value is `"auto"`, `"float16"`, `"bfloat16"`, or `"float32"` | on-worker-restart |
 | `fp8-matmul` | Boolean | on-worker-restart |
 | `worker-comfy-args` | JSON array of strings, for example `["--preview-size","768"]` | on-worker-restart |
@@ -69,7 +67,7 @@ Memory-budget updates merge the supplied devices into the effective map.
 budget does not shed existing reservations or consumer footprints. It may
 make reported availability negative, and constrains future admission; use
 the separate shedding surface when bytes must be reclaimed. CUDA compat
-workers apply the same budget to classic or AIMDO residency when they start or
+workers apply the same budget to residency when they start or
 reload. `GET /memory/status` exposes the live admission value, each active
 worker's applied residency value, and a staleness flag while they differ.
 
@@ -84,13 +82,13 @@ or off and sets its budget. Turning it off removes what the disk held. See
 [serve-cli.md](serve-cli.md) for the rule and the defaults.
 
 `memory-headroom` updates every running compat policy worker immediately.
-AIMDO workers preserve their current governor-reservation extra; classic
-workers apply only the physical base. Workers spawned or reloaded later
+AIMDO workers preserve their current governor-reservation extra; other
+device backends apply only the physical base. Workers spawned or reloaded later
 receive the same effective base through their validated argv. `aimdo-policy`
-remains pending worker policy: a dev pack reload
-(`POST /api/packs/{packId}/reload`) starts the replacement compat worker
-with the current effective policy, but does not alter an already running
-worker. `worker-comfy-args` follows the same reload seam: values persist
+is not a supported setting; persisted entries are ignored. NVIDIA inference
+requires AIMDO dynamic memory and fails if AIMDO cannot initialize.
+`worker-comfy-args` follows the reload seam
+(`POST /api/packs/{packId}/reload`): values persist
 immediately, and a replacement compat worker receives the complete array
 in order through explicit child argv. Values never travel through inherited
 environment variables.
@@ -155,7 +153,6 @@ The persisted file uses category names directly:
 
 ```json
 {
-  "aimdo-policy": "off",
   "dtype-policy": {"diffusion":"auto","textEncoder":"float16","vae":"float32"},
   "fp8-matmul": true,
   "worker-comfy-args": ["--preview-size", "768"],
