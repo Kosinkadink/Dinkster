@@ -1813,7 +1813,7 @@ def test_browser_pack_readback_survives_source_only_for_its_live_session(
     async def scenario():
         release = asyncio.Event()
 
-        async def plan(root, *arguments):
+        async def plan(root, *arguments, owner=None):
             # Keep the real retained job alive across loss of the engine.
             await release.wait()
             return {"status": "cancelled"}

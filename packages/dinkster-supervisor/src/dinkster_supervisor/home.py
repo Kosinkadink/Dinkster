@@ -856,6 +856,7 @@ class Home:
         self._changing = asyncio.Lock()
         self.setup = SetupJobs(
             lambda root: self.open(root, "main"),
+            owner=self.home_id,
             prepare=self._prepare_setup,
             installations=self._installations,
             updated=self._updated,
