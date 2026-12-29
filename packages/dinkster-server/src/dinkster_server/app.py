@@ -1155,6 +1155,8 @@ class WorkerInfo:
         Callable[[ExecutionRuntime, Graph, Mapping[str, str], Sequence[str]], ExecutionRuntime]
         | None
     ) = None
+    # Routing capability only. Model grants and inventory stay on the lending Home.
+    borrowed_model_loaders: tuple[str, ...] = ()
 
     def to_wire(self) -> dict[str, object]:
         return {
@@ -1162,6 +1164,11 @@ class WorkerInfo:
             "status": self.status,
             "routedNodeTypes": list(self.node_types),
             "deviceQualifiers": list(self.device_qualifiers),
+            **(
+                {"borrowedModelLoaders": list(self.borrowed_model_loaders)}
+                if self.borrowed_model_loaders
+                else {}
+            ),
         }
 
 
