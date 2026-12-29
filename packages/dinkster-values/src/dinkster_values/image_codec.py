@@ -1070,7 +1070,10 @@ def image_array_fingerprint(type_id: str) -> Callable[[object], str]:
         if isinstance(obj, EditedMedia):
             return _edited_media_fingerprint(type_id, obj)
         np = _numpy()
-        array = np.ascontiguousarray(_as_array(obj))
+        array = _as_array(obj)
+        if array.ndim == 0:
+            # ascontiguousarray has always promoted scalar storage to shape (1,).
+            array = np.ascontiguousarray(array)
         semantics = _semantic_bytes(obj)
         if not semantics:
             return _array_fingerprint(type_id, array)
@@ -1082,16 +1085,30 @@ def image_array_fingerprint(type_id: str) -> Callable[[object], str]:
 def _array_fingerprint(type_id: str, array: Any) -> str:
     from blake3 import blake3
 
-    pixels = memoryview(array).cast("B") if array.size else b""
-    # One pass over a large batch is several times faster with every core sharing it.
-    threads = blake3.AUTO if len(pixels) >= MEBIBYTE else 1
+    if array.flags.c_contiguous:
+        # One pass over a large batch is faster with every core sharing it.
+        threads = blake3.AUTO if array.nbytes >= MEBIBYTE else 1
+        pixels = memoryview(array).cast("B") if array.size else b""
+        digest = blake3(pixels, max_threads=threads).digest()
+    else:
+        # Hash the same C-order bytes without allocating an entire strided video.
+        hasher = blake3()
+        np = _numpy()
+        for block in np.nditer(
+            array,
+            flags=["external_loop", "buffered", "zerosize_ok", "refs_ok"],
+            order="C",
+            buffersize=max(1, 4 * MEBIBYTE // max(1, array.dtype.itemsize)),
+        ):
+            hasher.update(memoryview(np.ascontiguousarray(block)).cast("B"))
+        digest = hasher.digest()
     return stable_hash(
         [
             b"pixels:blake3",
             type_id.encode("utf-8"),
             str(array.dtype).encode("utf-8"),
             repr(array.shape).encode("utf-8"),
-            blake3(pixels, max_threads=threads).digest(),
+            digest,
         ]
     )
 
