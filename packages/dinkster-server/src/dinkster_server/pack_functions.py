@@ -33,6 +33,7 @@ from dinkster_store.http_endpoints import EndpointError, install_routes
 
 from .auth import principal_for
 from .call_budget import CallBudget
+from .pack_call_context import pack_call_context
 from .secrets import SECRETS_KEY
 
 PackFunctionDispatch = Callable[
@@ -60,6 +61,7 @@ def install_pack_functions(
     async def call(request: web.Request, call_request: PackFunctionRequest) -> web.StreamResponse:
         if dispatch is None:
             raise EndpointError(404, "not-found", "Pack function dispatch is not available.")
+        context = pack_call_context(request)
         principal = principal_for(request)
         store = request.app.get(SECRETS_KEY)
         if store is not None and not store.execution_available and schemas is not None:
@@ -83,7 +85,9 @@ def install_pack_functions(
                 call_request = replace(
                     call_request, resolve_secret=store.execution_resolver(principal)
                 )
-            return await _stream(request, call_request, dispatch)
+            return await _stream(
+                request, call_request, context.function if context is not None else dispatch
+            )
         finally:
             release()
 

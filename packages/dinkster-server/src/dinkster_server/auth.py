@@ -1178,6 +1178,7 @@ def install_auth(
     app.on_cleanup.append(close_delegations)
     from dinkster_store.http_endpoints import install_routes
 
+    from .pack_call_context import PACK_CALL_CONTEXT_KEY
     from .routes.identity import auth_routes
 
     install_routes(app, auth_routes)
@@ -1329,6 +1330,8 @@ def install_auth(
                     request.method in {"GET", "HEAD"}
                     and endpoint.path in _TARGET_READ_PATHS
                     or (request.method, endpoint.path) in _TARGET_WRITES
+                    or endpoint.pack_surface in {"lookup", "function", "route"}
+                    and PACK_CALL_CONTEXT_KEY in request.app
                 )
             )
         ):

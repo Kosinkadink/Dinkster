@@ -352,19 +352,22 @@
   projects refuse. Retained folder listings exclude pending machine settings and
   cannot administer mounts. Opaque workflow uploads stage immutable bytes in the
   authorized scope; saving a library record binds them to the initiating project.
-  Classified additions require that project explicitly. Generic node lookups,
-  node-function calls and pack HTTP routes have no project-safe dispatch contract
-  here and refuse, as do private trash, local-upload proof routes and broad
-  composition/diagnostic/settings reads.
-  Dynamic options, completion lists, lookup-backed notes and automatic fields
-  therefore cannot fetch fresh lookup answers through a retained target. Saved
-  workflow preparation that needs those answers cannot complete; a provisional
-  workflow is not a runnable substitute. Button steps that require a lookup or
-  pack function also refuse. Local document-only button steps do not require
-  those routes, but their presence does not certify an entire compound button.
-  A declared function's time limit, argument types or static example answer is
-  not a project authorization boundary. Immutable frontend module delivery does
-  not grant its custom queries or node-button calls additional access.
+  Classified additions require that project explicitly. Declared node lookups,
+  button functions and pack HTTP handlers execute in a fresh hardened worker per
+  call, including lookup answers needed for saved-workflow preparation. Equal
+  lookups share work only within the same person, session and project authority.
+  These workers receive exact read-only project files and permitted shared files,
+  filtered resolver indexes and private temporary scratch. Project folder
+  preferences narrow existing byte grants; they never authorize a new file.
+  Workers receive no installation-wide vault, private local bindings, inherited
+  credentials, network or GPU grants, and never fall back to ordinary workers.
+  Calls requiring those unavailable resources fail. Session expiry, permission or
+  folder revocation, project replacement and pack retirement interrupt running
+  calls; cancellation kills their process before cleanup. Existing declaration,
+  type, time, size, budget, secret and answer-field checks still apply.
+  Private trash, local-upload proof and broad composition/diagnostic/settings
+  reads remain refused. Immutable frontend module delivery does not itself grant
+  custom queries or node-button calls additional access.
   Each retained target holds an independent server-owned Run selection. Its status
   identifies the opened installation, and its authenticated environment supplies
   the current Run destination. Project, identity and permission rechecks still
