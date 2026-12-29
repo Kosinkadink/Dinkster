@@ -18,7 +18,7 @@ from dinkster_server.auth import (
     Principal,
 )
 from dinkster_server.journal import JournalStore
-from dinkster_server.queue import Job
+from dinkster_server.queue import TERMINAL_STATES, Job
 from dinkster_store.http_endpoints import EndpointError
 
 from .account import AccountError, AccountSession, _base64url
@@ -130,8 +130,14 @@ class InstalledRunConsent(EngineRunConsent):
 
     async def _answer_checks(self) -> None:
         while True:
-            await asyncio.sleep(0.1)
-            if self._machine_session is None or not self._tickets:
+            await asyncio.sleep(0.5)
+            if self._machine_session is None or not any(
+                record.document
+                and not record.closed
+                and record.job is not None
+                and record.job.state not in TERMINAL_STATES
+                for record in self._tickets.values()
+            ):
                 continue
             try:
                 status, value = await self._send("/v1/run-consent/machine/poll", {})

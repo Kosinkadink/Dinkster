@@ -621,7 +621,7 @@ class EngineRunConsent:
                         grant = dict(cast(Mapping[str, object], value["grant"]))
                         grant["renewal_token"] = record.secret
                         return grant, cast(Mapping[str, object], value["manifest"])
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(0.5)
         except BaseException:
             try:
                 await asyncio.shield(self._private(record, "cancel"))
