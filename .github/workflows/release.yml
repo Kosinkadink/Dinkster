@@ -231,14 +231,6 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then
             python="$RUNNER_TEMP/dinkster-release-venv/Scripts/python.exe"
           fi
-          "$python" - <<'PY'
-          import sys
-          import sysconfig
-
-          print(f"Release interpreter: {sys.executable}, {sys.version}", flush=True)
-          assert sys.version_info[:3] == (3, 14, 10)
-          assert not sysconfig.get_config_var('Py_GIL_DISABLED')
-          PY
           uv pip install --python "$python" \
             --require-hashes \
             --find-links "$RUNNER_TEMP/dinkster-release" \

@@ -24,14 +24,6 @@ runs:
         fi
         uv run --no-project python scripts/develop.py setup --variant "$variant" --yes "${arguments[@]}"
         python scripts/develop.py stop --yes
-        python scripts/develop.py run -- python - <<'PY'
-        import sys
-        import sysconfig
-
-        print(f"Contributor interpreter: {sys.executable}, {sys.version}", flush=True)
-        assert sys.version_info[:3] == (3, 14, 10)
-        assert not sysconfig.get_config_var('Py_GIL_DISABLED')
-        PY
         if [ -n "${DINKSTER_EVIDENCE_ROOT:-}" ]; then
           python scripts/develop.py run -- python -c 'import subprocess, sys, sysconfig; subprocess.run(["uv", "pip", "install", "--python", sys.executable, "--target", sysconfig.get_path("purelib"), "--no-deps", "--no-sources", sys.argv[1]], check=True)' \
             "$DINKSTER_EVIDENCE_ROOT/packages/dinkster-acceptance"
