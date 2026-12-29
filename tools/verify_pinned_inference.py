@@ -17,7 +17,7 @@ from packaging.utils import canonicalize_name
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REQUIREMENT_PATTERN = re.compile(r"dinkster-inference==([0-9]+\.[0-9]+\.[0-9]+(?:\.dev[0-9]+)?)")
-PROVIDERS = ("comfy-aimdo", "comfy-kitchen")
+PROVIDERS = ("dinkster-aimdo", "comfy-kitchen")
 
 
 def provider_pins(requirements: list[str]) -> dict[str, str]:

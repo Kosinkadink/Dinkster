@@ -12,7 +12,7 @@ def test_allocator_diagnostics_do_not_reenter_python() -> None:
             "-c",
             """
 from dinkster_workers.aimdo_bootstrap import bootstrap_aimdo
-from comfy_aimdo import control
+from dinkster_aimdo import control
 
 callbacks = []
 control._native_log = lambda level, message: callbacks.append(message)

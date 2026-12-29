@@ -98,7 +98,7 @@ def initialize_inference_process() -> None:
             return
         # The worker bootstraps Aimdo before Torch, but only the inference
         # process knows which CUDA devices are visible after device selection.
-        control = importlib.import_module("comfy_aimdo.control")
+        control = importlib.import_module("dinkster_aimdo.control")
         if not control.init_devices(device.index for device in management.get_all_torch_devices()):
             logging.getLogger(__name__).warning("Aimdo device setup failed; using static weights")
             return

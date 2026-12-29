@@ -404,7 +404,13 @@ def _pack_missing_inputs(
         if not isinstance(parent_versions, dict):
             raise EnvironmentError("recorded inference parent versions must be an object")
         for name, version in cast("dict[str, object]", parent_versions).items():
-            if name not in {"torch", "dinkster-inference", "comfy-aimdo", "dinkster-api"} or (
+            if name not in {
+                "torch",
+                "dinkster-inference",
+                "comfy-aimdo",
+                "dinkster-aimdo",
+                "dinkster-api",
+            } or (
                 not isinstance(version, str)
                 or name in versions
                 and Version(version) != Version(versions[name])
@@ -461,7 +467,8 @@ def _pack_missing_inputs(
             name
             for name, version in effective.items()
             if shared_inference
-            and name not in {"torch", "dinkster-inference", "comfy-aimdo", "dinkster-api"}
+            and name
+            not in {"torch", "dinkster-inference", "comfy-aimdo", "dinkster-aimdo", "dinkster-api"}
             and name in versions
             and Version(versions[name]) != Version(version)
         }
