@@ -255,9 +255,13 @@ class _Setup:
                             id=s["id"],
                             label=s["email"][:1] + "***@" + s["email"].split("@")[-1],
                             team=s["team"],
-                            project=s["project"],
-                            record=s["record"],
-                            revision=s["revision"],
+                            **(
+                                dict(computeLabel=s["label"], compute=s["compute"])
+                                if "compute" in s
+                                else dict(
+                                    project=s["project"], record=s["record"], revision=s["revision"]
+                                )
+                            ),
                         )
                         for s in cast(list[dict], result["shares"])
                     ],
