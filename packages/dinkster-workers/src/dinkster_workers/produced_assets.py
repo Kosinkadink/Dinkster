@@ -18,6 +18,7 @@ from dinkster_assets import (
     open_verified,
 )
 from dinkster_assets.declared import offer_produced_outputs
+from dinkster_assets.integrity import remember_verified_copy
 from dinkster_assets.produced import ProducedAssetInventory
 from dinkster_assets.scratch import hold_produced_vault
 from dinkster_assets.value import value_asset_references
@@ -307,6 +308,7 @@ class ProducedAssetAuthority:
             inventory = ProducedAssetInventory(self._vault.root)
             inventory.pending(ref.digest, ref.size)
             with open_read(path, "rb") as handle, self._vault.writer(ref.digest) as writer:
+                before = os.fstat(handle.fileno())
                 count = writer.copy_from(handle, ref.size + 1)
                 if count is not None:
                     if count > ref.size:
@@ -323,3 +325,5 @@ class ProducedAssetAuthority:
                 writer.commit()
                 inventory.adopted(ref.digest, ref.size)
                 writer.remember_publication()
+                # Commit verifies our staged bytes even when another publisher wins.
+                remember_verified_copy(handle, before, count, ref.digest)

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import os
+import stat
 import threading
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -226,6 +227,19 @@ def remember_verified(fingerprint: _Fingerprint, digest: str) -> None:
             _verified.move_to_end(fingerprint)
             while len(_verified) > _CACHE_LIMIT:
                 _verified.popitem(last=False)
+
+
+def remember_verified_copy(
+    source: BinaryIO, before: os.stat_result, size: int, digest: str
+) -> None:
+    """Reuse a verified whole-file copy only for the unchanged source descriptor."""
+    if not _TRUST_FINGERPRINTS or not stat.S_ISREG(before.st_mode):
+        return
+    if not before.st_dev or not before.st_ino or before.st_size != size:
+        return
+    fingerprint = _fingerprint(before)
+    if _fingerprint(os.fstat(source.fileno())) == fingerprint:
+        remember_verified(fingerprint, digest)
 
 
 def _path_binding_fingerprint(fingerprint: _Fingerprint) -> tuple[int, ...]:

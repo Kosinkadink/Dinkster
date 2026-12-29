@@ -15,15 +15,19 @@ from typing import BinaryIO, Literal
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from dinkster_assets import AssetError, AssetVault, LibraryStore, digest_bytes
+from dinkster_assets import AssetError, AssetRef, AssetVault, LibraryStore, digest_bytes
 from dinkster_assets import integrity as integrity_module
 from dinkster_assets.declared import produced_output_scratch, use_produced_output_job
 from dinkster_assets.scratch import ProducedScratchState, hold_produced_job
+from dinkster_assets.vault import VaultWriter
 from dinkster_library import LibraryClient, produced_scratch
 from dinkster_library._journal import connect_journal
 from dinkster_server import Principal, ServerLibrary, create_app
 from dinkster_server.auth import StaticBearerAuthenticator
 from dinkster_server.cleanup import grant_produced_publications, recover_produced_publications
+from dinkster_values import Value, ValueMeta
+from dinkster_values.model import PyObjPayload
+from dinkster_workers.produced_assets import ProducedAssetAuthority
 from test_server import SCHEMAS, make_engine
 
 from tests.async_scenarios import run_scenario
@@ -119,9 +123,10 @@ def test_recovery_adopts_only_offered_publications(tmp_path: Path, temporary: bo
         assert vault.resolve(offered) is None
 
 
+@pytest.mark.parametrize("capture", ["none", "copy", "stream", "existing", "truncated", "failed"])
 @pytest.mark.parametrize("trusted_fingerprints", [True, False])
 def test_grant_verifies_an_offered_publication_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trusted_fingerprints: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trusted_fingerprints: bool, capture: str
 ) -> None:
     scratch = tmp_path / "scratch"
     data = b"offered"
@@ -147,16 +152,41 @@ def test_grant_verifies_an_offered_publication_once(
     # A worker published these bytes, so the granting process holds no proof of them yet.
     integrity_module.clear_verified_cache()
     monkeypatch.setattr(integrity_module, "_TRUST_FINGERPRINTS", trusted_fingerprints)
+    if capture != "none":
+        vault = AssetVault(tmp_path / "vault")
+        if capture == "existing":
+            vault.publish_generated([data])
+        if capture == "stream":
+            monkeypatch.delattr(os, "copy_file_range", raising=False)
+        if capture == "failed":
+
+            def fail(writer: VaultWriter) -> Path:
+                raise AssetError("commit failed")
+
+            monkeypatch.setattr(VaultWriter, "commit", fail)
+        ref = AssetRef(digest, "source", len(data) + int(capture == "truncated"))
+        meta = ValueMeta({"asset_refs": [ref.to_wire()]})
+        outputs = {"source": Value("custom.source", "source", meta, PyObjPayload(None))}
+        authority = ProducedAssetAuthority(vault, source)
+        if capture in {"truncated", "failed"}:
+            with pytest.raises(AssetError, match="truncated|commit failed"):
+                authority.capture(outputs)
+        else:
+            authority.capture(outputs)
+    reused = os.name == "posix" and trusted_fingerprints and capture in {"copy", "stream"}
+    expected = 0 if reused else 1
     monkeypatch.setattr(integrity_module, "_hash_handle", count)
     with closing(LibraryStore(tmp_path / "library")) as store:
         grant_produced_publications(scratch, store, job="finished", attempt=1, scope="local")
         assert store.has_asset_grant("local", digest)
-        assert hashed == 1
+        assert hashed == expected
         grant_produced_publications(scratch, store, job="finished", attempt=1, scope="local")
-        assert hashed == 1
+        assert hashed == expected
 
 
-@pytest.mark.parametrize("fault", ["journal size", "replaced path", "changed while verified"])
+@pytest.mark.parametrize(
+    "fault", ["journal size", "replaced path", "changed during copy", "changed while verified"]
+)
 def test_grant_refuses_a_publication_it_cannot_prove(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:
@@ -180,10 +210,26 @@ def test_grant_refuses_a_publication_it_cannot_prove(
                 writer.write(data)
                 path = writer.commit()
         state.offer([digest])
-    if fault == "replaced path":
-        replacement = path.with_name("replacement")
-        replacement.write_bytes(b"another")
-        os.replace(replacement, path)
+    integrity_module.clear_verified_cache()
+    if fault in {"replaced path", "changed during copy"}:
+        commit = VaultWriter.commit
+
+        def change_source(writer: VaultWriter) -> Path:
+            if fault == "replaced path":
+                replacement = path.with_name("replacement")
+                replacement.write_bytes(b"another")
+                os.replace(replacement, path)
+            else:
+                before = path.stat()
+                path.write_bytes(b"another")
+                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns - 1_000_000_000))
+            return commit(writer)
+
+        monkeypatch.setattr(VaultWriter, "commit", change_source)
+        ref = AssetRef(digest, "source", len(data))
+        meta = ValueMeta({"asset_refs": [ref.to_wire()]})
+        outputs = {"source": Value("custom.source", "source", meta, PyObjPayload(None))}
+        ProducedAssetAuthority(AssetVault(tmp_path / "vault"), source).capture(outputs)
     elif fault == "changed while verified":
         hash_handle = integrity_module._hash_handle  # noqa: SLF001 - designated test seam
 
@@ -195,7 +241,6 @@ def test_grant_refuses_a_publication_it_cannot_prove(
 
         monkeypatch.setattr(integrity_module, "_hash_handle", hash_then_change)
 
-    integrity_module.clear_verified_cache()
     with closing(LibraryStore(tmp_path / "library")) as store:
         with pytest.raises(AssetError):
             grant_produced_publications(scratch, store, job="finished", attempt=1, scope="local")
