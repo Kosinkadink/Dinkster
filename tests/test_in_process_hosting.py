@@ -21,7 +21,7 @@ from dinkster.compose import (
 )
 from tests.async_scenarios import run_scenario
 
-PINS = {"torch": "2.13.0", "comfy-aimdo": "0.4.13"}
+PINS = {"torch": "2.13.0", "dinkster-aimdo": "0.6.2"}
 
 
 def _manifest(directory: Path, *, extra: str = "") -> Path:

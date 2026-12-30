@@ -1785,7 +1785,7 @@ class ServingComposer:
         self._tenant_registry = tenant_registry
         self._torch_capable = torch_capable or _probe_torch_capability
         self._runtime_versions = runtime_versions or (
-            lambda: {name: importlib.metadata.version(name) for name in ("torch", "comfy-aimdo")}
+            lambda: {name: importlib.metadata.version(name) for name in ("torch", "dinkster-aimdo")}
         )
         self._sandbox_policy = sandbox_policy
         self._sandbox_gpu_grants = frozenset(canonical_name(name) for name in sandbox_gpu_grants)
@@ -5435,9 +5435,9 @@ class ServingComposer:
                     "sampler, extension, and model-registry contributions are refused"
                 )
             if spec.runtime_pins:
-                if set(spec.runtime_pins) != {"torch", "comfy-aimdo"}:
+                if set(spec.runtime_pins) != {"torch", "dinkster-aimdo"}:
                     raise CompositionError(
-                        f"in-process pack {manifest.name!r} has no exact torch/comfy-aimdo "
+                        f"in-process pack {manifest.name!r} has no exact torch/dinkster-aimdo "
                         "snapshot baseline"
                     )
                 try:

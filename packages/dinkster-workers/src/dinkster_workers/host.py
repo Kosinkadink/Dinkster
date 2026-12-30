@@ -313,7 +313,7 @@ def _handle_aimdo_headroom(extra_bytes: object, base_bytes: object) -> None:
     os.environ[_ACCELERATOR_HEADROOM_ENV] = str(base_bytes)
     if _aimdo_headroom_enabled:
         policy = AcceleratorMemoryPolicy(physical_headroom_bytes=base_bytes)
-        control = importlib.import_module("comfy_aimdo.control")
+        control = importlib.import_module("dinkster_aimdo.control")
         control.set_simple_vram_headroom(policy.minimum_free_bytes + extra_bytes)
 
 

@@ -695,9 +695,23 @@ def _center_crop_torch(tensor: Any, width: int, height: int) -> Any:
     return tensor.narrow(-2, y, old_height - y * 2).narrow(-1, x, old_width - x * 2)
 
 
-def _lanczos_numpy(frames_bhwc: Any, width: int, height: int, *, is_mask: bool) -> Any:
-    """PIL uint8 Lanczos matching ``dinkster_inference.utils.lanczos`` bit-for-bit."""
+def _lanczos_array(frames_bhwc: Any, width: int, height: int, *, is_mask: bool) -> Any:
+    """Use the inference Lanczos kernel, with Pillow for inference-free interpreters."""
     np = _numpy()
+    try:
+        utils = importlib.import_module("dinkster_inference.utils")
+    except ImportError:
+        utils = None
+    if utils is not None:
+        torch = importlib.import_module("torch")
+        tensor = torch.from_numpy(np.ascontiguousarray(frames_bhwc))
+        tensor = tensor.unsqueeze(1) if is_mask else tensor.movedim(-1, 1)
+        result = utils.lanczos(tensor, width, height)
+        # The inference kernel squeezes single-channel outputs.
+        result = result.reshape(tensor.shape[0], tensor.shape[1], height, width)
+        result = result.squeeze(1) if is_mask else result.movedim(1, -1)
+        return np.ascontiguousarray(result.numpy())
+
     pil_image = importlib.import_module("PIL.Image")
     out_frames: list[Any] = []
     for frame in frames_bhwc:
@@ -998,7 +1012,7 @@ def apply_resize_array(
             elif old_aspect < new_aspect:
                 y = round((in_h - in_h * (old_aspect / new_aspect)) / 2)
             src = src[:, y : in_h - y, x : in_w - x]
-        resized = _lanczos_numpy(src, target_w, target_h, is_mask=is_mask)
+        resized = _lanczos_array(src, target_w, target_h, is_mask=is_mask)
     else:
         try:
             torch = importlib.import_module("torch")

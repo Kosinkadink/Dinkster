@@ -282,6 +282,40 @@ def test_resize_kernels_match_reference_eager_and_chunked(
         assert not np.allclose(chunked, no_aa)
 
 
+@pytest.mark.parametrize("channels", (0, 2, 3, 4))
+@pytest.mark.parametrize("size", ((29, 25), (23, 17), (1, 25), (29, 1), (1, 1)))
+def test_bounded_lanczos_preserves_float_alpha_and_sharp_edges(
+    channels: int, size: tuple[int, int]
+) -> None:
+    y, x = np.indices((17, 23))
+    edge = ((x > 8) ^ (y > 6)).astype(np.float32)
+    if channels in (2, 4):
+        pixels = np.stack(
+            [edge * (c + 1) / 7 + 0.0013 for c in range(channels - 1)]
+            + [0.0003 + (x + 2 * y).astype(np.float32) / 9000],
+            axis=-1,
+        )[None]
+    elif channels:
+        pixels = np.stack([edge, 1 - edge, edge * 0.73], axis=-1)[None]
+    else:
+        pixels = edge[None]
+    edit = resize_edit(*size, method="lanczos")
+    value = (
+        edited_image_from_array(pixels, edits=[edit])
+        if channels
+        else edited_mask_from_array(pixels, edits=[edit])
+    )
+    eager = apply_media_edits_eager(pixels, [edit], is_mask=not channels)
+    np.testing.assert_array_equal(materialize_media(value), eager)
+    with open_media_window(value, max_window_bytes=4096) as reader:
+        chunks = list(reader.iter_pixel_chunks())
+    assert all(chunk.nbytes <= 4096 for chunk in chunks)
+    # Reduction tiles have no raster-order guarantee; compare every sample exactly.
+    np.testing.assert_array_equal(
+        np.sort(np.concatenate([chunk.ravel() for chunk in chunks])), np.sort(eager.ravel())
+    )
+
+
 @pytest.mark.parametrize(
     ("dtype", "channels", "fit"),
     [
