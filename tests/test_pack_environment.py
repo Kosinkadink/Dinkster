@@ -1108,7 +1108,7 @@ def test_shared_inference_reuses_only_closures_compatible_with_inherited_runtime
         for name, version, module in (
             ("torch", "2.14.1+cpu", "torch"),
             ("dinkster-inference", "0.1.2", "dinkster_inference"),
-            ("comfy-aimdo", "0.6.0", "comfy_aimdo"),
+            ("dinkster-aimdo", "0.6.0", "dinkster_aimdo"),
             ("dinkster-api", "0.0.8", "dinkster_api"),
         )
     ]
@@ -1175,7 +1175,7 @@ def test_shared_inference_resolves_requirements_without_changing_parent(
         for name, version, module, value in (
             ("torch", "2.14.1+cpu", "torch", 19),
             ("dinkster-inference", "0.1.2", "dinkster_inference", 31),
-            ("comfy-aimdo", "0.6.0", "comfy_aimdo", 47),
+            ("dinkster-aimdo", "0.6.0", "dinkster_aimdo", 47),
             ("dinkster-api", "0.0.8", "dinkster_api", 8),
         )
     ]
@@ -1210,7 +1210,7 @@ def test_shared_inference_resolves_requirements_without_changing_parent(
     plan = plan_inference(locks, python=python, variant="linux-cpu", find_links=(tmp_path,))
     assert not plan.conflicts
     assert {package.name: package.version for package in plan.lock.packages} == {
-        "comfy-aimdo": "0.6.0",
+        "dinkster-aimdo": "0.6.0",
         "dinkster-inference": "0.1.2",
         "fixture-extra": "2.0",
         "torch": "2.14.1+cpu",
@@ -1238,8 +1238,9 @@ def test_shared_inference_resolves_requirements_without_changing_parent(
         [
             str(child),
             "-c",
-            "import fixture_extra, torch, dinkster_inference, comfy_aimdo; "
-            "print(fixture_extra.VALUE, torch.VALUE, dinkster_inference.VALUE, comfy_aimdo.VALUE)",
+            "import fixture_extra, torch, dinkster_inference, dinkster_aimdo; "
+            "print(fixture_extra.VALUE, torch.VALUE, "
+            "dinkster_inference.VALUE, dinkster_aimdo.VALUE)",
         ],
         text=True,
     )
@@ -1248,7 +1249,7 @@ def test_shared_inference_resolves_requirements_without_changing_parent(
     assert GenerationPackages.inspect(python) == original
     receipt = json.loads((child.parent.parent / "installed-wheels.json").read_text())
     assert [wheel["filename"] for wheel in receipt["wheels"]] == [versions[1].filename]
-    assert receipt["inherited"] == ["comfy-aimdo", "dinkster-api", "dinkster-inference", "torch"]
+    assert receipt["inherited"] == ["dinkster-aimdo", "dinkster-api", "dinkster-inference", "torch"]
     retained = PackLock.read(child.parent.parent / "pack-lock.json")
     assert retained == plan.lock
     transitive = _wheel(
@@ -1257,9 +1258,9 @@ def test_shared_inference_resolves_requirements_without_changing_parent(
         "1.0",
         "fixture_transitive",
         "VALUE = 71\n",
-        requires=("comfy-aimdo>=0.7",),
+        requires=("dinkster-aimdo>=0.7",),
     )
-    new_aimdo = _wheel(tmp_path, "comfy-aimdo", "0.7", "comfy_aimdo", "VALUE = 101\n")
+    new_aimdo = _wheel(tmp_path, "dinkster-aimdo", "0.7", "dinkster_aimdo", "VALUE = 101\n")
     refused = replace(
         locks[1],
         requirements=("fixture-transitive",),
@@ -1269,13 +1270,13 @@ def test_shared_inference_resolves_requirements_without_changing_parent(
         plan_inference(
             (locks[0], refused), python=python, variant="linux-cpu", find_links=(tmp_path,)
         )
-    assert "comfy-aimdo" in str(failure.value)
+    assert "dinkster-aimdo" in str(failure.value)
     assert "fixture-transitive" in str(failure.value)
     assert "dependency conflict" in str(failure.value)
     for name, requirement in (
         ("torch", "torch>2.14.1"),
         ("dinkster-inference", "dinkster-inference<0.1.2"),
-        ("comfy-aimdo", "comfy-aimdo>=0.7"),
+        ("dinkster-aimdo", "dinkster-aimdo>=0.7"),
     ):
         refused = replace(locks[1], requirements=(requirement,))
         with pytest.raises(ProvisionError) as failure:
@@ -1289,7 +1290,7 @@ def test_shared_inference_resolves_requirements_without_changing_parent(
         tmp_path / "changed/python",
         [*protected[:2], new_aimdo, protected[3]],
     )
-    with pytest.raises(ProvisionError, match="comfy-aimdo.*0.7.*requirement"):
+    with pytest.raises(ProvisionError, match="dinkster-aimdo.*0.7.*requirement"):
         provision_pack(
             plan,
             generation_python=changed,
@@ -1369,7 +1370,7 @@ def test_shared_inference_resolves_requirements_without_changing_parent(
             "parentVersions": {
                 "torch": "2.14.1+cpu",
                 "dinkster-inference": "0.1.2",
-                "comfy-aimdo": "0.6.0",
+                "dinkster-aimdo": "0.6.0",
                 "dinkster-api": "0.0.8",
             },
         }
@@ -1460,7 +1461,7 @@ def test_public_inference_admission_records_members_and_node_refusals(tmp_path: 
         for name, version, module in (
             ("torch", "2.14.1+cpu", "torch"),
             ("dinkster-inference", "0.1.2", "dinkster_inference"),
-            ("comfy-aimdo", "0.6.0", "comfy_aimdo"),
+            ("dinkster-aimdo", "0.6.0", "dinkster_aimdo"),
             ("dinkster-api", "0.0.8", "dinkster_api"),
         )
     ]
@@ -1552,7 +1553,7 @@ NODES = [Touch, Plain]
             name,
             "linux-cpu",
             ">=3.12",
-            {"conflicting": ("comfy-aimdo>=0.7",), "mounted": ("mounted-extra==1.0",)}.get(
+            {"conflicting": ("dinkster-aimdo>=0.7",), "mounted": ("mounted-extra==1.0",)}.get(
                 name, ()
             ),
             (),
@@ -1596,7 +1597,7 @@ NODES = [Touch, Plain]
     shared_lock = PackLock.read(generation / "inference/shared-inference/pack-lock.json")
     assert "mounted-extra" in {package.name for package in shared_lock.packages}
     for name, expected in (
-        ("conflicting", "comfy-aimdo"),
+        ("conflicting", "dinkster-aimdo"),
         ("network", "pack.sandbox.network"),
         ("writable", "pack.sandbox.writable-mounts"),
         ("optout", "per-pack inference switch"),
@@ -1691,7 +1692,7 @@ def test_generation_admits_multipart_pack_atomically_and_runs_selected_parts(
         for name, version, module in (
             ("torch", "2.14.1+cpu", "torch"),
             ("dinkster-inference", "0.1.2", "dinkster_inference"),
-            ("comfy-aimdo", "0.6.0", "comfy_aimdo"),
+            ("dinkster-aimdo", "0.6.0", "dinkster_aimdo"),
             ("dinkster-api", "0.0.8", "dinkster_api"),
         )
     ]
@@ -1763,7 +1764,7 @@ PLAIN = (Plain,)
         if name == "helper":
             text += '[[pack.parts]]\nname="patch"\n'
             if refusal == "conflict":
-                text += 'requires=["comfy-aimdo>=0.7"]\n'
+                text += 'requires=["dinkster-aimdo>=0.7"]\n'
             text += '[pack.parts.entry]\nnodes="nodes:PATCH"\n'
             if refusal == "network":
                 text += "[pack.parts.sandbox]\nnetwork=true\n"
@@ -1787,7 +1788,7 @@ PLAIN = (Plain,)
                 name,
                 "linux-cpu",
                 ">=3.12",
-                ("comfy-aimdo>=0.7",) if part == "patch" and refusal == "conflict" else (),
+                ("dinkster-aimdo>=0.7",) if part == "patch" and refusal == "conflict" else (),
                 (),
                 (),
                 part=part,
@@ -1839,7 +1840,7 @@ PLAIN = (Plain,)
     if refusal is not None:
         assert set(record["refusals"]) == {"helper", "helper~patch"}
         reason = {
-            "conflict": "comfy-aimdo",
+            "conflict": "dinkster-aimdo",
             "network": "pack.sandbox.network",
             "optout": "per-pack inference switch",
         }[refusal]

@@ -1074,8 +1074,8 @@ def main(
         choices=("auto", "on", "off"),
         default=None,
         help="weight residency mechanism for native execution: auto enables "
-        "comfy-aimdo where upstream ComfyUI would (NVIDIA CUDA, non-WSL), "
-        "on enables comfy-aimdo wherever the capability chain passes, "
+        "dinkster-aimdo where upstream ComfyUI would (NVIDIA CUDA, non-WSL), "
+        "on enables dinkster-aimdo wherever the capability chain passes, "
         "off disables dynamic residency (default: auto)",
     )
     parser.add_argument(

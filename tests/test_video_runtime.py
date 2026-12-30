@@ -900,7 +900,8 @@ def test_public_pixel_iterator_applies_edits_to_components_and_encoded_video(enc
 def test_shared_resize_preserves_pixels_across_video_readers_and_saving(
     encoded: bool, reverse: bool
 ) -> None:
-    from PIL import Image
+    import torch
+    from dinkster_inference.utils import common_upscale
 
     y, x = np.indices((46, 70))
     pixels = np.stack(
@@ -926,17 +927,16 @@ def test_shared_resize_preserves_pixels_across_video_readers_and_saving(
     )
     value = decode_video(encode_video(value))
     expected = (
-        np.stack(
-            [
-                np.asarray(
-                    Image.fromarray(frame)
-                    .crop((0, 1, 70, 45))
-                    .resize((44, 28), Image.Resampling.LANCZOS)
-                )
-                for frame in (pixels[::-1] if reverse else pixels)
-            ]
-        ).astype(np.float32)
-        / 255
+        common_upscale(
+            torch.from_numpy((pixels[::-1] if reverse else pixels).copy()).movedim(-1, 1).float()
+            / 255,
+            44,
+            28,
+            "lanczos",
+            "center",
+        )
+        .movedim(1, -1)
+        .numpy()
     )
     facts = effective_video_facts(value)
     assert (facts["width"], facts["height"], facts["frame_count"], facts["fps"]) == (
@@ -953,8 +953,11 @@ def test_shared_resize_preserves_pixels_across_video_readers_and_saving(
         )
     output = io.BytesIO()
     save_video_stream(value, output, codec="ffv1", container="mkv")
+    # Encoding quantizes once at the source's 8-bit output depth.
+    saved_expected = np.rint(expected * 255).astype(np.uint8).astype(np.float32) / 255
     np.testing.assert_array_equal(
-        image_input(disassemble_video(video_from_source(output.getvalue()))["images"]), expected
+        image_input(disassemble_video(video_from_source(output.getvalue()))["images"]),
+        saved_expected,
     )
     with pytest.raises(ValueError, match="unsupported resize method"):
         edit_video(value, {"resize": {"width": 44, "height": 28, "method": "unknown"}})
@@ -1059,7 +1062,7 @@ def test_explicit_shared_resize_keeps_unchanged_size_precision_consistent() -> N
         video_from_source(output.getvalue()),
         {"resize": {"width": 6, "height": 4, "method": "lanczos"}},
     )
-    expected = np.broadcast_to(np.array([31, 63, 127], np.float32) / 255, (2, 4, 6, 3))
+    expected = pixels.astype(np.float32) / 65535
     np.testing.assert_array_equal(np.stack([p for _, p in iter_video_pixels(value)]), expected)
     for deferred in (False, True):
         np.testing.assert_array_equal(

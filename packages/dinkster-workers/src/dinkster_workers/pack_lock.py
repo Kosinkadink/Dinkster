@@ -454,7 +454,7 @@ def plan_inference(
     if any(lock.variant != variant for lock in locks):
         raise ProvisionError("shared inference dependency locks must match the snapshot variant")
     generation = GenerationPackages.inspect(python)
-    protected = ("torch", "dinkster-inference", "comfy-aimdo")
+    protected = ("torch", "dinkster-inference", "dinkster-aimdo")
     missing = set(protected) - generation.versions.keys()
     if missing:
         raise ProvisionError(

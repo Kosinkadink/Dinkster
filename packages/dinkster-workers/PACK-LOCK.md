@@ -134,7 +134,7 @@ the immutable snapshot itself to package installation.
 resolves the selected packs' requirement ranges together. Publication pins are
 not substituted for requirements: differently pinned packs can share a compatible
 resolved closure. The supplied interpreter's exact torch, dinkster-inference,
-comfy-aimdo and engine API versions remain fixed, including against transitive
+dinkster-aimdo and engine API versions remain fixed, including against transitive
 requirements. Resolver conflicts retain the requirement diagnostics.
 
 Compatible published closures reuse their hashed wheels without resolving or

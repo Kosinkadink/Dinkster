@@ -1446,7 +1446,49 @@ def _resize_region(
     if not rows or not columns:
         raise ValueError("resize line exceeds pixel chunk budget")
 
+    native_lanczos = None
+    if edit["method"] == "lanczos":
+        try:
+            importlib.import_module("dinkster_inference.utils")
+            torch = importlib.import_module("torch")
+            if hasattr(torch.ops.aten, "_upsample_lanczos2d_aa"):
+                native_lanczos = torch
+        except ImportError:
+            pass
+    if native_lanczos is not None and width == 1 and height > 1:
+        # Match inference's transposed workaround for single-column Torch outputs.
+        transposed = _resize_region(
+            lambda top, bottom, left, right: read(left, right, top, bottom).swapaxes(1, 2),
+            {**edit, "width": height, "height": width},
+            w,
+            h,
+            pixels,
+            is_mask,
+        )
+        return lambda top, bottom, left, right: transposed(left, right, top, bottom).swapaxes(1, 2)
+    if native_lanczos is not None and height == 1:
+        columns = 1
+    has_alpha = not is_mask and (h, w) != (height, width)
+
     def resize_lines(lines: Any, length: int, *, vertical: bool) -> Any:
+        if native_lanczos is not None:
+            torch = native_lanczos
+            tensor = torch.from_numpy(np.ascontiguousarray(lines))
+            tensor = tensor.unsqueeze(1) if is_mask else tensor.movedim(-1, 1)
+            alpha_channels = has_alpha and tensor.shape[1] in (2, 4)
+            if alpha_channels and not vertical:
+                tensor = torch.cat((tensor[:, :-1] * tensor[:, -1:], tensor[:, -1:]), dim=1)
+            result = torch.nn.functional.interpolate(
+                tensor, size=(tensor.shape[-2], length), mode="lanczos", antialias=True
+            )
+            if vertical:
+                # Keep premultiplied channels and overshoot through both filter passes.
+                if alpha_channels:
+                    alpha = result[:, -1:]
+                    result[:, :-1] = torch.where(alpha > 0, result[:, :-1] / alpha, 0)
+                result.clamp_(0, 1)
+            result = result.squeeze(1) if is_mask else result.movedim(1, -1)
+            return np.ascontiguousarray(result.numpy())
         if edit["method"] == "lanczos" and not is_mask and lines.shape[-1] in (2, 4):
             # Pillow keeps alpha premultiplied between its two Lanczos passes.
             pil = importlib.import_module("PIL.Image")
@@ -1454,12 +1496,14 @@ def _resize_region(
             premul = mode[:-1] + "a"
             samples = np.clip(lines[0] * 255, 0, 255).astype(np.uint8)
             image = pil.frombytes(
-                premul if vertical else mode, (lines.shape[2], lines.shape[1]), samples.tobytes()
+                premul if vertical and has_alpha else mode,
+                (lines.shape[2], lines.shape[1]),
+                samples.tobytes(),
             )
-            if not vertical:
+            if not vertical and has_alpha:
                 image = image.convert(premul)
             image = image.resize((length, lines.shape[1]), pil.Resampling.LANCZOS)
-            if vertical:
+            if vertical and has_alpha:
                 image = image.convert(mode)
             return np.asarray(image, dtype=np.float32)[None] / 255
         return apply_resize_array(

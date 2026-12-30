@@ -2500,7 +2500,7 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
                 "parentVersions": {
                     **{
                         name: version(name)
-                        for name in ("torch", "dinkster-inference", "comfy-aimdo")
+                        for name in ("torch", "dinkster-inference", "dinkster-aimdo")
                     },
                     "dinkster-api": api_version,
                 },
