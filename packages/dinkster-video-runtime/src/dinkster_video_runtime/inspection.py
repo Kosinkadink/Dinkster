@@ -171,6 +171,10 @@ class _Session:
             self.process.stdout.close()
 
 
+class InspectionBusy(RenditionUnavailable):
+    """A frame reader can try again once capacity or execution permits."""
+
+
 class FrameInspection:
     """Keep cursor reuse behind current per-reader authorization and integrity.
 
@@ -204,8 +208,13 @@ class FrameInspection:
     def _check(self) -> None:
         check_media_work()
         with self.state:
-            if self.paused or self.closed:
-                raise RenditionUnavailable("execution takes priority over frame inspection")
+            self._check_admission()
+
+    def _check_admission(self) -> None:
+        if self.closed:
+            raise RenditionUnavailable("frame inspection is closed")
+        if self.paused:
+            raise InspectionBusy("execution takes priority over frame inspection")
 
     def _write(self, fd: int, data: bytes) -> None:
         view = memoryview(data)
@@ -271,7 +280,7 @@ class FrameInspection:
             return
         with self.state:
             if self.waiters >= 8:
-                raise RenditionUnavailable("frame inspection is busy")
+                raise InspectionBusy("frame inspection is busy")
             self.waiters += 1
         token = self.reader_admitted.set(True)
         try:
@@ -410,8 +419,7 @@ class FrameInspection:
                 if session is not None:
                     session.dispose()
                 with self.state:
-                    if self.paused or self.closed:
-                        raise RenditionUnavailable("execution takes priority over frame inspection")
+                    self._check_admission()
                     retained = work.split(len(snapshot.header) + len(snapshot.payload))
                     try:
                         self.session = session = _Session(snapshot, retained, budget)

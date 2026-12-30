@@ -2817,9 +2817,11 @@ def test_pending_video_readers_share_asset_value_admission(tmp_path, monkeypatch
             async with asyncio.timeout(10):
                 excess = await asyncio.gather(*(read(index) for index in range(8, 16)))
             assert [response.status for response in excess] == (
-                [422, 404] * 4 if mixed else [422] * 8
+                [503, 404] * 4 if mixed else [503] * 8
             )
             for response in excess:
+                if response.status == 503:
+                    assert response.headers["Retry-After"] == "1"
                 assert not (await response.read()).startswith(b"\x89PNG")
             tasks[0].cancel()
             await asyncio.gather(tasks[0], return_exceptions=True)
@@ -2837,7 +2839,7 @@ def test_pending_video_readers_share_asset_value_admission(tmp_path, monkeypatch
             # Refused aliases never poison the completed shared or cached PNG.
             state.inspection.pause()
             refused = await read(0)
-            assert refused.status == 422
+            assert refused.status == 503 and refused.headers["Retry-After"] == "1"
             state.inspection.resume()
             recovered = await read(0)
             assert recovered.status == 200 and await recovered.read() == bodies[-1]
