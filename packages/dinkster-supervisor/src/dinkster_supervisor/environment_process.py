@@ -9,6 +9,7 @@ import sys
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 from typing import cast
 from uuid import UUID, uuid4
@@ -259,9 +260,24 @@ def observe_legacy_process(directory: Path, instance: str, pid: int) -> bool:
         return True
 
 
+def pip_supervisor() -> dict[str, object] | None:
+    """Identify the pip installation by its directory object, not its spelling."""
+    try:
+        package = distribution("dinkster-supervisor")
+        if (package.read_text("INSTALLER") or "").strip() != "pip":
+            return None
+        site = Path(str(package.locate_file(""))).stat()
+        if site.st_ino:
+            return {"device": site.st_dev, "inode": site.st_ino, "version": package.version}
+    except (PackageNotFoundError, OSError, ValueError, KeyError):
+        pass
+    return None
+
+
 def _write(
     directory: Path, instance: str, state: str, pid: int, *, descendants: bool = False
 ) -> None:
+    launcher = pip_supervisor() if state == "running" else None
     with FileLock(directory / ".state.lock", timeout=30):
         write_document(
             directory / "state.json",
@@ -269,6 +285,7 @@ def _write(
                 "instance": instance,
                 "state": state,
                 "pid": pid,
+                **({"pipSupervisor": launcher} if launcher else {}),
                 **_boot_identity(),
                 "descendantsStopped": descendants,
                 "updatedAt": time.time(),

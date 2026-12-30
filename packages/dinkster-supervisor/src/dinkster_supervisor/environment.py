@@ -85,6 +85,7 @@ from .environment_restore import restore_entry
 from .environment_runtime import (
     engine_assignments,
     engine_status,
+    pip_launcher_warning,
     require_idle,
     sandbox_readiness,
     start_engine,
@@ -3394,6 +3395,9 @@ def _run(args: argparse.Namespace) -> int:
     elif library_error:
         print(result["error"], file=sys.stderr)
     else:
+        if code == 0 and args.operation in {"start", "update"}:
+            if warning := pip_launcher_warning(args.root, args.engine):
+                print(f"Warning: {warning}", file=sys.stderr)
         operation = "restore-previous" if args.operation == "rollback" else args.operation
         print(f"{operation}: {result['status']}")
         if "project" in result:
