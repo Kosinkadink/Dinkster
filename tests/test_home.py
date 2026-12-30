@@ -2803,7 +2803,29 @@ def test_home_reads_granted_mount_outputs_without_an_installation(tmp_path: Path
                 assert picture.size == (32, 16)
             assert (await client.get(f"/api/assets/{digest}")).status == 404
 
+            second = output / "result2.png"
+            second.write_bytes(data)
+            with LibraryClient(library) as helper:
+                helper.call(
+                    "assets.record",
+                    scope="local",
+                    observation={
+                        **seen,
+                        "id": "2" * 32,
+                        "created": 2,
+                        "asset": {
+                            **cast(dict, seen["asset"]),
+                            "virtualPath": "mounts/output/result2.png",
+                        },
+                    },
+                )
             path.write_bytes(b"corrupt")
+            assert await available() == "available"
+            preview = await client.get(f"/api/assets/{digest}/thumbnail")
+            assert preview.status == 200
+            with Image.open(io.BytesIO(await preview.read())) as picture:
+                assert picture.size == (32, 16)
+            second.unlink()
             assert await available() == "missing"
             assert (await client.get(f"/api/assets/{digest}/thumbnail")).status == 409
             path.unlink()

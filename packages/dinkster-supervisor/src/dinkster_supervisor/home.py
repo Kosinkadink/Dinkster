@@ -1428,10 +1428,9 @@ class HomeLibrary:
                 await old.close()
 
 
-def _served_path(library: HomeLibrary, digest: str, served: dict[str, object]) -> Path:
+def _served_paths(library: HomeLibrary, digest: str, served: dict[str, object]) -> list[Path]:
     held = library.root / "vault" / digest[7:9] / digest[7:]
-    if held.is_file():
-        return held
+    paths = [held]
     # The helper admits locations through byte grants and the producing
     # project's current folders. A recorded virtual path alone grants nothing.
     for location in cast("list[dict[str, str]]", served.get("locations", [])):
@@ -1439,10 +1438,10 @@ def _served_path(library: HomeLibrary, digest: str, served: dict[str, object]) -
         try:
             candidate = (root / location["relative"]).resolve(strict=True)
             if candidate.is_file() and candidate.is_relative_to(root.resolve(strict=True)):
-                return candidate
+                paths.append(candidate)
         except (OSError, ValueError, RuntimeError):
             continue
-    return held
+    return paths
 
 
 async def _available_assets(
@@ -1460,9 +1459,12 @@ async def _available_assets(
             if error.code == "missing":
                 continue
             raise
-        held = await asyncio.to_thread(_served_path, library, digest, served)
-        if served["role"] == "output" and await asyncio.to_thread(file_available, held, digest):
-            available.add(digest)
+        if served["role"] != "output":
+            continue
+        for held in await asyncio.to_thread(_served_paths, library, digest, served):
+            if await asyncio.to_thread(file_available, held, digest):
+                available.add(digest)
+                break
     return available
 
 
@@ -1483,15 +1485,32 @@ async def _served_bytes(
             raise ValueError("thumbnail size must be 128, 256 or 512")
     etag = f'"{digest}"' if role == "workflow" else thumbnail_etag(digest, size, preview=preview)
     headers = {"ETag": etag, "Cache-Control": "private, max-age=31536000, immutable"}
-    held = await asyncio.to_thread(_served_path, library, digest, served)
+    paths = await asyncio.to_thread(_served_paths, library, digest, served)
     try:
         if role == "workflow":
+            held = paths[0]
             data = await asyncio.to_thread(held.read_bytes)
             if digest_bytes(data) != digest:
                 raise ContentMismatch(digest)
             media_type = cast(str, served["mediaType"])
         else:
-            result = await asyncio.to_thread(file_thumbnail, held, digest, size)
+            result = None
+            mismatch = False
+            unavailable = ThumbnailUnavailable("asset not held here")
+            for held in paths:
+                try:
+                    result = await asyncio.to_thread(file_thumbnail, held, digest, size)
+                    break
+                except ContentMismatch:
+                    mismatch = True
+                except ThumbnailUnavailable as error:
+                    unavailable = error
+                except OSError:
+                    continue
+            if result is None:
+                if mismatch:
+                    raise ContentMismatch(digest)
+                raise unavailable
             data = result.image if preview else result.body
             media_type = PREVIEW_MEDIA_TYPE if preview else result.media_type
             if result.duration is not None:
