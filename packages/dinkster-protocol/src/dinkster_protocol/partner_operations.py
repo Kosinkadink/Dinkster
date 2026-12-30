@@ -135,6 +135,8 @@ class PartnerMetadata:
                     ):
                         raise ValueError("Partner requiresSingle must name another list input")
                 else:
+                    if name not in groups[1]:
+                        raise ValueError("Partner override must name a presence input")
                     if not isinstance(item, dict) or not item:
                         raise ValueError("Partner overrides must contain selector values")
                     overrides = cast(dict[str, object], item)

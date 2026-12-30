@@ -240,8 +240,10 @@ def test_new_gateway_model_pins_quality_presence_and_native_transport(tmp_path: 
             "requiresSingle": {"stencil": "images"},
             "overrides": {"stencil": {"quality": "draft"}},
         }
-        rule_metadata = {**metadata, "presence": [], **rules}
+        rule_metadata = {**metadata, "presence": ["stencil"], **rules}
         assert PartnerMetadata.from_wire(rule_metadata, rule_schema).to_wire() == rule_metadata
+        with pytest.raises(ValueError, match="presence"):
+            PartnerMetadata.from_wire({**rule_metadata, "presence": []}, rule_schema)
         for malformed in (
             {"limits": {"missing": 14}},
             {"limits": {"images": True}},
