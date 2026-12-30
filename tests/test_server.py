@@ -308,7 +308,9 @@ async def make_client() -> TestClient:
 
 
 def test_remote_estimates_refresh_without_schema_or_execution_changes() -> None:
-    node_type = "dinkster.remote.future.quality-model"
+    node_type = "dinkster.remote.prism.image"
+
+    from dinkster_values import IMAGE_TYPE, MASK_TYPE
 
     async def scenario() -> None:
         rates: dict[str, object] = {"draft": "123456", "fine": "987654"}
@@ -369,9 +371,24 @@ def test_remote_estimates_refresh_without_schema_or_execution_changes() -> None:
                             widget=NumberWidget(min=2, max=7),
                         ),
                         Input("enabled", TypeExpr.concrete("BOOLEAN"), required=False),
+                        Input(
+                            "preview_scale",
+                            TypeExpr.concrete("INT"),
+                            required=False,
+                            widget=NumberWidget(min=1, max=4),
+                        ),
                         Input("text", TypeExpr.concrete("STRING"), required=False),
                         Input("ratio", TypeExpr.concrete("FLOAT"), required=False),
-                        Input("stencil", TypeExpr.concrete("STRING"), required=False),
+                        Input(
+                            "source_image",
+                            TypeExpr.asset_of(TypeExpr.concrete(IMAGE_TYPE)),
+                            required=False,
+                        ),
+                        Input(
+                            "stencil",
+                            TypeExpr.asset_of(TypeExpr.concrete(MASK_TYPE)),
+                            required=False,
+                        ),
                         Output("result", TypeExpr.concrete("STRING")),
                     ),
                     io_bound=True,
@@ -387,7 +404,7 @@ def test_remote_estimates_refresh_without_schema_or_execution_changes() -> None:
                         node_type: PartnerMetadata(
                             True,
                             ("quality", "samples", "enabled", "text", "ratio"),
-                            ("stencil",),
+                            ("source_image", "stencil"),
                             {},
                             "image",
                         )
@@ -420,9 +437,14 @@ def test_remote_estimates_refresh_without_schema_or_execution_changes() -> None:
                 rates["draft"] = "345678"
                 assert (await read())["amountUc"] == "345678"
                 query["settings"] = '{"quality":"fine"}'
+                query["providedInputs"] = '{"source_image":true,"stencil":true}'
                 assert (await read())["amountUc"] == "987654"
                 assert (await read())["settings"] == {"quality": "fine"}
-                assert (await read())["providedInputs"] == {"stencil": True}
+                assert (await read())["providedInputs"] == {"source_image": True, "stencil": True}
+                for presence in ("{}", '{"source_image":true}'):
+                    query["providedInputs"] = presence
+                    assert (await read())["providedInputs"] == json.loads(presence)
+                query["providedInputs"] = '{"source_image":true,"stencil":true}'
                 for samples in (2, 7):
                     query["settings"] = json.dumps(
                         {"quality": "draft", "samples": samples, "enabled": False}
@@ -463,6 +485,7 @@ def test_remote_estimates_refresh_without_schema_or_execution_changes() -> None:
                     '{"samples":2.0}',
                     '{"samples":9007199254740992}',
                     '{"enabled":1}',
+                    '{"preview_scale":2}',
                     '{"text":"private"}',
                     '{"ratio":0.5}',
                 ):
@@ -470,7 +493,11 @@ def test_remote_estimates_refresh_without_schema_or_execution_changes() -> None:
                         "/api/nodes/estimate", params={**query, "settings": invalid}
                     )
                     assert response.status == 400
-                for invalid in ('{"stencil":"private"}', '{"source_image":true}'):
+                for invalid in (
+                    '{"stencil":"private"}',
+                    '{"source_image":false}',
+                    '{"missing":true}',
+                ):
                     response = await client.get(
                         "/api/nodes/estimate", params={**query, "providedInputs": invalid}
                     )

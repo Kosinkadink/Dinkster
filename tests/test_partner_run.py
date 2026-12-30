@@ -119,7 +119,7 @@ def test_new_gateway_model_pins_quality_presence_and_native_transport(tmp_path: 
 
     async def scenario() -> None:
         schema = NodeSchema(
-            "dinkster.remote.future.quality-model",
+            "dinkster.remote.prism.image",
             version=7,
             body=(
                 Input(
@@ -267,7 +267,7 @@ def test_new_gateway_model_pins_quality_presence_and_native_transport(tmp_path: 
                 "new": GraphNode(
                     local.node_type,
                     {
-                        "quality": "draft",
+                        "quality": "fine",
                         "source_image": TypedLiteral("asset<IMAGE>", asset),
                         "stencil": TypedLiteral("asset<MASK>", {**asset, "name": "stencil.png"}),
                     },
@@ -277,7 +277,7 @@ def test_new_gateway_model_pins_quality_presence_and_native_transport(tmp_path: 
         plan = partner_call_plan(graph, ["new"], schemas, partner_nodes=partners)
         assert plan["problems"] == []
         calls = cast(list[Mapping[str, object]], plan["calls"])
-        assert calls[0]["inputs"] == {"quality": "draft"}
+        assert calls[0]["inputs"] == {"quality": "fine"}
         assert calls[0]["providedInputs"] == {"source_image": True, "stencil": True}
         assert "private prompt" not in json.dumps(plan)
         assert partner_call_plan(graph, ["new"], schemas)["problems"]
@@ -341,7 +341,7 @@ def test_new_gateway_model_pins_quality_presence_and_native_transport(tmp_path: 
             "new",
             local.node_type,
             {
-                "quality": registry.wrap(CORE_COMBO, "draft"),
+                "quality": registry.wrap(CORE_COMBO, "fine"),
                 "source_image": registry.wrap(f"asset<{IMAGE_TYPE}>", asset),
                 "stencil": registry.wrap(f"asset<{MASK_TYPE}>", {**asset, "name": "stencil.png"}),
             },
@@ -354,7 +354,7 @@ def test_new_gateway_model_pins_quality_presence_and_native_transport(tmp_path: 
             await run.bind(
                 replace(
                     invocation,
-                    inputs={**invocation.inputs, "quality": registry.wrap(CORE_COMBO, "fine")},
+                    inputs={**invocation.inputs, "quality": registry.wrap(CORE_COMBO, "draft")},
                 )
             )
         with pytest.raises(AccountError, match="presence"):

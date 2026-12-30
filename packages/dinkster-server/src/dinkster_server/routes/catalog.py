@@ -112,7 +112,7 @@ async def estimate(request: web.Request, *, query: EstimateQuery) -> web.Respons
     if (
         set(settings) - set(partner.selectors)
         or set(provided) - set(partner.presence)
-        or any(type(value) is not bool for value in provided.values())
+        or any(value is not True for value in provided.values())
     ):
         raise EndpointError(
             400,
