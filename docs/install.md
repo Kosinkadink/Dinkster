@@ -14,7 +14,8 @@ and backend on one loopback origin. Rerun after `git pull` to update them.
 The Desktop app installs an exact backend release through the environment
 client. See the
 [Desktop guide](https://github.com/Kosinkadink/Dinkster-Desktop#readme)
-for platform artifacts and the unsigned Apple Silicon installation procedure.
+for platform downloads and [Apple Silicon macOS](#apple-silicon-macos) below
+for Mac installation steps.
 
 ## Install from pip
 
@@ -305,6 +306,30 @@ shared access.
 ### Apple Silicon macOS
 
 Apple Silicon on macOS 14 or newer is supported through the `mac-arm64` base.
+Intel Macs and CUDA on macOS are not supported.
+
+#### Desktop app
+
+Use a signed and notarized ZIP from
+[Desktop releases](https://github.com/Kosinkadink/Dinkster-Desktop/releases).
+Stable 0.2.9 is unsigned. If you want to try a preview,
+[0.2.10-rc.4](https://github.com/Kosinkadink/Dinkster-Desktop/releases/tag/desktop-v0.2.10-rc.4)
+is signed and notarized. Otherwise, wait for a signed and notarized Stable
+release. Local `package:mac` builds and unsigned CI artifacts are for testing.
+
+1. Check that `desktop-macos-release.json` lists your ZIP under `archive` and
+   shows both `signed` and `notarized` as `true`.
+2. Run `shasum -a 256` followed by a space and the ZIP path in Terminal.
+   Compare the result with `sha256` in that same file. Stop if they differ.
+3. Unzip in Finder, drag Dinkster to Applications and open it normally.
+
+If macOS blocks the app, stop. Do not remove quarantine or override Gatekeeper.
+Check the release and download again from the official page. If macOS still
+blocks the verified app, [report the warning](https://github.com/Kosinkadink/Dinkster-Desktop/issues)
+with the Desktop and macOS versions and the exact message.
+
+#### Native command-line tools
+
 The native `dinkster-tools-macos-arm64.zip` contains its own Python and uv;
 environment setup, doctor, engine start, update and restore do not require
 host Python or uv. Verify the ZIP against the same release's manifest and
@@ -313,15 +338,7 @@ host Python or uv. Verify the ZIP against the same release's manifest and
 prepending its absolute `python/bin` directory to that command's PATH so it
 uses the bundled uv. Do not change the global PATH.
 Setup selects `mac-arm64` automatically; select the `nightly` channel to use a
-pre-release engine. Intel Macs and CUDA on macOS are not supported.
-
-The arm64 Desktop ZIP contains an unsigned `.app`. Extract it and copy the app
-to a directory you control. macOS may require right-click **Open** or removal
-of the `com.apple.quarantine` attribute from that verified app before launch.
-This is an unsigned-build procedure, not a signature or notarization check.
-Apple signing and notarization are tracked separately in
-[Apple signing](https://github.com/Kosinkadink/comfy-vibe-station/issues/501);
-they are not prerequisites for the tools or engine environment.
+pre-release engine.
 
 A maintainer evidence checkout is optional. Select its acceptance package with
 `--library-source /absolute/evidence/packages/dinkster-acceptance` during
