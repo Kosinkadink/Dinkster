@@ -2738,6 +2738,143 @@ def test_home_refused_copy_leaves_no_project_records_or_new_folders(tmp_path: Pa
         assert helper.call("changes", cursor=cursor)["items"] == []
 
 
+def test_home_reads_granted_mount_outputs_without_an_installation(tmp_path: Path) -> None:
+    import io
+
+    from dinkster_assets import AssetVault, LibraryStore, LocalAssetLibrary
+    from dinkster_library import LibraryClient
+    from dinkster_library.asset_identity import digest_bytes
+    from dinkster_server import ServerLibrary
+    from PIL import Image
+
+    library = tmp_path / "library"
+    output = library / "output"
+    output.mkdir(parents=True)
+    image = io.BytesIO()
+    Image.new("RGB", (32, 16), "red").save(image, "PNG")
+    data = image.getvalue()
+    digest = digest_bytes(data)
+    path = output / "result.png"
+    path.write_bytes(data)
+    local = LocalAssetLibrary(output, namespace="mounts/output")
+    local.scan()
+    with LibraryClient(library) as helper:
+        helper.call("projects.register", id="film")
+        helper.call(
+            "folders.grants.patch",
+            revision=0,
+            patch={"mounts": {"output": {"path": str(output), "mode": "readwrite"}}},
+        )
+        seen = observation("film", digest, 1)
+        seen["asset"] = {
+            **cast(dict, seen["asset"]),
+            "size": len(data),
+            "virtualPath": "mounts/output/result.png",
+        }
+        helper.call("assets.record", scope="local", observation=seen)
+
+    async def scenario() -> None:
+        home = Home(installations=frozenset)
+        async with TestClient(
+            TestServer(create_home_app(home, frontend=None, library=library))
+        ) as client:
+            status = await (await client.get("/supervisor/status")).json()
+            assert status["state"] == "stopped"
+            assert status.get("open") is None
+            listed = await (await client.get("/api/projects/film/outputs?limit=6")).json()
+            assert listed["assets"][0]["asset"]["digest"] == digest
+
+            async def available() -> str:
+                response = await client.get(
+                    "/api/assets/availability", params={"scope": "local", "digest": digest}
+                )
+                assert response.status == 200
+                return (await response.json())["assets"][0]["status"]
+
+            # An observation and a readable path cannot create byte authority.
+            assert await available() == "missing"
+            assert (await client.get(f"/api/assets/{digest}/thumbnail")).status == 404
+            with LibraryClient(library) as helper:
+                LibraryStore(helper).grant_asset("local", digest, path)
+            assert await available() == "available"
+            preview = await client.get(f"/api/assets/{digest}/thumbnail")
+            assert preview.status == 200
+            with Image.open(io.BytesIO(await preview.read())) as picture:
+                assert picture.size == (32, 16)
+            assert (await client.get(f"/api/assets/{digest}")).status == 404
+
+            second = output / "result2.png"
+            second.write_bytes(data)
+            with LibraryClient(library) as helper:
+                helper.call(
+                    "assets.record",
+                    scope="local",
+                    observation={
+                        **seen,
+                        "id": "2" * 32,
+                        "created": 2,
+                        "asset": {
+                            **cast(dict, seen["asset"]),
+                            "virtualPath": "mounts/output/result2.png",
+                        },
+                    },
+                )
+            path.write_bytes(b"corrupt")
+            assert await available() == "available"
+            preview = await client.get(f"/api/assets/{digest}/thumbnail")
+            assert preview.status == 200
+            with Image.open(io.BytesIO(await preview.read())) as picture:
+                assert picture.size == (32, 16)
+            second.unlink()
+            assert await available() == "missing"
+            assert (await client.get(f"/api/assets/{digest}/thumbnail")).status == 409
+            path.unlink()
+            assert await available() == "missing"
+            assert (await client.get(f"/api/assets/{digest}/thumbnail")).status == 404
+            path.write_bytes(data)
+            with LibraryClient(library) as helper:
+                helper.call(
+                    "folders.projects.patch", revision=0, patch={"shared": [], "projects": {}}
+                )
+            assert await available() == "missing"
+            assert (await client.get(f"/api/assets/{digest}/thumbnail")).status == 404
+            assert home.engine_absent and home.target is None
+
+        with LibraryClient(library) as helper:
+            helper.call("folders.projects.patch", revision=1, patch={"shared": ["output"]})
+            local.scan()
+            engine_library = ServerLibrary(
+                AssetVault(library / "vault"),
+                LibraryStore(helper),
+                resolver=local,
+                local_resolver=local,
+            )
+            async with TestClient(
+                TestServer(create_app(make_execution_engine, SCHEMAS, library=engine_library))
+            ) as engine:
+                response = await engine.get(
+                    "/api/assets/availability", params={"scope": "local", "digest": digest}
+                )
+                assert (await response.json())["assets"][0]["status"] == "available"
+                assert (await engine.get(f"/api/assets/{digest}/thumbnail")).status == 200
+
+        async with TestClient(
+            TestServer(create_home_app(home, frontend=None, library=library))
+        ) as client:
+            deleted = await client.delete("/api/projects/film", json={"revision": 1})
+            assert deleted.status == 200
+            response = await client.get(
+                "/api/assets/availability", params={"scope": "local", "digest": digest}
+            )
+            assert (await response.json())["assets"][0]["status"] == "missing"
+            assert (
+                await client.get(f"/api/assets/{digest}/thumbnail", headers={"If-None-Match": "*"})
+            ).status == 404
+            assert home.engine_absent and home.target is None
+
+    run_scenario(scenario())
+
+
 def test_digest_thumbnails_draw_media_without_an_engine(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
