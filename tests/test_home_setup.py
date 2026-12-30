@@ -2594,6 +2594,64 @@ def test_explicit_cpu_setup_does_not_require_graphics_detection(
     run_scenario(scenario())
 
 
+def test_setup_retries_only_released_first_install_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_store.primitives import lock_file
+    from dinkster_supervisor.environment_state import Journal, writer_lock
+    from dinkster_supervisor.environment_stores import setup_registration
+
+    root = tmp_path / "installation"
+    root.mkdir()
+    with writer_lock(root, operation="setup"):
+        pass
+    lock = root / ".lock"
+    released = lock.read_bytes()
+    monkeypatch.setattr(home_setup, "discover", lambda *_: SimpleNamespace(bases={}))
+    monkeypatch.setattr(home_setup, "detect_graphics_cards", lambda: None)
+
+    async def scenario() -> None:
+        home = Home(installations=frozenset)
+        async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
+
+            async def refusal() -> str:
+                response = await client.get("/supervisor/setup", params={"root": str(root)})
+                return (await response.json())["plan"]["refusal"]["code"]
+
+            with lock_file(lock, existing=True):
+                assert await refusal() == "invalid-root"
+            assert await refusal() == "hardware-unavailable"
+            assert lock.read_bytes() == released
+            lock.write_bytes(b"unrelated")
+            assert await refusal() == "invalid-root"
+            lock.write_bytes(released)
+            outside = tmp_path / "outside"
+            lock.rename(outside)
+            lock.symlink_to(outside)
+            assert await refusal() == "invalid-root"
+            lock.unlink()
+            outside.rename(lock)
+            builds = root / "builds"
+            builds.mkdir()
+            journal = root / "journal/123.json"
+            Journal(
+                "setup",
+                None,
+                1,
+                "rolled-back",
+                "download failed",
+                setup_registration=setup_registration(root, tmp_path / "store"),
+            ).write(journal)
+            assert await refusal() == "hardware-unavailable"
+            (builds / "keep").touch()
+            assert await refusal() == "invalid-root"
+            (builds / "keep").unlink()
+            Journal("setup", None, 1, "building").write(journal)
+            assert await refusal() == "invalid-root"
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize("refusal", ["invalid-root", "build-unavailable", "hardware-unavailable"])
 def test_unavailable_build_and_invalid_folder_have_distinct_refusals_not_empty_hardware(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: str
