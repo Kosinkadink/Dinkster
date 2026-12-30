@@ -823,7 +823,8 @@ class JobQueue:
                         try:
                             await asyncio.shield(termination)
                         except asyncio.CancelledError:
-                            terminal_state = "cancelled"
+                            if terminal_state != "failed":
+                                terminal_state = "cancelled"
                     try:
                         termination.result()
                     except Exception:  # noqa: BLE001 - local settlement must still run

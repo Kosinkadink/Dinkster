@@ -21,9 +21,9 @@ from aiohttp.test_utils import TestServer
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from dinkster_assets import digest_bytes
 from dinkster_caches import MemoryLRUCache
-from dinkster_engine import Engine
+from dinkster_engine import Engine, ExecutionError
 from dinkster_graph import Graph, GraphNode, Link, TypedLiteral, graph_to_wire
-from dinkster_protocol import Invocation
+from dinkster_protocol import Invocation, NodeError
 from dinkster_protocol.partner_operations import PartnerMetadata
 from dinkster_schema import (
     ComboWidget,
@@ -1345,5 +1345,56 @@ def test_queue_cancellation_drains_consent_without_dispatch(action: str, deliver
                 await queue.close()
                 if closing is not None:
                     await closing
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("cleanup_failed", [False, True])
+def test_duplicate_cancel_preserves_cleanup_failure(cleanup_failed: bool) -> None:
+    async def scenario() -> None:
+        entered, finishing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def prepare(job: Job) -> None:
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if cleanup_failed:
+                    raise ExecutionError(
+                        NodeError("node", "test.node", "cleanup unconfirmed")
+                    ) from None
+                raise
+
+        async def finish(run_id: str) -> None:
+            finishing.set()
+            await release.wait()
+
+        registry = TypeRegistry()
+        register_core_types(registry)
+        engine = Engine(
+            schemas={},
+            registry=registry,
+            worker=InProcessWorker({}, registry),
+            cache=MemoryLRUCache(),
+        )
+        queue = JobQueue(engine, prepare_job=prepare, finish_run=finish)
+        queue.start()
+        try:
+            job = queue.submit("client", "pending", Graph({}), [])
+            await asyncio.wait_for(entered.wait(), 5)
+            queue.cancel("client", "pending")
+            await asyncio.wait_for(finishing.wait(), 5)
+            queue.cancel("client", "pending")
+            await asyncio.sleep(0)
+            release.set()
+            assert job.task is not None
+            await asyncio.gather(job.task, return_exceptions=True)
+            assert job.state == ("failed" if cleanup_failed else "cancelled")
+            assert (job.error or {}).get("message") == (
+                "cleanup unconfirmed" if cleanup_failed else None
+            )
+        finally:
+            release.set()
+            await queue.close()
 
     run_scenario(scenario())
