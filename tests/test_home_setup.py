@@ -2594,6 +2594,67 @@ def test_explicit_cpu_setup_does_not_require_graphics_detection(
     run_scenario(scenario())
 
 
+@pytest.mark.usefixtures("signed_channels")
+def test_implicit_setup_skips_only_completed_removals_and_keeps_reviewed_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_supervisor.environment_stores import registry_path, volume
+
+    fixture = build(tmp_path / "fixture", "fixture-cpu", free_port())
+    monkeypatch.setattr(home_setup, "RELEASE_MIRROR", fixture["mirror"])
+    monkeypatch.setattr(home_setup, "detect_graphics_cards", list)
+
+    async def estimate(root: Path, *arguments: str) -> dict[str, object]:
+        assert "--plan" in arguments
+        return {"runtimeDownloadBytes": 123}
+
+    monkeypatch.setattr(home_setup, "environment_command", estimate)
+    parent = home_setup.dinkster_home()
+    first, second, third = (parent / name for name in ("project", "project-2", "project-3"))
+    first.mkdir(parents=True)
+    sentinel = first / "keep.txt"
+    sentinel.write_text("retained")
+    removed = {"format": "dinkster.removal/1", "stage": "complete", "roots": ["builds/1"]}
+
+    async def scenario() -> None:
+        async with TestClient(TestServer(create_home_app(Home(), frontend=None))) as client:
+
+            async def review(**params: str) -> dict[str, Any]:
+                response = await client.get("/supervisor/setup", params=params)
+                assert response.status == 200
+                return (await response.json())["plan"]
+
+            assert (await review())["refusal"]["code"] == "invalid-root"
+            write_document(first / "removal.json", removed)
+            store = tmp_path / "store"
+            write_document(
+                registry_path(),
+                {"format": "dinkster.stores/1", "volumes": {volume(first): str(store)}},
+            )
+            projects = store / "projects.json"
+            write_document(projects, {"format": "dinkster.store/1", "projects": [str(first)]})
+            assert (await review())["refusal"]["code"] == "invalid-root"
+            write_document(projects, {"format": "dinkster.store/1", "projects": []})
+            assert (await review(root=str(first)))["refusal"]["code"] == "invalid-root"
+            plan = await review()
+            assert plan["root"] == str(second) and plan["refusal"] is None
+            second.mkdir()
+            for record in (
+                {**removed, "stage": "deleting"},
+                {**removed, "stage": []},
+                {**removed, "roots": ["../x"]},
+            ):
+                write_document(second / "removal.json", record)
+                assert (await review())["refusal"]["code"] == "invalid-root"
+            write_document(second / "removal.json", removed)
+            response = await client.post("/supervisor/setup", json={"planId": plan["id"]})
+            assert response.status == 409 and (await response.json())["error"] == "invalid-root"
+            assert (await review())["root"] == str(third)
+            assert not third.exists() and sentinel.read_text() == "retained"
+
+    run_scenario(scenario())
+
+
 def test_setup_retries_only_released_first_install_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

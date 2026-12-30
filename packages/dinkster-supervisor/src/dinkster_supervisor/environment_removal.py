@@ -225,7 +225,7 @@ def _removal_record(root: Path) -> dict[str, object] | None:
     roots = value.get("roots")
     if (
         value.get("format") != "dinkster.removal/1"
-        or value.get("stage") not in {"preparing", "deleting", "complete", "rolled-back"}
+        or value.get("stage") not in ("preparing", "deleting", "complete", "rolled-back")
         or not isinstance(roots, list)
         or any(
             not isinstance(name, str)
@@ -238,6 +238,32 @@ def _removal_record(root: Path) -> dict[str, object] | None:
     ):
         raise RemovalRefused("invalid-record", "The removal recovery record is invalid.")
     return value
+
+
+def default_setup_root() -> Path:
+    """Leave retained files in place. Normal setup checks the first unremoved path."""
+    root = dinkster_home() / "project"
+    number = 1
+    registered: set[Path] | None = None
+    try:
+        while (marker := root / "removal.json").is_file() and marker.stat().st_nlink == 1:
+            record = _removal_record(root)
+            if record is None or record["stage"] != "complete":
+                break
+            # Removal writes the completed journal before unregistering the installation.
+            if registered is None:
+                registered = {
+                    Path(project)
+                    for store in registered_stores().values()
+                    for project in store_projects(Path(store))
+                }
+            if root in registered:
+                break
+            number += 1
+            root = root.with_name(f"project-{number}")
+    except (OSError, ValueError):
+        pass
+    return root
 
 
 def _rollback(root: Path, record: dict[str, object]) -> None:
