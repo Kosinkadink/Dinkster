@@ -641,6 +641,7 @@ class BoundarySession:
         self._machine_id: str | None = None
         self._lazy_secret_invocations: dict[str, LazyStatusInvocation] = {}
         self._run_controls: dict[str, Invocation] = {}
+        self._closed_run_controls: dict[str, InvocationKey] = {}
         self._run_control_requests: set[tuple[str, str]] = set()
         self._run_control_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
         self._run_control_replies: dict[tuple[str, str], tuple[dict[str, object], list[bytes]]] = {}
@@ -2148,7 +2149,11 @@ class BoundarySession:
         finally:
             self._network_invocations.pop(invocation.invocation_id, None)
             self._event_sinks.pop(invocation.invocation_id, None)
-            self._run_controls.pop(invocation.invocation_id, None)
+            if self._run_controls.pop(invocation.invocation_id, None) is not None:
+                # Retain identities only, never the expired execution authority.
+                self._closed_run_controls[invocation.invocation_id] = key
+                while len(self._closed_run_controls) > 1024:
+                    self._closed_run_controls.pop(next(iter(self._closed_run_controls)))
             control_tasks = [
                 task
                 for key, task in self._run_control_tasks.items()
@@ -2601,6 +2606,7 @@ class BoundarySession:
         self._stage_event_sinks.clear()
         self._event_sinks.clear()
         self._run_controls.clear()
+        self._closed_run_controls.clear()
         control_tasks = list(self._run_control_tasks.values())
         for task in control_tasks:
             task.cancel()
@@ -3039,6 +3045,29 @@ class BoundarySession:
                     if type(invocation_id) is not str or type(request_id) is not str:
                         raise BoundaryError("run control request identity is malformed")
                     context = self._run_controls.get(invocation_id)
+                    closed_key = self._closed_run_controls.get(invocation_id)
+                    if (
+                        context is None
+                        and closed_key is not None
+                        and (
+                            header.get("operation") == "partner"
+                            and header.get("partnerOperation") == "cancel"
+                            and (
+                                not self._resumable
+                                or InvocationKey.from_header(header) == closed_key
+                            )
+                        )
+                    ):
+                        await self.send(
+                            {
+                                "type": "runControlResult",
+                                **closed_key.to_wire(),
+                                "requestId": request_id,
+                                "error": "execution context is no longer active",
+                            },
+                            [],
+                        )
+                        continue
                     if self._resumable:
                         key = InvocationKey.from_header(header)
                         if self._invocation_keys.get(invocation_id) != key:

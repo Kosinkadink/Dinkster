@@ -105,9 +105,9 @@ class PartnerPoller(Node):
 PACK_NODES = [*NODES, SourcePublisher, SignallingWaiter, PartnerReader, PartnerPoller]
 
 
-@pytest.mark.parametrize("withheld", [None, "poll", "cancel"])
+@pytest.mark.parametrize("withheld", [None, "poll", "cancel", "late-reply", "late-cancel"])
 def test_cancelled_partner_poll_reply_preserves_the_worker_connection(
-    tmp_path: Path, withheld: str | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, withheld: str | None
 ) -> None:
     async def scenario() -> None:
         manifest = tmp_path / "dinkster-pack.toml"
@@ -127,8 +127,43 @@ def test_cancelled_partner_poll_reply_preserves_the_worker_connection(
         first_reply, cancelling = asyncio.Event(), asyncio.Event()
         second_poll, release_second = asyncio.Event(), asyncio.Event()
         release_cancel = asyncio.Event()
+        delayed_cancel, deliver_cancel = asyncio.Event(), asyncio.Event()
+        first_id = ""
+        delayed_replies = []
+        from dinkster_workers import session as session_module
+        from dinkster_workers.boundary import read_frame
+
+        original_send = session_module.BoundarySession.send
+
+        async def send(session, header, blobs, segments=()):
+            if (
+                withheld == "late-reply"
+                and header.get("type") == "runControlResult"
+                and header.get("invocationId") == first_id
+            ):
+                delayed_replies.append((session, header, blobs, segments))
+                return
+            await original_send(session, header, blobs, segments)
+
+        async def read(reader):
+            frame = await read_frame(reader)
+            if (
+                withheld == "late-cancel"
+                and frame is not None
+                and frame[0].get("partnerOperation") == "cancel"
+            ):
+                delayed_cancel.set()
+                await deliver_cancel.wait()
+            return frame
+
+        monkeypatch.setattr(session_module.BoundarySession, "send", send)
+        monkeypatch.setattr(session_module, "read_frame", read)
 
         async def bind(invocation: Invocation):
+            nonlocal first_id
+            if invocation.node_id == "first":
+                first_id = invocation.invocation_id
+
             async def operation(name: str, document: Mapping[str, object], payload: bytes = b""):
                 assert document == {"jobId": "owned"} and not payload
                 if name == "cancel":
@@ -162,7 +197,14 @@ def test_cancelled_partner_poll_reply_preserves_the_worker_connection(
                 )
             )
             await asyncio.wait_for(first_poll.wait(), 5)
-            first.cancel()
+            if withheld != "late-reply":
+                first.cancel()
+            else:
+                # The host bounds handlers at 25s and the worker bounds replies
+                # at 30s. Keep the second handler active past the first deadline.
+                staggered = asyncio.Event()
+                asyncio.get_running_loop().call_later(10, staggered.set)
+                await staggered.wait()
             second = asyncio.create_task(
                 engine.run(
                     Graph({"second": GraphNode("control.poller")}), ["second"], execution=runtime
@@ -172,15 +214,27 @@ def test_cancelled_partner_poll_reply_preserves_the_worker_connection(
             if withheld != "poll":
                 release_first.set()
                 await asyncio.wait_for(first_reply.wait(), 5)
+            if withheld in ("late-reply", "late-cancel"):
+                if withheld == "late-cancel":
+                    await asyncio.wait_for(delayed_cancel.wait(), 5)
+                with pytest.raises(ExecutionError):
+                    await asyncio.wait_for(first, 40)
+                if withheld == "late-reply":
+                    assert len(delayed_replies) == 1
+                    await original_send(*delayed_replies[0])
+                else:
+                    deliver_cancel.set()
             release_second.set()
             result = await asyncio.wait_for(second, 5)
             assert result.outputs["second"]["value"].resolve() == -37
+            if withheld == "late-cancel":
+                assert not cancelling.is_set()
             if withheld is None:
                 await asyncio.wait_for(cancelling.wait(), 5)
                 release_cancel.set()
                 with pytest.raises(asyncio.CancelledError):
                     await asyncio.wait_for(first, 5)
-            else:
+            elif withheld in ("poll", "cancel"):
                 with pytest.raises(ExecutionError, match="cancellation is unconfirmed"):
                     await asyncio.wait_for(first, 10)
             assert worker.alive
@@ -190,6 +244,7 @@ def test_cancelled_partner_poll_reply_preserves_the_worker_connection(
             release_first.set()
             release_second.set()
             release_cancel.set()
+            deliver_cancel.set()
             await worker.close()
 
     run_scenario(scenario())

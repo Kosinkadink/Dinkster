@@ -118,6 +118,7 @@ class BoundaryRunContext:
         self._wait_lock = asyncio.Lock()
         self._pending: dict[str, asyncio.Future[tuple[dict[str, Any], list[bytes]]]] = {}
         self._completed: set[str] = set()
+        self._partner_requests: set[str] = set()
         self._index = 0
         self._closed = False
 
@@ -129,13 +130,16 @@ class BoundaryRunContext:
     def inputs(self) -> Mapping[str, Value]:
         return self._inputs
 
-    def close(self) -> None:
+    def close(self) -> tuple[str, ...]:
         self._closed = True
         for future in self._pending.values():
             if not future.done():
                 future.cancel()
         self._pending.clear()
         self._completed.clear()
+        abandoned = tuple(self._partner_requests)
+        self._partner_requests.clear()
+        return abandoned
 
     def accept(self, header: dict[str, Any], blobs: list[bytes]) -> bool:
         request_id = header.get("requestId")
@@ -143,9 +147,9 @@ class BoundaryRunContext:
             return False
         future = self._pending.pop(request_id, None)
         if future is None:
-            return request_id in self._completed
+            return request_id in self._completed or request_id in self._partner_requests
         if future.done():
-            return False
+            return request_id in self._partner_requests
         future.set_result((header, blobs))
         self._completed.add(request_id)
         return True
@@ -173,6 +177,8 @@ class BoundaryRunContext:
             asyncio.get_running_loop().create_future()
         )
         self._pending[request_id] = future
+        if operation == "partner":
+            self._partner_requests.add(request_id)
 
         async def exchange() -> tuple[dict[str, Any], list[bytes]]:
             await self._send(

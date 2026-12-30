@@ -1219,6 +1219,7 @@ async def serve_connection(
     terminal_invocations: set[str] = set()
     cancellation_events: dict[str, threading.Event] = {}
     run_contexts: dict[str, BoundaryRunContext] = {}
+    abandoned_partner_replies: dict[tuple[str, str], None] = {}
     # In-flight stageAssets requests: requestId -> (task, abort event). The
     # event reaches into the fetch thread (checked between chunks), so a
     # cancelStage stops the download at the next chunk boundary and the
@@ -2095,7 +2096,10 @@ async def serve_connection(
                 produced_context.close()
                 context = run_contexts.pop(invocation_id, None)
                 if context is not None:
-                    context.close()
+                    for request_id in context.close():
+                        abandoned_partner_replies[invocation_id, request_id] = None
+                    while len(abandoned_partner_replies) > 1024:
+                        abandoned_partner_replies.pop(next(iter(abandoned_partner_replies)))
                 inflight_control_refs.pop(invocation_id, None)
                 if result_send_locked:
                     result_transfer_lock.release()
@@ -3332,9 +3336,12 @@ async def serve_connection(
                     future.set_result((header, blobs))
             elif kind == "runControlResult":
                 invocation_id = header.get("invocationId")
-                if type(invocation_id) is not str:
+                request_id = header.get("requestId")
+                if type(invocation_id) is not str or type(request_id) is not str:
                     raise BoundaryError("run control response identity is malformed")
                 context = run_contexts.get(invocation_id)
+                if context is None and (invocation_id, request_id) in abandoned_partner_replies:
+                    continue
                 if context is None or not context.accept(header, blobs):
                     raise BoundaryError("run control response names no pending request")
             elif kind == "rebind":
