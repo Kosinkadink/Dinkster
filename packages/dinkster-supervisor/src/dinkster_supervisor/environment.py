@@ -60,6 +60,7 @@ from .environment_generations import (
     prepare_engine_interpreter,
     prepare_registry_inputs,
     project_operation,
+    require_uv,
     stage_pack_sources,
     verify_base_inputs,
 )
@@ -1134,6 +1135,7 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
             )
     if not _confirmed(args, plan):
         return 0
+    require_uv()
 
     def preflight_workflow(engine: Path, catalog_lock: Path, artifacts: Path) -> None:
         nonlocal workflow, workflow_catalog, workflow_artifacts
@@ -1719,6 +1721,7 @@ def _repair(args: argparse.Namespace, result: dict[str, object]) -> int:
     )
     if not _confirmed(args, plan):
         return 0
+    require_uv()
     with writer_lock(store), writer_lock(root):
         _recover_pending(root, locked_store=store)
         revalidate()

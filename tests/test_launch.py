@@ -32,6 +32,15 @@ from tests.supervisor_subprocess import run as run_with_diagnostics
 pytestmark = pytest.mark.usefixtures("signed_channels")
 
 
+def test_setup_without_uv_refuses_before_contacting_mirror(tmp_path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))
+    root = tmp_path / "project"
+    args = ["setup", "--root", str(root), "--variant", "linux-cpu", "--mirror", str(tmp_path)]
+    assert cli_main([*args, "--yes"]) == 1
+    assert "python -m pip install uv" in capsys.readouterr().err
+    assert not root.exists()
+
+
 def test_library_initialization_creates_default_mounts(tmp_path: Path) -> None:
     library = tmp_path / "library"
     setup.ensure_default_mounts(library)

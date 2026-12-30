@@ -457,6 +457,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--offline", action="store_true")
     args = parser.parse_args(argv)
     try:
+        if not args.plan:
+            from dinkster_supervisor.environment_generations import require_uv
+
+            require_uv()
         result = _plan(args)
         if not args.plan:
             print("\n".join(cast("list[str]", result["plan"])), file=sys.stderr)
