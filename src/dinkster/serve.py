@@ -3007,8 +3007,8 @@ def _serve(
         if resolution_store is not None:
             app.on_cleanup.append(close_federated_assets)
 
-        from dinkster_server.routes.catalog import standalone_folder_routes
         from dinkster_server.routes.runtime_settings import add_security_routes
+        from dinkster_shared_routes.folders import standalone_folder_routes
         from dinkster_store.http_endpoints import install_routes
 
         install_routes(app, standalone_folder_routes)

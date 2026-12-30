@@ -41,6 +41,7 @@ Engine protocol v1 (versioned; grows additively):
 
 Public surface:
 - GET  /supervisor/status          {"protocol": 1, "state": ...} (below)
+- GET  /supervisor/folders/places  {"places": []} (typed paths only)
 - POST /supervisor/engine/restart  restart the engine process
 - /supervisor/<anything else>      local 404 {"error":
                                    "unknown-supervisor-path"} - the whole
@@ -101,6 +102,7 @@ from uuid import uuid4
 import aiohttp
 from aiohttp import WSMsgType, web
 from aiohttp.web_log import AccessLogger
+from dinkster_shared_routes.folders import managed_folder_routes
 from dinkster_shared_routes.pack_jobs import (
     MANAGER_PATH_ENV,
     READBACK_PATHS,
@@ -1188,7 +1190,7 @@ def create_supervisor_app(
     app.on_cleanup.append(close_session)
     app[STATUS_KEY] = _status
     app[RESTART_ENGINE_KEY] = _restart_engine
-    for routes in (status_routes, engine_routes, shutdown_routes):
+    for routes in (status_routes, engine_routes, shutdown_routes, managed_folder_routes):
         install_routes(app, routes)
     install_gates(app)
     # Reserved namespace: installed before the proxy catch-all, so any

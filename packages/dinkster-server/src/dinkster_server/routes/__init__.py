@@ -10,6 +10,7 @@ engine; the generator lists them with these.
 
 from __future__ import annotations
 
+from dinkster_shared_routes.folders import standalone_folder_routes
 from dinkster_shared_routes.identity import routes as principal_list_routes
 from dinkster_shared_routes.library import availability_routes
 from dinkster_shared_routes.library import routes as library_browse_routes
@@ -56,7 +57,7 @@ ENGINE_ROUTES: tuple[Routes, ...] = (
     catalog.choice_routes,
     catalog.estimate_routes,
     catalog.template_routes,
-    catalog.standalone_folder_routes,
+    standalone_folder_routes,
     execution.routes,
     execution.history_routes,
     execution.journal_routes,
