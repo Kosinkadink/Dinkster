@@ -413,7 +413,12 @@ def generation_history_coverage(root: Path, number: int) -> int:
                 "history coverage requires matching completed activation provenance"
             )
     matching = [entry for entry in entries if entry.get("generation") == number]
-    activations = [journal for journal in journals.values() if journal.target == number]
+    # A retry can reuse a rolled-back target number, but only the retry published it.
+    activations = [
+        journal
+        for journal in journals.values()
+        if journal.target == number and journal.stage != "rolled-back"
+    ]
     if len(matching) != 1 or len(activations) != 1:
         raise EnvironmentError("history coverage requires one unambiguous published activation")
     tree = root / "builds" / str(number)
