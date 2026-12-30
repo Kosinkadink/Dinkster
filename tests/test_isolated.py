@@ -1264,6 +1264,7 @@ def test_cancellation_reaches_the_worker(tmp_path: Path) -> None:
         (True, False, False),
         (True, False, True),
         (False, True, False),
+        (False, True, True),
     ],
 )
 def test_cancellation_waits_for_worker_cleanup(

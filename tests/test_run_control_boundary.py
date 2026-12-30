@@ -80,7 +80,109 @@ class PartnerReader(Node):
         return {"value": reply["value"]}
 
 
-PACK_NODES = [*NODES, SourcePublisher, SignallingWaiter, PartnerReader]
+class PartnerPoller(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema(
+            "control.poller",
+            body=(Output("value", TypeExpr.concrete("INT")),),
+            idempotent=False,
+            io_bound=True,
+        )
+
+    @classmethod
+    async def execute(cls) -> dict[str, object]:
+        context = current_execution_context()
+        assert context is not None and context.partner_operation is not None
+        try:
+            reply, _ = await context.partner_operation("poll", {"jobId": "owned"})
+        except asyncio.CancelledError:
+            await context.partner_operation("cancel", {"jobId": "owned"})
+            raise
+        return {"value": reply["value"]}
+
+
+PACK_NODES = [*NODES, SourcePublisher, SignallingWaiter, PartnerReader, PartnerPoller]
+
+
+def test_cancelled_partner_poll_reply_preserves_the_worker_connection(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        manifest = tmp_path / "dinkster-pack.toml"
+        manifest.write_text(
+            '[pack]\nname = "control"\nnamespaces = ["control"]\n'
+            '[pack.entry]\nnodes = "tests.test_run_control_boundary:PACK_NODES"\n',
+            encoding="ascii",
+        )
+        registry = TypeRegistry()
+        register_core_types(registry)
+        worker = IsolatedWorker(
+            manifest,
+            registry,
+            extra_env={"PYTHONPATH": str(Path(__file__).resolve().parent.parent)},
+        )
+        first_poll, release_first = asyncio.Event(), asyncio.Event()
+        first_reply, cancelling = asyncio.Event(), asyncio.Event()
+        second_poll, release_second = asyncio.Event(), asyncio.Event()
+        release_cancel = asyncio.Event()
+
+        async def bind(invocation: Invocation):
+            async def operation(name: str, document: Mapping[str, object], payload: bytes = b""):
+                assert document == {"jobId": "owned"} and not payload
+                if name == "cancel":
+                    cancelling.set()
+                    await release_cancel.wait()
+                    return {"jobId": "owned", "state": "cancelled"}, b""
+                assert name == "poll"
+                if invocation.node_id == "first":
+                    first_poll.set()
+                    await release_first.wait()
+                    first_reply.set()
+                else:
+                    second_poll.set()
+                    await release_second.wait()
+                return {"value": -37}, b""
+
+            return operation
+
+        try:
+            await worker.start()
+            engine = Engine(
+                schemas=build_schemas(PACK_NODES),
+                registry=registry,
+                worker=worker,
+                cache=MemoryLRUCache(),
+            )
+            runtime = replace(engine.pin_execution(), partner_operation=bind)
+            first = asyncio.create_task(
+                engine.run(
+                    Graph({"first": GraphNode("control.poller")}), ["first"], execution=runtime
+                )
+            )
+            await asyncio.wait_for(first_poll.wait(), 5)
+            first.cancel()
+            second = asyncio.create_task(
+                engine.run(
+                    Graph({"second": GraphNode("control.poller")}), ["second"], execution=runtime
+                )
+            )
+            await asyncio.wait_for(second_poll.wait(), 5)
+            release_first.set()
+            await asyncio.wait_for(first_reply.wait(), 5)
+            release_second.set()
+            result = await asyncio.wait_for(second, 5)
+            assert result.outputs["second"]["value"].resolve() == -37
+            await asyncio.wait_for(cancelling.wait(), 5)
+            release_cancel.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(first, 5)
+            assert worker.alive
+        finally:
+            release_first.set()
+            release_second.set()
+            release_cancel.set()
+            await worker.close()
+
+    run_scenario(scenario())
 
 
 def test_partner_operations_bind_to_the_actual_isolated_invocation(tmp_path: Path) -> None:
