@@ -232,8 +232,7 @@ class BoundPartnerOperation:
             if operation == "poll":
                 return await self._job("GET", f"/v1/jobs/{self.job_id}"), b""
             if operation == "cancel":
-                await self.run.gateway_request("DELETE", f"/v1/jobs/{self.job_id}")
-                return {}, b""
+                return await self._job("DELETE", f"/v1/jobs/{self.job_id}"), b""
             if operation == "read":
                 return await self._read(document)
             raise AccountError("Unsupported partner operation")

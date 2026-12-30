@@ -3524,12 +3524,16 @@ class Engine:
                     else selected,
                 )
             await asyncio.gather(*(ensure_node(node_id) for node_id in initial_targets))
-        except BaseException:
+        except BaseException as exc:
             for task in tasks.values():
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(*tasks.values(), return_exceptions=True)
+            settled = await asyncio.gather(*tasks.values(), return_exceptions=True)
             produced.clear()
+            if isinstance(exc, asyncio.CancelledError):
+                for result in settled:
+                    if isinstance(result, Exception):
+                        raise result from None
             raise
         finally:
             controls.close()

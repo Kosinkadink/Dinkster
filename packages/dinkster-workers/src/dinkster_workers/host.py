@@ -1409,6 +1409,7 @@ async def serve_connection(
         "lazyStatus": True,
         "imageStorageFloat16": True,
         "partnerOperations": PARTNER_OPERATIONS_VERSION,
+        "cancellationAcknowledgements": True,
         **(
             {"partnerCatalog": worker.partner_catalog} if worker.partner_catalog is not None else {}
         ),
@@ -3444,31 +3445,37 @@ async def serve_connection(
                     await asyncio.gather(stage_entry[0], return_exceptions=True)
             elif kind == "cancel":
                 invocation_id = str(header.get("invocationId"))
-                cancel_key: InvocationKey | None = None
+                cancel_key = InvocationKey.from_header(header)
                 if resume is not None:
-                    cancel_key = InvocationKey.from_header(header)
                     if resume.key_for_invocation(invocation_id) != cancel_key:
                         raise BoundaryError("cancel names no resumable invocation")
                 cancellation = cancellation_events.get(invocation_id)
                 if cancellation is not None:
                     cancellation.set()
                 task = tasks.get(invocation_id)
-                if task is not None:
+                if task is not None and not task.cancelling():
                     task.cancel()
-                if resume is not None and cancel_key is not None:
 
-                    async def complete_cancel(
-                        invocation_task: asyncio.Task[None] | None,
-                        key: InvocationKey,
-                    ) -> None:
-                        if invocation_task is not None:
-                            await asyncio.gather(invocation_task, return_exceptions=True)
+                async def complete_cancel(
+                    invocation_task: asyncio.Task[None] | None,
+                    key: InvocationKey,
+                ) -> None:
+                    if invocation_task is not None:
+                        await asyncio.gather(invocation_task, return_exceptions=True)
+                    if resume is not None:
                         finish_resumable_cancellation(key.invocation_id)
-                        await send({"type": "cancelAck", **key.to_wire()})
+                    await send(
+                        {
+                            "type": "cancelAck",
+                            **key.to_wire(),
+                            "confirmed": invocation_task is not None
+                            and invocation_task.cancelled(),
+                        }
+                    )
 
-                    cancel_task = asyncio.create_task(complete_cancel(task, cancel_key))
-                    shed_tasks.add(cancel_task)
-                    cancel_task.add_done_callback(shed_tasks.discard)
+                cancel_task = asyncio.create_task(complete_cancel(task, cancel_key))
+                shed_tasks.add(cancel_task)
+                cancel_task.add_done_callback(shed_tasks.discard)
             elif kind == "memoryPressureResult":
                 pressure.reply(header)
             elif kind == "memoryGrant":

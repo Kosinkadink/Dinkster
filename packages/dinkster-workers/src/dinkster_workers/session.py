@@ -552,6 +552,8 @@ class BoundarySession:
         self._trusted_secret_channel = trusted_secret_channel
         self._allow_soft_handles = allow_soft_handles
         self._partner_operations = False
+        self._cancellation_acknowledgements = False
+        self._cancel_pending: dict[str, tuple[InvocationKey, asyncio.Future[bool]]] = {}
         self._lease_capabilities = LeaseCapabilities()
         self._role = role
         # The handshake replaces _pack with the advertised pack, not the configured endpoint.
@@ -1038,6 +1040,7 @@ class BoundarySession:
         self._partner_operations = (
             type(partner_version) is int and partner_version == PARTNER_OPERATIONS_VERSION
         )
+        self._cancellation_acknowledgements = header.get("cancellationAcknowledgements") is True
         self._soft_handles = self._allow_soft_handles and (header.get("softHandles") is True)
         raw_packs = header.get("supportedPacks")
         supported_packs = (
@@ -1288,12 +1291,39 @@ class BoundarySession:
 
     async def _cancel_invocation(self, key: InvocationKey) -> None:
         self._release_asset_pin(key.invocation_id)
-        if self._resumable:
-            self._cancelled_invocations.add(key.invocation_id)
-        else:
+        self._cancelled_invocations.add(key.invocation_id)
+        if not self._resumable:
             self._pending.pop(key.invocation_id, None)
-        with contextlib.suppress(Exception):
+        acknowledgement: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        self._cancel_pending[key.invocation_id] = (key, acknowledgement)
+
+        async def cancel_and_wait() -> bool:
             await self.send({"type": "cancel", **key.to_wire()}, [])
+            if not self._cancellation_acknowledgements:
+                raise BoundaryError("Worker cancellation is unconfirmed: update the worker")
+            return await acknowledgement
+
+        wait = asyncio.create_task(asyncio.wait_for(cancel_and_wait(), 5.0))
+        try:
+            while not wait.done():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.shield(wait)
+            if not wait.result():
+                raise BoundaryError(
+                    "Worker cancellation is unconfirmed; remote work may still charge"
+                )
+        except (TimeoutError, WorkerDied) as exc:
+            raise BoundaryError(
+                "Worker cancellation is unconfirmed; remote work may still charge"
+            ) from exc
+        finally:
+            self._cancel_pending.pop(key.invocation_id, None)
+            if not self._resumable:
+                self._cancelled_invocations.discard(key.invocation_id)
+            if not wait.done():
+                wait.cancel()
+            if not acknowledgement.done():
+                acknowledgement.cancel()
 
     def _resend_result_acknowledgement(self, key: InvocationKey) -> None:
         current = self._result_ack_tasks.get(key.invocation_id)
@@ -2110,7 +2140,12 @@ class BoundarySession:
             self._forget_invocation(invocation.invocation_id)
             return self._dead_result(invocation)
         except asyncio.CancelledError:
-            await self._cancel_invocation(key)
+            try:
+                await self._cancel_invocation(key)
+            except BoundaryError as exc:
+                return InvocationResult(
+                    error=NodeError(invocation.node_id, invocation.node_type, str(exc))
+                )
             raise
         finally:
             self._network_invocations.pop(invocation.invocation_id, None)
@@ -2145,7 +2180,12 @@ class BoundarySession:
                     with contextlib.suppress(WorkerDied):
                         await self.send({"type": "resultAck", **key.to_wire()}, [])
             except asyncio.CancelledError:
-                await self._cancel_invocation(key)
+                try:
+                    await self._cancel_invocation(key)
+                except BoundaryError as exc:
+                    return InvocationResult(
+                        error=NodeError(invocation.node_id, invocation.node_type, str(exc))
+                    )
                 raise
             self._forget_invocation(invocation.invocation_id)
             self._emit(invocation, input_stats, {}, execute_ms, round_trip_ms)
@@ -2251,7 +2291,12 @@ class BoundarySession:
             if consumed:
                 with contextlib.suppress(WorkerDied):
                     await self.send({"type": "shmAck", "segments": consumed}, [])
-            await self._cancel_invocation(key)
+            try:
+                await self._cancel_invocation(key)
+            except BoundaryError as exc:
+                return InvocationResult(
+                    error=NodeError(invocation.node_id, invocation.node_type, str(exc))
+                )
             raise
         except (AssetError, BoundaryError, OSError, WorkerDied) as exc:
             with contextlib.suppress(BoundaryError, WorkerDied):
@@ -2572,6 +2617,10 @@ class BoundarySession:
         self._accepted_invocations.clear()
         self._received_results.clear()
         self._result_ack_ready.clear()
+        for _, acknowledgement in self._cancel_pending.values():
+            if not acknowledgement.done():
+                acknowledgement.set_exception(WorkerDied())
+        self._cancel_pending.clear()
         for acknowledgement in self._result_acknowledgements.values():
             if not acknowledgement.done():
                 acknowledgement.set_exception(WorkerDied())
@@ -2765,6 +2814,29 @@ class BoundarySession:
                 # A failed send means the stream is dying; the read loop
                 # notices and unwinds - nothing for this task to add.
                 await self.send({"type": "heartbeat"}, [])
+
+    def _receive_cancel_acknowledgement(self, header: Mapping[str, object]) -> None:
+        key = InvocationKey.from_header(header)
+        cancellation = self._cancel_pending.get(key.invocation_id)
+        if cancellation is not None:
+            expected, acknowledgement = cancellation
+            if expected != key:
+                raise BoundaryError("cancel acknowledgement names no invocation")
+            if not acknowledgement.done():
+                acknowledgement.set_result(header.get("confirmed") is True)
+        if not self._resumable:
+            return
+        registered = self._invocation_keys.get(key.invocation_id)
+        if registered is None:
+            # A duplicate or delayed receipt cannot release resources twice.
+            return
+        if registered != key:
+            raise BoundaryError("cancel acknowledgement names no invocation")
+        pending = self._pending.pop(key.invocation_id, None)
+        if pending is not None and not pending.done():
+            pending.cancel()
+        self._release_invocation_leases(key.invocation_id)
+        self._forget_invocation(key.invocation_id)
 
     def _receive_pack_function(self, kind: str, header: dict[str, Any], blobs: list[bytes]) -> None:
         request_id = str(header.get("requestId"))
@@ -2973,7 +3045,10 @@ class BoundarySession:
                         key = InvocationKey.from_header(header)
                         if self._invocation_keys.get(invocation_id) != key:
                             raise BoundaryError("run control request names no invocation")
-                    if invocation_id in self._cancelled_invocations:
+                    if invocation_id in self._cancelled_invocations and not (
+                        header.get("operation") == "partner"
+                        and header.get("partnerOperation") == "cancel"
+                    ):
                         consumed: list[str] = []
                         decode_result(
                             self._codec, {"outputs": header.get("values", {})}, blobs, consumed
@@ -3155,17 +3230,7 @@ class BoundarySession:
                         raise BoundaryError("unexpected rebind result")
                     future.set_result(header)
                 elif kind == "cancelAck":
-                    if not self._resumable:
-                        continue
-                    key = InvocationKey.from_header(header)
-                    registered = self._invocation_keys.get(key.invocation_id)
-                    if registered != key:
-                        raise BoundaryError("cancel acknowledgement names no invocation")
-                    pending = self._pending.pop(key.invocation_id, None)
-                    if pending is not None and not pending.done():
-                        pending.cancel()
-                    self._release_invocation_leases(key.invocation_id)
-                    self._forget_invocation(key.invocation_id)
+                    self._receive_cancel_acknowledgement(header)
                 elif kind == "resultAcked":
                     if not self._resumable:
                         continue

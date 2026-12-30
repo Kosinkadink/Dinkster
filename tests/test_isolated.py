@@ -1256,6 +1256,83 @@ def test_cancellation_reaches_the_worker(tmp_path: Path) -> None:
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_cancellation_waits_for_worker_cleanup(
+    tmp_path: Path, cleanup_fails: bool, dynamic: bool
+) -> None:
+    if cleanup_fails:
+        (tmp_path / "fail").touch()
+    (tmp_path / "cleanup_nodes.py").write_text(
+        "import asyncio\n"
+        "from pathlib import Path\n"
+        "from dinkster_api.v1 import Node, NodeSchema, Input, Output, TypeExpr\n"
+        "class Cleanup(Node):\n"
+        "    @classmethod\n"
+        "    def define_schema(cls):\n"
+        "        return NodeSchema('iso.cleanup', body=(\n"
+        "            Input('root', TypeExpr.concrete('STRING')),\n"
+        "            Output('value', TypeExpr.concrete('STRING'))),\n"
+        f"            execution_context={dynamic!r})\n"
+        "    @classmethod\n"
+        "    async def execute(cls, root, execution_context=None):\n"
+        "        root = Path(root)\n"
+        "        (root / 'entered').touch()\n"
+        "        try:\n"
+        "            await asyncio.Future()\n"
+        "        finally:\n"
+        "            (root / 'cleaning').touch()\n"
+        "            while not (root / 'release').exists():\n"
+        "                await asyncio.sleep(0.01)\n"
+        "            (root / 'cleaned').touch()\n"
+        "            if (root / 'fail').exists():\n"
+        "                raise RuntimeError('cleanup failed')\n"
+        "NODES = (Cleanup,)\n"
+        "def register_types(registry): pass\n",
+        encoding="ascii",
+    )
+
+    async def scenario() -> None:
+        registry = core_registry()
+        worker = IsolatedWorker(
+            write_iso_manifest(tmp_path, module_name="cleanup_nodes"),
+            registry,
+            extra_env={"PYTHONPATH": str(tmp_path)},
+        )
+        await worker.start()
+        try:
+            engine = Engine(
+                schemas=dict(worker.schemas),
+                registry=registry,
+                worker=worker,
+                cache=MemoryLRUCache(),
+            )
+            graph = Graph(nodes={"s": GraphNode("iso.cleanup", {"root": str(tmp_path)})})
+            task = asyncio.create_task(engine.run(graph, ["s"]))
+            async with asyncio.timeout(5):
+                while not (tmp_path / "entered").exists():
+                    await asyncio.sleep(0.01)
+            task.cancel()
+            async with asyncio.timeout(5):
+                while not (tmp_path / "cleaning").exists():
+                    await asyncio.sleep(0.01)
+            returned_before_cleanup = task.done()
+            (tmp_path / "release").touch()
+            if cleanup_fails:
+                with pytest.raises(ExecutionError, match="cancellation is unconfirmed"):
+                    await task
+            else:
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            assert not returned_before_cleanup
+            assert (tmp_path / "cleaned").exists()
+        finally:
+            (tmp_path / "release").touch()
+            await worker.close()
+
+    run_scenario(scenario())
+
+
 def test_routing_worker_mixes_isolated_and_in_process(tmp_path: Path) -> None:
     async def scenario() -> None:
         registry = core_registry()
