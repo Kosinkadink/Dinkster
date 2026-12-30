@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from .development_home_workflow import DevelopmentWorkflow
 
 WORKFLOW_READ = "/api/selected-workflow"
+SAVED_WORKFLOWS = "/api/saved-workflows"
 PROJECT_RUNS = "/api/project-runs"
 JOB_PATH = re.compile(
     r"/api/jobs/(?!by-ref/)([a-zA-Z0-9_:-][a-zA-Z0-9_.:-]{0,127})/([a-zA-Z0-9_:-][a-zA-Z0-9_.:-]{0,127})"
@@ -49,10 +50,12 @@ def loopback_origin(value: str) -> str:
     return value.rstrip("/")
 
 
-def relay_origin(value: str) -> str:
+def relay_origin(value: str, *, owned: bool = False) -> str:
     from .services import resolve_services
 
-    if value == resolve_services("qa").identity_base:
+    if value == resolve_services("qa").identity_base or (
+        owned and value == resolve_services().identity_base
+    ):
         return value
     return loopback_origin(value)
 
@@ -100,6 +103,7 @@ class DevelopmentHomeRuns:
         authorized_installations: Callable[[], frozenset[str]],
         job_for_run: Callable[[str], Job | None],
         offline_nodes: frozenset[str],
+        saved_workflows: Callable[[Mapping[str, object]], dict[str, object]] | None = None,
     ) -> None:
         if home.target is None or not (
             home.ready() if isinstance(home, InstalledHome) else home.link.state == "ready"
@@ -110,7 +114,11 @@ class DevelopmentHomeRuns:
         self.epoch = home.selection_epoch
         self.listener = loopback_origin(listener)
         self.record = dict(record)
-        self.identity = relay_origin(record["identity"]) + "/homes/" + record["id"]
+        self.identity = (
+            relay_origin(record["identity"], owned=saved_workflows is not None)
+            + "/homes/"
+            + record["id"]
+        )
         self.credential = record["token"]
         self.subject = record["subject"]
         self.authorize = authorize
@@ -119,6 +127,7 @@ class DevelopmentHomeRuns:
         self.job_for_run = job_for_run
         self.offline_nodes = offline_nodes
         self.workflow: DevelopmentWorkflow | None = None
+        self.saved_workflows = saved_workflows
         self.compute: Callable[[str, dict[str, object]], Awaitable[dict[str, object]]] | None = None
         self.bearer = secrets.token_hex(32)
         self.operations: dict[tuple[str, str], Submission] = {}
@@ -488,6 +497,12 @@ class DevelopmentHomeRuns:
             return None
         operation = str(message.pop("operation"))
         try:
+            if self.saved_workflows and (
+                message.get("read") not in ("/supervisor/status", SAVED_WORKFLOWS)
+                or "share" in message
+                or "compute" in message
+            ):
+                raise EndpointError(403, "home-read-only", "Home allows owner reads only")
             if "compute" in message:
                 if not self.compute:
                     raise EndpointError(403, "compute-unavailable", "Compute unavailable")
@@ -513,7 +528,11 @@ class DevelopmentHomeRuns:
                 and await self.mailbox(f"/operations/{operation}/check") != message
             ):
                 raise EndpointError(403, "home-request-ended", "Request changed")
-            if message.get("read") == WORKFLOW_READ:
+            if message.get("read") == SAVED_WORKFLOWS and self.saved_workflows:
+                await self.resolve(message)
+                status, result = 200, await asyncio.to_thread(self.saved_workflows, message)
+                await self.resolve(message)
+            elif message.get("read") == WORKFLOW_READ:
                 if workflow is None or workflow.relay is not self:
                     raise EndpointError(403, "workflow-unavailable", "Workflow unavailable")
                 status, result = 200, await workflow.deliver(message)

@@ -51,6 +51,11 @@ def _owner(args: argparse.Namespace, account: AccountSession) -> None:
     root = args.root.resolve(strict=True)
     approval = root / "remote-approval.json"
     request = root / "remote-request.json"
+    permission = root / "remote-workflows.json"
+    if args.operation == "withdraw-workflows":
+        permission.unlink(missing_ok=True)
+        print("Workflow listing withdrawn")
+        return
     if args.operation == "withdraw-run":
         # The local operator can always stop access, even if Identity is offline.
         withdraw(root)
@@ -74,6 +79,25 @@ def _owner(args: argparse.Namespace, account: AccountSession) -> None:
         or opened.get("engine") != "main"
     ):
         raise AccountError("Open the dedicated Home installation first")
+    if args.operation == "allow-workflows":
+        if not args.project or not args.uid:
+            raise AccountError("Choose --project and its exact --uid")
+        with LibraryClient(Path(library_root(root))) as library:
+            _check_project(library, args.project, args.uid)
+        atomic_write(
+            permission,
+            json.dumps(
+                dict(
+                    subject=identity[1],
+                    enrollment=enrollment["id"],
+                    project=args.project,
+                    uid=args.uid,
+                )
+            ),
+            mode=0o600,
+        )
+        print("Owner workflow listing allowed for this project")
+        return
     if args.operation == "share-compute":
         from dinkster_assets import is_digest
         from dinkster_supervisor.environment_stores import installation_name
@@ -162,6 +186,8 @@ def main(argv: list[str] | None = None) -> int:
         return consent_main(argv)
     parser = argparse.ArgumentParser(description=__doc__)
     owner = (
+        "allow-workflows",
+        "withdraw-workflows",
         "allow-project",
         "pending-run",
         "approve-run",
@@ -170,7 +196,7 @@ def main(argv: list[str] | None = None) -> int:
         "withdraw-compute",
     )
     sharing = ("selected", "share", "shares", "unshare", "run-shared", "shared-result")
-    parser.add_argument("operation", choices=("enroll", "list", *owner, *sharing))
+    parser.add_argument("operation", choices=("enroll", "list", "workflows", *owner, *sharing))
     parser.add_argument("--project")
     parser.add_argument("--uid")
     parser.add_argument("--challenge")
@@ -212,6 +238,42 @@ def main(argv: list[str] | None = None) -> int:
             gateway_base=os.environ.get("DINKSTER_REMOTE_GATEWAY_BASE"),
         )
         account = AccountSession(services, install_root=args.root)
+        if args.operation in {"workflows", "allow-workflows"} and (
+            services.environment != "production"
+            or services.identity_base != resolve_services().identity_base
+            or not services.machine_client_id
+        ):
+            raise AccountError("Owner reads require the registered production machine client")
+        if args.operation == "workflows":
+            from .development_home_runs import SAVED_WORKFLOWS
+
+            if not args.home or not args.project or not args.uid:
+                raise AccountError("Choose --home, --project and its exact --uid")
+            identity = account.authenticated_identity("machines:manage")
+            if not identity:
+                raise AccountError("Sign in with machine permission")
+            status = account.development_home_request(
+                args.home, "/supervisor/status", expected_session=identity[0]
+            )
+            rows = status.get("installations")
+            if (
+                not isinstance(rows, list)
+                or len(rows) != 1
+                or not isinstance(rows[0], dict)
+                or rows[0].get("selected") is not True
+                or not isinstance(rows[0].get("handle"), str)
+            ):
+                raise AccountError("Choose the dedicated installation again")
+            result = account.development_home_request(
+                args.home,
+                SAVED_WORKFLOWS,
+                handle=rows[0]["handle"],
+                project=args.project,
+                expected_project_uid=args.uid,
+                expected_session=identity[0],
+            )
+            print(json.dumps(result))
+            return 0
         if args.operation in owner:
             _owner(args, account)
             return 0

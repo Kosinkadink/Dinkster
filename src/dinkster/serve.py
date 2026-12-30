@@ -1787,6 +1787,10 @@ def _serve(
     ):
         from .installed_home_runs import InstalledRuns
 
+        if services.identity_base == resolve_services().identity_base and (
+            services.environment != "production" or not services.machine_client_id
+        ):
+            parser.error("Owner reads require the registered production machine client")
         if (
             not runtime_offline
             or not library_helper

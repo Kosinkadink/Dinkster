@@ -66,8 +66,9 @@ Enrollment uses the running Home's loopback-only
 origin and verified account. Its private credential and enrollment id persist
 in `$DINKSTER_HOME/remote-enrollment.json` before the issuer request, so retrying
 an ambiguous enrollment does not create another directory entry. Switching
-accounts requires revocation first. The credential grants presence and its own
-revocation only; it is not an account login, engine token or spending grant.
+accounts requires revocation first. The credential grants presence, its own
+revocation and access to this Home's mailbox when enabled. It is not an
+account login, engine token or spending grant.
 Account login material goes only to the configured identity service.
 
 Home owns outbound presence across engine and installation changes and process
@@ -84,6 +85,27 @@ across offline restarts; it never reconnects the revoked revision. Status shows
 `revoking` while that acknowledgment is pending. An interrupted enrollment that
 never reached identity also remains pending rather than silently discarding an
 ambiguous credential. No new enrollment replaces an unresolved one.
+
+## Owner workflow listing
+
+This requires an Identity operator to enable `DINKSTER_OWNED_HOME_READS` and
+approve a machine client. Use the production service preset with that explicit
+`DINKSTER_ACCOUNT_MACHINE_CLIENT_ID` on both installations. Start the enrolled
+Home with `DINKSTER_HOME_RUN_ROOT` set to the absolute installation root,
+runtime offline, a loopback listener and no other authentication. Sign in
+with machine permission on both installations as the same owner.
+
+On Home, `dinkster remote-access allow-workflows --root ROOT --project ID
+--uid UID` permits listing one project's local saved workflows. The choice
+replaces the previous one and survives restart for this enrollment only.
+On the other installation, use `dinkster remote-access workflows --root ROOT
+--home HOME_ID --project ID --uid UID` with its own sign-in root. The reply
+contains only the project UID and workflow IDs, names and revisions. Lists
+over 100 entries or the mailbox size limit fail rather than truncate.
+No graph, files, run permission or teammate access are included.
+
+On Home, `dinkster remote-access withdraw-workflows --root ROOT` removes the
+permission even offline. `revoke` ends the entire enrollment.
 
 ## Development relay
 

@@ -142,6 +142,92 @@ def test_installed_binding_ends_on_consent_loss_or_supervisor_shutdown(tmp_path,
     run_scenario(scenario())
 
 
+def test_owned_workflow_listing_excludes_other_projects_and_execution(tmp_path, monkeypatch):
+    from aiohttp import web
+    from dinkster_store.run_selection import hold_selection
+
+    from dinkster import installed_home_runs
+
+    _, root, _ = _studios(tmp_path, monkeypatch)
+    monkeypatch.setenv("DINKSTER_SERVICES", "production")
+    monkeypatch.delenv("DINKSTER_ACCOUNT_IDENTITY_BASE", raising=False)
+    monkeypatch.setenv("DINKSTER_REMOTE_GATEWAY_BASE", "http://127.0.0.1:1")
+    monkeypatch.setenv("DINKSTER_ACCOUNT_MACHINE_CLIENT_ID", "registered")
+    monkeypatch.setattr(
+        remote_home.AccountSession, "authenticated_identity", lambda *_: ("session", "alice")
+    )
+    status = dict(
+        homeId="studio", selectionEpoch=1, state="ready", open=dict(root=str(root), engine="main")
+    )
+    for module in (remote_home, installed_home_runs):
+        monkeypatch.setattr(module, "running_status", lambda: ("http://127.0.0.1:1", status))
+
+    async def scenario():
+        with LibraryClient(tmp_path / "library") as library, hold_selection("studio", 1):
+            uid = cast(dict, library.call("projects.register", id="film")["project"])["uid"]
+            library.call("projects.register", id="private")
+            records = LibraryStore(library)
+            for project, media in (
+                ("private", WORKFLOW_MEDIA_TYPE),
+                ("film", "image/png"),
+                ("film", WORKFLOW_MEDIA_TYPE),
+            ):
+                saved = records.create(
+                    "local", "Opening", "blake3:" + "a" * 64, media, project=project
+                )
+            issuer = resolve_services().identity_base
+            runs = InstalledRuns(root, issuer, library)
+            revision = runs.enrollment.consent.set_enabled(True).revision
+            assert revision
+            await runs.enrollment.prepare(EnrollmentBody(issuer, "alice", "Studio", revision))
+            assert (
+                remote_home.main(
+                    ["allow-workflows", "--root", str(root), "--project", "film", "--uid", uid]
+                )
+                == 0
+            )
+            requests = asyncio.Queue()
+            replies = asyncio.Queue()
+            proof = {}
+
+            async def mailbox(relay, path, body=None, **kwargs):
+                if path == "/next":
+                    handle = relay.inventory(frozenset({root}), "grant")[0]["handle"]
+                    proof.clear()
+                    proof.update(
+                        subject="alice", grant="grant", handle=handle, **(await requests.get())
+                    )
+                    return dict(operation="op", **proof)
+                if path.endswith("/reply"):
+                    replies.put_nowait(body)
+                    return {}
+                return proof
+
+            monkeypatch.setattr(DevelopmentHomeRuns, "mailbox", mailbox)
+            app = web.Application()
+            app.cleanup_ctx.append(runs.lifetime)
+            async with TestServer(app), asyncio.timeout(10):
+                read = dict(read="/api/saved-workflows", project="film", expectedProjectUid=uid)
+                await requests.put(read)
+                assert await replies.get() == {
+                    "status": 200,
+                    "body": {
+                        "expectedProjectUid": uid,
+                        "workflows": [{"id": saved.id, "name": "Opening", "revision": 1}],
+                    },
+                }
+                for denied in (
+                    read | {"project": "private"},
+                    read | {"expectedProjectUid": "replaced"},
+                    {"compute": {}},
+                    {"jobId": "run"},
+                ):
+                    await requests.put(denied)
+                    assert (await replies.get())["status"] == 403
+
+    run_scenario(scenario())
+
+
 def test_compute_rechecks_local_consent_before_releasing_a_result(tmp_path, monkeypatch):
     import hashlib
 

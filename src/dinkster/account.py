@@ -525,10 +525,13 @@ class AccountSession:
         expected_session: str | None = None,
     ) -> dict[str, object]:
         """Use only the selected Home's read and guarded submission routes."""
-        from .development_home_runs import JOB_PATH, PROJECT_RUNS, relay_origin
+        from .development_home_runs import JOB_PATH, PROJECT_RUNS, SAVED_WORKFLOWS, relay_origin
 
-        relay_origin(self.services.identity_base)
-        discovering = path == "/api/environment" and document is None
+        owned = path in {"/supervisor/status", SAVED_WORKFLOWS} and document is None
+        relay_origin(
+            self.services.identity_base, owned=owned and bool(self.services.machine_client_id)
+        )
+        discovering = path in {"/api/environment", SAVED_WORKFLOWS} and document is None
         if discovering:
             if not project or not expected_project_uid:
                 raise AccountError("Choose the project again")
