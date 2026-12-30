@@ -2099,6 +2099,7 @@ async def handle_asset_video(
     """Browser playback and indexed pictures of a chosen video, without a run."""
     from dinkster_library.previews import ContentMismatch, completed_playback, file_video_rendition
     from dinkster_values.registry import InvalidRenditionRequest, RenditionUnavailable
+    from dinkster_video_runtime.inspection import InspectionBusy
     from dinkster_video_runtime.renditions import PREVIEW_SECONDS, normalize_frame
 
     digest, source = await _media_source(request, params.digest, query.scope)
@@ -2246,6 +2247,8 @@ async def handle_asset_video(
         return _json_error(400, str(error))
     except (AssetIntegrityError, ContentMismatch):
         return _json_error(409, "asset content no longer matches its digest")
+    except InspectionBusy:
+        return _json_error(503, "frame-inspection-busy", headers={"Retry-After": "1"})
     except (ImportError, OSError, ValueError, RenditionUnavailable):
         return _json_error(422, "video picture could not be decoded")
     # Shared work supplies pixels, not a grant. A reader may lose access
