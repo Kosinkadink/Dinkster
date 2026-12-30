@@ -5438,11 +5438,17 @@ environment.main()
         assert restored.read_text() == "VALUE = 41\n"
         assert damaged.read_text() == "VALUE = 999\n"
         assert not (current / "constraints.txt").exists()
-        assert Journal.read(sorted((root / "journal").glob("*.json"))[-1]).operation == "repair"
+        journals = sorted((root / "journal").glob("*.json"))
+        assert any(
+            entry.operation == "repair" and entry.stage == "complete" and entry.target == 4
+            for entry in map(Journal.read, journals)
+        )
+        if sys.platform == "linux" or os.name == "nt":
+            assert repaired["cleanupAttempt"]["collectedGenerations"] == [2]
+            assert not second.exists()
         base_module = next(base_python.rglob("antigravity.py"))
         original = base_module.read_bytes()
         base_module.write_bytes(b"corrupt retained base")
-        journals = sorted((root / "journal").glob("*.json"))
         try:
             code, corrupt_base = _run(root, "doctor", "--repair", "--yes")
             assert code == 1 and "intact local base input" in corrupt_base["error"]

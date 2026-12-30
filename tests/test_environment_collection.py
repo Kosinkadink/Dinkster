@@ -1007,6 +1007,7 @@ def test_cleanup_preview_and_status_are_read_only_and_explain_retention(
         "missing-history",
         "prepared-only",
         "missing-provenance",
+        "retried-activation",
         "duplicate-provenance",
         "failed-provenance",
         "changed-provenance",
@@ -1084,6 +1085,11 @@ def test_cleanup_preview_requires_published_sealed_software_and_completed_proven
             path.unlink()
     elif condition == "missing-provenance":
         first_journal.unlink()
+    elif condition == "retried-activation":
+        prepared = {**entries[0], "operation": "050"}
+        Journal("setup", None, 2, "rolled-back", history_entry=prepared).write(
+            tmp_path / "journal/050.json"
+        )
     elif condition == "duplicate-provenance":
         Journal("update", 1, 2, "complete", history_entry=entries[0]).write(
             tmp_path / "journal/400.json"
@@ -1136,6 +1142,7 @@ def test_cleanup_preview_requires_published_sealed_software_and_completed_proven
         assert rows[3]["reasons"] == ["current activation"]
         if condition in {
             "covered",
+            "retried-activation",
             "observer-changed",
             "packed-no-launch",
             "unsealed-pack-runtime",
