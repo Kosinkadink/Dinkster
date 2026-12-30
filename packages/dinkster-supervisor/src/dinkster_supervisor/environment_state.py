@@ -920,6 +920,47 @@ class Journal:
         write_document(path, value)
 
 
+def retryable_setup_root(root: Path) -> bool:
+    """Recognize a released writer before registration or after a first setup rollback."""
+    try:
+        with lock_file(root / ".lock", existing=True, timeout=0) as handle:
+            if handle.read(3) != b"\0" + _RELEASING:
+                return False
+            children = {path.name for path in root.iterdir()}
+            if children == {".lock"}:
+                return True
+            if children - {".lock", "journal", "builds"} or "journal" not in children:
+                return False
+            for name in children - {".lock"}:
+                directory = root / name
+                if directory.is_symlink() or directory.is_junction() or not directory.is_dir():
+                    return False
+            if "builds" in children and any((root / "builds").iterdir()):
+                return False
+            journals = list((root / "journal").iterdir())
+            for path in journals:
+                if (
+                    not re.fullmatch(r"[0-9]+\.json", path.name)
+                    or path.is_symlink()
+                    or not path.is_file()
+                    or path.stat().st_nlink != 1
+                ):
+                    return False
+                journal = Journal.read(path)
+                if (
+                    journal.operation != "setup"
+                    or journal.previous is not None
+                    or journal.stage != "rolled-back"
+                    or journal.setup_registration is None
+                    or journal.setup_registration["project"] is not None
+                    or journal.setup_registration["pointer"] is not None
+                ):
+                    return False
+            return bool(journals)
+    except (OSError, ValueError):
+        return False
+
+
 def store_cache_path(value: object) -> str:
     try:
         path = relative_path(value)

@@ -36,6 +36,7 @@ from .environment_state import (
     dinkster_home,
     library_engine,
     read_document,
+    retryable_setup_root,
     shared_library,
 )
 from .home_context import installation_context, resolve_installation_root
@@ -195,7 +196,13 @@ def setup_facts(
     if (
         root.is_symlink()
         or root.is_junction()
-        or (root.exists() and (not root.is_dir() or (not cancelled and any(root.iterdir()))))
+        or (root.exists() and not root.is_dir())
+        or (
+            root.is_dir()
+            and not cancelled
+            and any(root.iterdir())
+            and not retryable_setup_root(root)
+        )
     ):
         refusal = {"code": "invalid-root", "message": "Choose a new or empty installation folder."}
     facts: dict[str, object] = {
