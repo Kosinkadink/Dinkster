@@ -329,6 +329,7 @@ def _plan(args: argparse.Namespace) -> dict[str, object]:
 def _apply(args: argparse.Namespace, approved: dict[str, object]) -> int:
     from dinkster_registry import Lockfile
     from dinkster_store import pack_archive_path
+    from dinkster_supervisor.environment_generations import require_uv
     from dinkster_workers.pack_environment import fetch_wheel
     from dinkster_workers.pack_lock import PackLock
 
@@ -338,6 +339,7 @@ def _apply(args: argparse.Namespace, approved: dict[str, object]) -> int:
     for key in ("engineRelease", "baseId", "sources", "dependencyLocks", "inference", "frontend"):
         if observed.get(key) != approved.get(key):
             raise InstallError("setup inputs changed after planning; request a new plan")
+    require_uv()
     store = Path(cast("str", approved["store"]))
     sources = Lockfile.from_record_json(json.dumps(approved["sources"]))
     locks = {

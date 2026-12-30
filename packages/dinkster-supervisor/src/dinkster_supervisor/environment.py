@@ -60,6 +60,7 @@ from .environment_generations import (
     prepare_engine_interpreter,
     prepare_registry_inputs,
     project_operation,
+    require_uv,
     stage_pack_sources,
     verify_base_inputs,
 )
@@ -435,6 +436,13 @@ def _confirmed(args: argparse.Namespace, plan: list[str]) -> bool:
         )
     print("\n".join(plan), file=sys.stderr)
     return input("Apply this plan? [y/N] ").strip().lower() in {"y", "yes"}
+
+
+def _confirmed_build(args: argparse.Namespace, plan: list[str]) -> bool:
+    if not _confirmed(args, plan):
+        return False
+    require_uv()
+    return True
 
 
 def _recover_pending(root: Path, *, locked_store: Path | None = None) -> None:
@@ -1132,7 +1140,7 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
             catalog, reviewed_registry = select_update_inputs(
                 previous_root, catalog, reviewed_registry, result, store
             )
-    if not _confirmed(args, plan):
+    if not _confirmed_build(args, plan):
         return 0
 
     def preflight_workflow(engine: Path, catalog_lock: Path, artifacts: Path) -> None:
@@ -1717,7 +1725,7 @@ def _repair(args: argparse.Namespace, result: dict[str, object]) -> int:
         version=generation.engine_version,
         nextUpdateChannel=json.loads(settings)["channel"],
     )
-    if not _confirmed(args, plan):
+    if not _confirmed_build(args, plan):
         return 0
     with writer_lock(store), writer_lock(root):
         _recover_pending(root, locked_store=store)

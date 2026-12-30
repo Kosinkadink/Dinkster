@@ -69,6 +69,7 @@ def test_library_initialization_creates_default_mounts(tmp_path: Path) -> None:
         "decline",
         "nonterminal",
         "changed-lock",
+        "missing-uv",
     ],
 )
 def test_setup_plan_uses_target_defaults_and_bound_locks_without_acquiring_payloads(
@@ -242,6 +243,9 @@ def test_setup_plan_uses_target_defaults_and_bound_locks_without_acquiring_paylo
             "--registries",
             str(registry_file),
         ]
+        if mode == "missing-uv":
+            monkeypatch.setenv("PATH", str(tmp_path))
+            arguments[1] = "--yes"
         if mode in {"decline", "nonterminal", "changed-lock"}:
             arguments.remove("--plan")
             monkeypatch.setattr("sys.stdin.isatty", lambda: mode != "nonterminal")
@@ -260,7 +264,10 @@ def test_setup_plan_uses_target_defaults_and_bound_locks_without_acquiring_paylo
             arguments.append("--offline")
         code = cli_main(arguments)
         captured = capsys.readouterr()
-        if mode == "offline-metadata":
+        if mode == "missing-uv":
+            assert code == 1
+            assert "python -m pip install uv" in captured.err
+        elif mode == "offline-metadata":
             assert code == 1
             assert base["id"] in captured.err
             assert channel["engine"]["release"] in captured.err

@@ -42,6 +42,14 @@ from .environment_state import (
 from .limits import ENVIRONMENT_STREAM_CHUNK_BYTES
 
 
+def require_uv() -> None:
+    if shutil.which("uv") is None:
+        raise EnvironmentError(
+            "Building a runtime requires uv on PATH. For a pip installation, activate the "
+            "Dinkster environment and run 'python -m pip install uv', then retry."
+        )
+
+
 def verify_base_inputs(base: Path, expected: dict[str, str], *, operation: str) -> None:
     """Check retained interpreter payloads and internal aliases before rebuilding."""
     if not base.is_dir():

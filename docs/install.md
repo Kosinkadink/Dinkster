@@ -18,14 +18,20 @@ for platform artifacts and the unsigned Apple Silicon installation procedure.
 
 ## Install from pip
 
-Install `dinkster` into a Python 3.12 or newer environment, then select the
-published runtime variant for your machine:
+Use Python 3.12 or newer. Create a virtual environment with `python -m venv .venv`
+and activate it with `source .venv/bin/activate` on Linux or macOS, or
+`.\.venv\Scripts\Activate.ps1` in Windows PowerShell. Install `uv` alongside
+`dinkster` so setup and updates can find it on PATH. You do not need a Git
+checkout or Node.js. This example selects Stable on Linux x86-64:
 
 ```sh
-python -m pip install dinkster
-dinkster setup --variant linux-cpu --channel nightly
+python -m pip install dinkster uv
+dinkster setup --variant linux-cpu
 dinkster
 ```
+
+Reactivate the same environment in each new terminal. If `uv --version` fails,
+run `python -m pip install uv` in that environment before setup or update.
 
 For an existing engine, releases with `workflowVersion` in their bundled
 frontend manifest install the matching `dinkster-workflow` compiler with

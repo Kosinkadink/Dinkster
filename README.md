@@ -8,6 +8,24 @@ and optional remote workers. Model execution is supplied by the pinned
 optional ComfyUI checkout adds compatibility for node packs that have not been
 ported.
 
+## Install and start
+
+For a local browser editor, follow the [pip installation guide](docs/install.md#install-from-pip).
+Use an activated Python 3.12 or newer virtual environment. Install both
+`dinkster` and `uv` there. Setup uses `uv` to build the managed runtime.
+This example selects Stable on Linux x86-64 without a GPU:
+
+```sh
+python -m pip install dinkster uv
+dinkster setup --variant linux-cpu
+dinkster
+```
+
+Use `win-cpu` on Windows x64 or `mac-arm64` on Apple Silicon. Keep the
+environment active when running `dinkster update --plan` or `dinkster update`.
+
+## Run from source
+
 To run Dinkster from a source checkout, use the launcher. It installs the pinned
 frontend and creates a contributor development snapshot with a live engine:
 
@@ -55,7 +73,7 @@ the [pack authoring guide](docs/pack-authoring.md) and
   against published Dinkster packages.
 - Companion frontend: [Dinkster-Frontend](https://github.com/Kosinkadink/Dinkster-Frontend)
 
-Status: in progress. No stable package or Desktop release exists yet. See
+Status: pre-release. See
 [installation](docs/install.md) for prerequisites and platform limits. Model
 workflows and ComfyUI-compatibility workflows run through the same typed graph,
 server, and worker boundaries. The exact model, node, dtype, training, and
