@@ -1256,26 +1256,42 @@ def test_cancellation_reaches_the_worker(tmp_path: Path) -> None:
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("cleanup_fails", [False, True])
-@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize(
+    "dynamic,synchronous,cleanup_fails",
+    [
+        (False, False, False),
+        (False, False, True),
+        (True, False, False),
+        (True, False, True),
+        (False, True, False),
+    ],
+)
 def test_cancellation_waits_for_worker_cleanup(
-    tmp_path: Path, cleanup_fails: bool, dynamic: bool
+    tmp_path: Path, cleanup_fails: bool, dynamic: bool, synchronous: bool
 ) -> None:
     if cleanup_fails:
         (tmp_path / "fail").touch()
-    (tmp_path / "cleanup_nodes.py").write_text(
-        "import asyncio\n"
-        "from pathlib import Path\n"
-        "from dinkster_api.v1 import Node, NodeSchema, Input, Output, TypeExpr\n"
-        "class Cleanup(Node):\n"
-        "    @classmethod\n"
-        "    def define_schema(cls):\n"
-        "        return NodeSchema('iso.cleanup', body=(\n"
-        "            Input('root', TypeExpr.concrete('STRING')),\n"
-        "            Output('value', TypeExpr.concrete('STRING'))),\n"
-        f"            execution_context={dynamic!r})\n"
-        "    @classmethod\n"
-        "    async def execute(cls, root, execution_context=None):\n"
+    execute = (
+        "    def execute(cls, root, execution_context=None):\n"
+        "        root = Path(root)\n"
+        "        (root / 'exclusive').mkdir()\n"
+        "        if (root / 'retry').exists():\n"
+        "            (root / 'exclusive').rmdir()\n"
+        "            return {'value': 'retried'}\n"
+        "        (root / 'entered').touch()\n"
+        "        context = current_execution_context()\n"
+        "        while not context.cancelled():\n"
+        "            time.sleep(0.01)\n"
+        "        (root / 'cleaning').touch()\n"
+        "        while not (root / 'release').exists():\n"
+        "            time.sleep(0.01)\n"
+        "        (root / 'exclusive').rmdir()\n"
+        "        (root / 'cleaned').touch()\n"
+        "        if (root / 'fail').exists():\n"
+        "            raise RuntimeError('cleanup failed')\n"
+        "        return {'value': 'discarded'}\n"
+        if synchronous
+        else "    async def execute(cls, root, execution_context=None):\n"
         "        root = Path(root)\n"
         "        (root / 'entered').touch()\n"
         "        try:\n"
@@ -1287,7 +1303,20 @@ def test_cancellation_waits_for_worker_cleanup(
         "            (root / 'cleaned').touch()\n"
         "            if (root / 'fail').exists():\n"
         "                raise RuntimeError('cleanup failed')\n"
-        "NODES = (Cleanup,)\n"
+    )
+    (tmp_path / "cleanup_nodes.py").write_text(
+        "import asyncio, time\n"
+        "from pathlib import Path\n"
+        "from dinkster_api.v1 import Node, NodeSchema, Input, Output, TypeExpr\n"
+        "from dinkster_api.v1 import current_execution_context\n"
+        "class Cleanup(Node):\n"
+        "    @classmethod\n"
+        "    def define_schema(cls):\n"
+        "        return NodeSchema('iso.cleanup', body=(\n"
+        "            Input('root', TypeExpr.concrete('STRING')),\n"
+        "            Output('value', TypeExpr.concrete('STRING'))),\n"
+        f"            execution_context={dynamic!r})\n"
+        "    @classmethod\n" + execute + "NODES = (Cleanup,)\n"
         "def register_types(registry): pass\n",
         encoding="ascii",
     )
@@ -1317,6 +1346,8 @@ def test_cancellation_waits_for_worker_cleanup(
                 while not (tmp_path / "cleaning").exists():
                     await asyncio.sleep(0.01)
             returned_before_cleanup = task.done()
+            if synchronous:
+                assert (tmp_path / "exclusive").is_dir()
             (tmp_path / "release").touch()
             if cleanup_fails:
                 with pytest.raises(ExecutionError, match="cancellation is unconfirmed"):
@@ -1326,6 +1357,11 @@ def test_cancellation_waits_for_worker_cleanup(
                     await task
             assert not returned_before_cleanup
             assert (tmp_path / "cleaned").exists()
+            if synchronous:
+                assert not (tmp_path / "exclusive").exists()
+                (tmp_path / "retry").touch()
+                result = await engine.run(graph, ["s"])
+                assert result.outputs["s"]["value"].resolve() == "retried"
         finally:
             (tmp_path / "release").touch()
             await worker.close()

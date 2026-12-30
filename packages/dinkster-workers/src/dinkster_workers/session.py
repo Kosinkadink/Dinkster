@@ -1309,12 +1309,10 @@ class BoundarySession:
                 with contextlib.suppress(asyncio.CancelledError):
                     await asyncio.shield(wait)
             if not wait.result():
-                raise BoundaryError(
-                    "Worker cancellation is unconfirmed; remote work may still charge"
-                )
+                raise BoundaryError("Worker cancellation is unconfirmed; work may still be running")
         except (TimeoutError, WorkerDied) as exc:
             raise BoundaryError(
-                "Worker cancellation is unconfirmed; remote work may still charge"
+                "Worker cancellation is unconfirmed; work may still be running"
             ) from exc
         finally:
             self._cancel_pending.pop(key.invocation_id, None)
