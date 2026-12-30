@@ -1428,6 +1428,23 @@ class HomeLibrary:
                 await old.close()
 
 
+def _served_path(library: HomeLibrary, digest: str, served: dict[str, object]) -> Path:
+    held = library.root / "vault" / digest[7:9] / digest[7:]
+    if held.is_file():
+        return held
+    # The helper admits locations through byte grants and the producing
+    # project's current folders. A recorded virtual path alone grants nothing.
+    for location in cast("list[dict[str, str]]", served.get("locations", [])):
+        root = Path(location["root"])
+        try:
+            candidate = (root / location["relative"]).resolve(strict=True)
+            if candidate.is_file() and candidate.is_relative_to(root.resolve(strict=True)):
+                return candidate
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return held
+
+
 async def _available_assets(
     request: web.Request, scope: str | None, digests: list[str]
 ) -> set[str]:
@@ -1443,7 +1460,7 @@ async def _available_assets(
             if error.code == "missing":
                 continue
             raise
-        held = library.root / "vault" / digest[7:9] / digest[7:]
+        held = await asyncio.to_thread(_served_path, library, digest, served)
         if served["role"] == "output" and await asyncio.to_thread(file_available, held, digest):
             available.add(digest)
     return available
@@ -1466,7 +1483,7 @@ async def _served_bytes(
             raise ValueError("thumbnail size must be 128, 256 or 512")
     etag = f'"{digest}"' if role == "workflow" else thumbnail_etag(digest, size, preview=preview)
     headers = {"ETag": etag, "Cache-Control": "private, max-age=31536000, immutable"}
-    held = library.root / "vault" / digest[7:9] / digest[7:]
+    held = await asyncio.to_thread(_served_path, library, digest, served)
     try:
         if role == "workflow":
             data = await asyncio.to_thread(held.read_bytes)

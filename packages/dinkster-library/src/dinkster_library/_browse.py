@@ -324,13 +324,41 @@ def served_asset(records: Records, digest: str) -> dict[str, object]:
     connection = _asset_store(records)
     try:
         rows = connection.execute(
-            "SELECT project, media_type FROM asset_observations WHERE scope = 'local' "
+            "SELECT project, media_type, virtual_path FROM asset_observations "
+            "WHERE scope = 'local' "
             "AND digest = ? AND json_extract(origin, '$.kind') = 'produced' ORDER BY created",
             (digest,),
         ).fetchall()
     finally:
         connection.close()
-    for project, media_type in rows:
-        if _listed(records, project):
-            return {"role": "output", "mediaType": media_type}
+    listed = [row for row in rows if _listed(records, row[0])]
+    if listed:
+        from .media import grants
+
+        locations: list[dict[str, object]] = []
+        if grants(records, "grants.has", {"scope": "local", "digest": digest})["granted"]:
+            folders = object_value(
+                preference(records, "folders.grants.get", {})["folders"], "grants"
+            )
+            mounts = object_value(
+                object_value(folders["values"], "grants").get("mounts", {}), "mounts"
+            )
+            memberships = object_value(
+                preference(records, "folders.projects.get", {})["folders"], "project folders"
+            )
+            for project, _, virtual_path in listed:
+                parts = virtual_path.split("/", 2)
+                selected = project_mount_ids(
+                    object_value(memberships["values"], "project folders"), mounts, project
+                )
+                if len(parts) != 3 or parts[0] != "mounts" or parts[1] not in selected:
+                    continue
+                mount = mounts.get(parts[1])
+                if mount is None:
+                    continue
+                root = object_value(mount, "mount")["path"]
+                location = {"root": root, "relative": parts[2]}
+                if location not in locations:
+                    locations.append(location)
+        return {"role": "output", "mediaType": listed[0][1], "locations": locations}
     raise LibraryError("missing", "asset is not a listed project's workflow or output")

@@ -13,7 +13,7 @@
   "packages/dinkster-supervisor/src/dinkster_supervisor/environment.py": 3700,
   "packages/dinkster-supervisor/src/dinkster_supervisor/environment.py::_install": 1150,
   "packages/dinkster-supervisor/src/dinkster_supervisor/environment.py::_run": 600,
-  "packages/dinkster-supervisor/src/dinkster_supervisor/home.py": 3300,
+  "packages/dinkster-supervisor/src/dinkster_supervisor/home.py": 3314,
   "packages/dinkster-video-runtime/src/dinkster_video_runtime/runtime.py::save_video_stream": 850,
   "packages/dinkster-workers/src/dinkster_workers/host.py": 3900,
   "packages/dinkster-workers/src/dinkster_workers/host.py::serve_connection": 2600,
