@@ -3051,7 +3051,6 @@ class BoundarySession:
                         and closed_key is not None
                         and (
                             header.get("operation") == "partner"
-                            and header.get("partnerOperation") == "cancel"
                             and (
                                 not self._resumable
                                 or InvocationKey.from_header(header) == closed_key

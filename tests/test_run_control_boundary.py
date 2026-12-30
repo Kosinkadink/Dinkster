@@ -105,7 +105,9 @@ class PartnerPoller(Node):
 PACK_NODES = [*NODES, SourcePublisher, SignallingWaiter, PartnerReader, PartnerPoller]
 
 
-@pytest.mark.parametrize("withheld", [None, "poll", "cancel", "late-reply", "late-cancel"])
+@pytest.mark.parametrize(
+    "withheld", [None, "poll", "cancel", "late-reply", "late-cancel", "late-poll"]
+)
 def test_cancelled_partner_poll_reply_preserves_the_worker_connection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, withheld: str | None
 ) -> None:
@@ -147,6 +149,14 @@ def test_cancelled_partner_poll_reply_preserves_the_worker_connection(
 
         async def read(reader):
             frame = await read_frame(reader)
+            if (
+                withheld == "late-poll"
+                and frame is not None
+                and frame[0].get("invocationId") == first_id
+                and frame[0].get("partnerOperation") == "poll"
+            ):
+                first_poll.set()
+                await deliver_cancel.wait()
             if (
                 withheld == "late-cancel"
                 and frame is not None
@@ -210,11 +220,12 @@ def test_cancelled_partner_poll_reply_preserves_the_worker_connection(
                     Graph({"second": GraphNode("control.poller")}), ["second"], execution=runtime
                 )
             )
-            await asyncio.wait_for(second_poll.wait(), 5)
-            if withheld != "poll":
+            if withheld != "late-poll":
+                await asyncio.wait_for(second_poll.wait(), 5)
+            if withheld not in ("poll", "late-poll"):
                 release_first.set()
                 await asyncio.wait_for(first_reply.wait(), 5)
-            if withheld in ("late-reply", "late-cancel"):
+            if withheld in ("late-reply", "late-cancel", "late-poll"):
                 if withheld == "late-cancel":
                     await asyncio.wait_for(delayed_cancel.wait(), 5)
                 with pytest.raises(ExecutionError):
@@ -227,8 +238,10 @@ def test_cancelled_partner_poll_reply_preserves_the_worker_connection(
             release_second.set()
             result = await asyncio.wait_for(second, 5)
             assert result.outputs["second"]["value"].resolve() == -37
-            if withheld == "late-cancel":
+            if withheld in ("late-cancel", "late-poll"):
                 assert not cancelling.is_set()
+            if withheld == "late-poll":
+                assert not first_reply.is_set()
             if withheld is None:
                 await asyncio.wait_for(cancelling.wait(), 5)
                 release_cancel.set()

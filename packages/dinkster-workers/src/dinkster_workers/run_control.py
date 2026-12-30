@@ -146,10 +146,14 @@ class BoundaryRunContext:
         if type(request_id) is not str or header.get("invocationId") != self._invocation_id:
             return False
         future = self._pending.pop(request_id, None)
+        known_partner = request_id in self._partner_requests
+        if known_partner:
+            self._partner_requests.discard(request_id)
+            self._completed.add(request_id)
         if future is None:
-            return request_id in self._completed or request_id in self._partner_requests
+            return request_id in self._completed
         if future.done():
-            return request_id in self._partner_requests
+            return known_partner
         future.set_result((header, blobs))
         self._completed.add(request_id)
         return True
