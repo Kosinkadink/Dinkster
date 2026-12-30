@@ -2682,6 +2682,42 @@ def test_job_lifecycle_over_http() -> None:
     run_scenario(scenario())
 
 
+def test_cancelled_job_interrupts_only_live_nodes_in_status_and_events() -> None:
+    async def scenario() -> None:
+        reset_sleeper()
+        client = await make_client()
+        try:
+            graph = Graph(
+                nodes={
+                    "finished": GraphNode("test.echo", {"text": "finished peer"}),
+                    "active": GraphNode("test.sleeper", {"tag": Link("finished", "out")}),
+                }
+            )
+            response = await client.post("/api/jobs", json=submit_body(graph, ["active"]))
+            assert response.status == 202
+            job_ref = (await response.json())["jobRef"]
+            await asyncio.wait_for(Sleeper.entered.wait(), 5)
+            live = await (await client.get("/api/jobs/c1/j1")).json()
+            assert live["nodeStates"] == {"finished": "completed", "active": "running"}
+            assert (await client.delete("/api/jobs/c1/j1")).status == 200
+            async with asyncio.timeout(5):
+                while True:
+                    status = await (await client.get("/api/jobs/c1/j1")).json()
+                    if status["state"] == "cancelled":
+                        break
+                    await asyncio.sleep(0.01)
+            assert status["nodeStates"] == {"finished": "completed", "active": "interrupted"}
+            replay = await (await client.get(f"/api/jobs/by-ref/{job_ref}/events")).json()
+            terminal = [event for event in replay["events"] if event.get("state") == "cancelled"]
+            assert len(terminal) == 1
+            assert terminal[0]["nodeStates"] == status["nodeStates"]
+        finally:
+            Sleeper.gate.set()
+            await client.close()
+
+    run_scenario(scenario())
+
+
 def test_native_integer_results_remain_exact_over_http_and_events() -> None:
     class Integers(Node):
         @classmethod
