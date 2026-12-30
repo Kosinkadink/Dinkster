@@ -24,15 +24,8 @@ routes = Routes("catalog")
 template_routes = Routes("catalog")
 choice_routes = Routes("catalog", error_headers={"Cache-Control": "no-store"})
 estimate_routes = Routes("catalog", error_headers={"Cache-Control": "no-store"})
-standalone_folder_routes = Routes("standaloneFolders")
 LAZY_CHOICE_TIMEOUT_SECONDS = 4.0
 ESTIMATE_SERVICES_KEY: web.AppKey[tuple[str, str]] = web.AppKey("estimate_services")
-
-
-@standalone_folder_routes.get("/supervisor/folders/places", audience={"frontend"}, capability=None)
-async def places(_request: web.Request) -> web.Response:
-    # Only Home browses the host filesystem; standalone forms accept typed paths.
-    return web.json_response({"places": []})
 
 
 @dataclass(frozen=True)

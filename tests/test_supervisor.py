@@ -188,6 +188,7 @@ def test_move_health_restricts_public_and_internal_listeners(
                 assert (await supervisor.get(STATUS_PATH)).status == 200
                 assert (await supervisor.post("/supervisor/shutdown")).status == 403
                 if prepared:
+                    assert (await supervisor.get("/supervisor/folders/places")).status == 503
                     assert (await supervisor.post("/supervisor/engine/restart")).status == 503
                 response = await supervisor.post(
                     "/supervisor/shutdown",
@@ -417,6 +418,16 @@ def test_proxy_is_transparent_when_ready() -> None:
             resp = await client.get("/api/nodes")
             assert resp.status == 200
             assert await resp.json() == {"nodes": {"std.add": {}}, "packs": {}}
+
+            places = "/supervisor/folders/places"
+            resp = await client.get(places)
+            assert resp.status == 200
+            assert await resp.json() == {"places": []}
+            assert (await client.head(places)).status == 404
+            for method, path in (("POST", places), ("GET", "/supervisor/folders")):
+                resp = await client.request(method, path)
+                assert resp.status == 404
+                assert (await resp.json())["error"] == "unknown-supervisor-path"
 
             resp = await client.post(
                 "/api/echo?a=1&b=two",
