@@ -130,6 +130,10 @@ READ_EXCEPTIONS = {
         1,
         "The dynamic mode selects append or write for download output, never a reader",
     ),
+    (SUPERVISOR + "environment_process.py", "pip_supervisor", ".read_text"): (
+        1,
+        "The INSTALLER marker belongs to importlib distribution metadata, not managed storage",
+    ),
     (SUPERVISOR + "environment_space.py", "_windows_allocation", "CreateFileW:3"): (
         1,
         "Allocation measurement pins ancestors and excludes deletion with native reparse checks",
