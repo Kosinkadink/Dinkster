@@ -56,6 +56,7 @@
         "save": {
           "id": "save",
           "type": "dinkster.image.save_image",
+          "dynamic": { "format": { "selected": "png" } },
           "values": { "filename_prefix": "sd15" }
         }
       },
