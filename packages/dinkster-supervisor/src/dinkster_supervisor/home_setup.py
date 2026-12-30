@@ -29,7 +29,7 @@ from .environment_hardware import (
     hardware_selection,
 )
 from .environment_progress import PreparationCancelled
-from .environment_removal import removal_facts, remove_installation
+from .environment_removal import default_setup_root, removal_facts, remove_installation
 from .environment_state import (
     Journal,
     content_digest,
@@ -1144,7 +1144,9 @@ async def plan_setup(request: web.Request, query: SetupQuery) -> web.Response:
     try:
         jobs = request.app[SETUP_KEY]
         plan = await jobs.plan(
-            Path(query.root if query.root is not None else str(dinkster_home() / "project")),
+            Path(query.root)
+            if query.root is not None
+            else await asyncio.to_thread(default_setup_root),
             query.channel,
             query.variant,
             query.name,
