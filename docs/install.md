@@ -83,9 +83,10 @@ management as Desktop and leave models, outputs and workflows untouched.
 
 ### Upgrade the pip launcher
 
-`dinkster update --plan` reviews the managed installation. It does not check
-whether the running launcher matches the version installed by pip. Running
-`dinkster serve` again can reuse the old process.
+`dinkster serve` can reuse an old process after a pip upgrade. In text mode,
+`dinkster serve` and `dinkster update --plan` warn when they can confirm that
+the running supervisor and the installed pip package have different versions.
+Older launchers may not report a version, so restart even without a warning.
 
 Activate the original virtual environment and wait for jobs to finish. For an
 engine started with `dinkster serve`, run the following commands. If you used a

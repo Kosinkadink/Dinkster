@@ -30,12 +30,14 @@ from urllib.request import (
 
 from dinkster_shared_routes.pack_jobs import PackJobManager
 from dinkster_store.primitives import open_read, read_text
+from packaging.version import Version
 
 from .environment_listener import PublicListener, read_response_compression, read_runtime_offline
 from .environment_process import (
     bind_process_entry,
     cancel_pending_process,
     observe_legacy_process,
+    pip_supervisor,
     prepare_process,
     process_document,
     process_state,
@@ -67,6 +69,7 @@ __all__ = [
     "engine_status",
     "generation_runtime_lock",
     "generation_runtime_reason",
+    "pip_launcher_warning",
     "preserve_stopped_engine",
     "record_stopped_engine",
     "require_dedicated_start",
@@ -828,6 +831,53 @@ def engine_status(root: Path) -> tuple[dict[str, object], ...]:
     for path in sorted(paths):
         rows.append(_public_row(_inspect(_parse_record(path))))
     return tuple(rows)
+
+
+def pip_launcher_warning(root: Path, name: str) -> str | None:
+    """Only compare a live listener with the pip installation that started it."""
+    installed = pip_supervisor()
+    if not installed or not _ENGINE_NAME.fullmatch(name):
+        return None
+    try:
+        generation = read_current(root)
+        if generation is None:
+            return None
+        record = _load_record(root, name, generation)
+        if (
+            not record
+            or not record.get("environmentId")
+            or record["environmentId"] != read_environment_identity(root)
+        ):
+            return None
+        lifecycle = cast("Path", record["_processState"])
+        if not (lifecycle / "state.json").is_file():
+            return None
+        receipt = process_document(lifecycle)
+        launcher = receipt.get("pipSupervisor")
+        if (
+            receipt.get("state") != "running"
+            or receipt.get("instance") != record["instance"]
+            or receipt.get("pid") != record["pid"]
+            or not isinstance(launcher, dict)
+        ):
+            return None
+        running = cast("dict[str, object]", launcher)
+        version = running.get("version")
+        current = installed.get("version")
+        if (
+            isinstance(version, str)
+            and isinstance(current, str)
+            and running == installed | {"version": version}
+            and Version(version) != Version(current)
+            and _identity_matches(_inspect(record))
+        ):
+            return (
+                f"Engine {name} is using pip supervisor {Version(version)}, but {Version(current)} "
+                "is installed. When idle, stop and restart the launcher to use the new version."
+            )
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def engine_provenance(root: Path, name: str) -> dict[str, object] | None:

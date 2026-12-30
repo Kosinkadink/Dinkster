@@ -1114,6 +1114,35 @@ def test_public_launch_serves_the_active_generation_and_stops_it(
         assert json.loads(capsys.readouterr().out)["engines"][0]["state"] == "stopped"
 
 
+def test_serve_warns_only_for_a_verified_pip_launcher_mismatch(tmp_path: Path, monkeypatch, capsys):
+    from test_environment_cli import _runtime_project
+
+    root = tmp_path / "project"
+    root.mkdir()
+    _runtime_project(root)
+    installed = {"device": 1, "inode": 42, "version": "0.2.1"}
+    monkeypatch.setattr("dinkster_supervisor.environment_runtime.pip_supervisor", lambda: installed)
+    command = ["serve", "--root", str(root)]
+    try:
+        assert cli_main(command) == 0
+        capsys.readouterr()
+        path = next((root / "runtime/1/main.process").glob("*/state.json"))
+        receipt = json.loads(path.read_text())
+        receipt.pop("pipSupervisor", None)
+        old = installed | {"version": "0.2.0"}
+        for launcher in (None, installed, old | {"inode": 43}, old):
+            path.write_text(json.dumps(receipt | ({"pipSupervisor": launcher} if launcher else {})))
+            assert cli_main(command) == 0
+            warning = capsys.readouterr().err
+            assert ("0.2.0" in warning and "0.2.1" in warning) == (launcher == old)
+        assert cli_main([*command, "--json"]) == 0
+        output = capsys.readouterr()
+        assert "0.2.0" not in output.err
+        assert json.loads(output.out)["engines"][0]["state"] == "ready"
+    finally:
+        assert cli_main(["stop", "--root", str(root), "--engine-only"]) == 0
+
+
 def test_dinkster_opens_the_installation_behind_the_always_on_process(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
