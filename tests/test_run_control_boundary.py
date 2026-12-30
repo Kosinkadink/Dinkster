@@ -11,7 +11,7 @@ import pytest
 from dinkster_assets import AssetRef, AssetVault, digest_bytes
 from dinkster_assets.declared import produced_output_scratch
 from dinkster_caches import BudgetedDiskCAS, MemoryLRUCache
-from dinkster_engine import Engine
+from dinkster_engine import Engine, ExecutionError
 from dinkster_graph import Graph, GraphNode, Link
 from dinkster_memory import GovernorReservationService, MemoryGovernor, ReservationRequest
 from dinkster_protocol import Invocation
@@ -105,7 +105,10 @@ class PartnerPoller(Node):
 PACK_NODES = [*NODES, SourcePublisher, SignallingWaiter, PartnerReader, PartnerPoller]
 
 
-def test_cancelled_partner_poll_reply_preserves_the_worker_connection(tmp_path: Path) -> None:
+@pytest.mark.parametrize("withheld", [None, "poll", "cancel"])
+def test_cancelled_partner_poll_reply_preserves_the_worker_connection(
+    tmp_path: Path, withheld: str | None
+) -> None:
     async def scenario() -> None:
         manifest = tmp_path / "dinkster-pack.toml"
         manifest.write_text(
@@ -166,16 +169,23 @@ def test_cancelled_partner_poll_reply_preserves_the_worker_connection(tmp_path: 
                 )
             )
             await asyncio.wait_for(second_poll.wait(), 5)
-            release_first.set()
-            await asyncio.wait_for(first_reply.wait(), 5)
+            if withheld != "poll":
+                release_first.set()
+                await asyncio.wait_for(first_reply.wait(), 5)
             release_second.set()
             result = await asyncio.wait_for(second, 5)
             assert result.outputs["second"]["value"].resolve() == -37
-            await asyncio.wait_for(cancelling.wait(), 5)
-            release_cancel.set()
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(first, 5)
+            if withheld is None:
+                await asyncio.wait_for(cancelling.wait(), 5)
+                release_cancel.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(first, 5)
+            else:
+                with pytest.raises(ExecutionError, match="cancellation is unconfirmed"):
+                    await asyncio.wait_for(first, 10)
             assert worker.alive
+            await worker.close()
+            assert worker._proc is not None and worker._proc.returncode == 0
         finally:
             release_first.set()
             release_second.set()

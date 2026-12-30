@@ -3612,6 +3612,8 @@ async def serve_connection(
     finally:
         codec.clear_handles()
         pressure.close()
+        for context in run_contexts.values():
+            context.close()
         pending = (
             list(tasks.values())
             + list(shed_tasks)

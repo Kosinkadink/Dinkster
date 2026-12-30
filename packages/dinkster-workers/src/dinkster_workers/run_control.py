@@ -190,7 +190,9 @@ class BoundaryRunContext:
 
         try:
             if operation == "partner":
-                request = asyncio.create_task(exchange())
+                # This deadline belongs to the exchange, so caller cancellation
+                # cannot suppress it while an admitted request is being drained.
+                request = asyncio.create_task(asyncio.wait_for(exchange(), 30))
                 cancelled = False
                 while not request.done():
                     try:
