@@ -81,6 +81,28 @@ An approximate restore requires its displayed proposal approval; `--yes` alone
 does not approve substitutions. These operations use the same snapshot
 management as Desktop and leave models, outputs and workflows untouched.
 
+### Upgrade the pip launcher
+
+`dinkster update --plan` reviews the managed installation. It does not check
+whether the running launcher matches the version installed by pip. Running
+`dinkster serve` again can reuse the old process.
+
+Activate the original virtual environment and wait for jobs to finish. For an
+engine started with `dinkster serve`, run the following commands. If you used a
+custom `--root PATH`, pass it to both `dinkster` commands.
+
+```sh
+dinkster stop --engine-only --yes
+python -m pip install --upgrade dinkster
+python -m pip check
+dinkster serve --yes
+```
+
+If you launched with `dinkster`, use `dinkster stop --yes` instead to stop the
+always-on process and all its engines, then reopen with `dinkster` after the
+pip checks pass. Upgrade the full `dinkster` package because it pins its
+supervisor. These steps do not upgrade Desktop's native Home tools.
+
 ## Inspect a wheel release
 
 The `dinkster` wheel does not require torch or `dinkster-inference` by default.
