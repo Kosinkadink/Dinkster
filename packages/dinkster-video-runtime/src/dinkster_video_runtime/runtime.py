@@ -1967,7 +1967,11 @@ def _copy_segments(segments: list[_Segment], output: Any, tags: Mapping[str, str
 
 
 def _fit_audio(
-    frames: Iterator[tuple[Fraction, Any]], duration: Fraction | None, *, pad: bool
+    frames: Iterator[tuple[Fraction, Any]],
+    duration: Fraction | None,
+    *,
+    pad: bool,
+    empty_track: Mapping[str, Any] | None = None,
 ) -> Generator[tuple[Fraction, Any]]:
     """Clip audio to the video and optionally fill gaps with bounded silence frames."""
     import av
@@ -2009,6 +2013,11 @@ def _fit_audio(
         yield timestamp, frame
         end = timestamp + Fraction(count, frame.sample_rate)
         last = frame
+    # MediaSource requires the same tracks in every fragment, even when this
+    # entire window lies outside the source track's samples.
+    if last is None and empty_track is not None:
+        last = av.AudioFrame(format="fltp", layout=empty_track["layout"])
+        last.sample_rate = empty_track["sample_rate"]
     if pad and duration is not None and last is not None:
         yield from silence(duration, last)
 
@@ -2685,6 +2694,9 @@ def save_video_stream(
                         decoded_audio,
                         audio_duration,
                         pad=not trim_to_audio and not source_components,
+                        empty_track=cast(list[Any], probe["audio"])[index]
+                        if fragmented and "source" in value and complete_audio is None
+                        else None,
                     )
                 )
             )

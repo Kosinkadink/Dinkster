@@ -2565,6 +2565,23 @@ def test_fragmented_preview_can_restart_after_aac_priming_without_shifting_frame
     assert packets and packets == audio(render_preview(source))
 
 
+def test_fragmented_preview_keeps_source_tracks_across_a_silent_tail() -> None:
+    from dinkster_video_runtime.renditions import render_preview
+
+    data, _ = _vfr_audio_clip(tuple(range(0, 1000, 40)), duration_ms=400)
+    for source, tracks in ((data, 1), (_source(), 0)):
+        tail = edit_video(video_from_source(source), {"trim": {"start_time": 0.6, "duration": 0.4}})
+        fragment = render_preview(tail, emit=lambda _: None)
+        with av.open(io.BytesIO(fragment), mode="r") as preview:
+            assert len(preview.streams.audio) == tracks
+            if tracks:
+                samples = np.concatenate([f.to_ndarray() for f in preview.decode(audio=0)], axis=1)
+                assert samples.shape[0] == 1 and samples.shape[1] >= 19200
+                assert not np.any(samples)
+        with av.open(io.BytesIO(fragment), mode="r") as preview:
+            assert len(list(preview.decode(video=0))) == (10 if tracks else 4)
+
+
 @pytest.mark.parametrize("attached", [False, True])
 @pytest.mark.parametrize("audio_duration_ms", [390, 500])
 def test_temporal_video_edits_preserve_irregular_timing_and_trimmed_audio(
