@@ -1450,6 +1450,96 @@ def test_shared_inference_resolves_requirements_without_changing_parent(
         previous = managed
 
 
+def test_retained_inference_checks_source_wheels_against_selected_peers(tmp_path: Path) -> None:
+    from dinkster_registry import LockedPack, Lockfile, build_artifact
+
+    from dinkster.generation_packs import prepare_inference_process, stage_generation_packs
+
+    generation, previous = tmp_path / "target", tmp_path / "previous"
+    baseline = ("torch", "dinkster-inference", "dinkster-aimdo")
+    parent = _generation(
+        generation / "python",
+        [_wheel(tmp_path, name, "1.0", name.replace("-", "_"), "") for name in baseline],
+    )
+    if os.name != "nt":
+        (parent.parent / "python3").symlink_to(parent.name)
+    entries = []
+    artifacts = {}
+    for name in ("consumer", "provider", "isolated"):
+        source = tmp_path / name
+        source.mkdir()
+        (source / "dinkster-pack.toml").write_text(
+            f'[pack]\nname="{name}"\npublisher="dinkster"\nnamespaces=["{name}"]\n'
+            f'[pack.entry]\nnodes="{name}:NODES"\n'
+            + ("[pack.sandbox]\nwritable-mounts=true\n" if name == "provider" else "")
+        )
+        (source / f"{name}.py").write_text("NODES = []\n")
+        archive = tmp_path / f"{name}.zip"
+        identity = build_artifact(source, archive)
+        entries.append(LockedPack(name, "1.0", identity, "dinkster", (name,), "registry"))
+        artifacts[name] = archive
+        python = venv_python(generation / "packs" / name)
+        python.parent.mkdir(parents=True)
+        python.touch()
+        (previous / "packs" / name).mkdir(parents=True)
+    stage_generation_packs(generation, Lockfile.of(entries), artifacts)
+    (previous / "inference-process.json").write_text(
+        json.dumps(
+            {
+                "format": "dinkster.inference-process/2",
+                "members": ["consumer"],
+                "unsandboxedMembers": ["provider"],
+            }
+        )
+    )
+    shared = Path("inference/shared-inference/pack-lock.json")
+    (previous / shared).parent.mkdir(parents=True)
+    PackLock(
+        "shared-inference", "linux-cpu", ">=3.12", tuple(f"{n}==1.0" for n in baseline), (), ()
+    ).write(previous / shared)
+
+    def prepare(requirement: str, *, changed_pin: bool = True) -> None:
+        for name in ("consumer", "provider", "isolated"):
+            wheel = _wheel(
+                tmp_path,
+                name,
+                "1.0",
+                name,
+                "",
+                requires=(requirement,) if name == "consumer" else (),
+            )
+            packages = [LockedDistribution(name, "1.0", (wheel,))]
+            if name == "consumer" and changed_pin:
+                # Reproduce the differing publication and shared pins on restore.
+                packages.append(LockedDistribution("torch", "0.9", ()))
+            if name == "provider":
+                private = _wheel(tmp_path, "private", "1.0", "private", "")
+                packages.append(LockedDistribution("private", "1.0", (private,)))
+            lock = PackLock(name, "linux-cpu", ">=3.12", (), (), tuple(packages))
+            for root in (previous, generation):
+                lock.write(root / "packs" / name / "pack-lock.json")
+        prepare_inference_process(
+            generation,
+            source_generation=previous,
+            isolated_inference_packs=("isolated",),
+            wheel_store=tmp_path,
+            uv_cache=tmp_path / "cache",
+        )
+
+    for requirement, reason in (
+        ("missing", "missing==absent"),
+        ("private", "private==absent"),
+        ("isolated", "isolated==absent"),
+        ("provider>=2", "provider>=2"),
+    ):
+        with pytest.raises(ProvisionError, match=reason):
+            prepare(requirement)
+    with pytest.raises(ProvisionError, match="provider>=2"):
+        prepare("provider>=2", changed_pin=False)
+    prepare("provider>=1,<2")
+    assert (generation / shared).read_bytes() == (previous / shared).read_bytes()
+
+
 def test_public_inference_admission_records_members_and_node_refusals(tmp_path: Path) -> None:
     from dinkster_registry import LockedPack, Lockfile, build_artifact
     from dinkster_workers.doctor import prepare_catalog
