@@ -51,6 +51,8 @@ Public surface:
                                    colliding with (or leaking to) engine
                                    routes, and clients probing a newer
                                    supervisor API get a crisp local answer
+- POST /api/jobs                   wait for the starting engine's first
+                                   healthy probe, never its replacement
 - everything else                  proxied when ready, else 503 with
                                    {"error": "engine-not-ready",
                                     "state": ..., "status":
@@ -341,6 +343,7 @@ class EngineLink:
     the engine reports no in-flight composition."""
     reason: dict[str, str] | None = None
     update_lease: tuple[str, float] | None = None
+    startup: asyncio.Event | None = None
 
     def status_wire(self) -> dict[str, object]:
         wire: dict[str, object] = {"protocol": PROTOCOL_VERSION, "state": self.state}
@@ -496,15 +499,24 @@ class EngineProcess:
         environment.pop(MANAGER_PATH_ENV, None)
         if self.manager_path is not None:
             environment[MANAGER_PATH_ENV] = str(self.manager_path)
-        self._process = await asyncio.create_subprocess_exec(
-            *command,
-            env={
-                **environment,
-                # The engine admits these only when it actually serves a frontend.
-                "DINKSTER_FRONTEND_LISTENER_ORIGINS": json.dumps(self.frontend_listener_origins),
-                SUPERVISOR_KEY_ENV: self.machine_authority.public_key,
-            },
-        )
+        # The public listener is already live during a restart.
+        self.link.startup = asyncio.Event()
+        try:
+            self._process = await asyncio.create_subprocess_exec(
+                *command,
+                env={
+                    **environment,
+                    # The engine admits these only when it actually serves a frontend.
+                    "DINKSTER_FRONTEND_LISTENER_ORIGINS": json.dumps(
+                        self.frontend_listener_origins
+                    ),
+                    SUPERVISOR_KEY_ENV: self.machine_authority.public_key,
+                },
+            )
+        except BaseException:
+            self.link.startup.set()
+            self.link.startup = None
+            raise
         self.link.pid = self._process.pid
         self.link.instance = uuid4().hex
         self._watch_task = asyncio.create_task(self._watch(self._process))
@@ -594,6 +606,8 @@ class EngineProcess:
                     if self.link.state != "ready":
                         self.link.state = "ready"
                         self.link.detail = ""
+                        assert self.link.startup is not None
+                        self.link.startup.set()
                         log.info("engine ready at %s", self.link.base_url)
                     self.link.progress = progress
                     if progress is None:
@@ -605,6 +619,8 @@ class EngineProcess:
 
     def _mark_dead(self, exit_code: int, detail: str, reason: str) -> None:
         self.link.state = "failed"
+        assert self.link.startup is not None
+        self.link.startup.set()
         self.link.exit_code = exit_code
         self.link.detail = f"{detail} (exit code {exit_code})"
         self.link.reason = {"code": reason}
@@ -634,6 +650,9 @@ class EngineProcess:
 
     async def _close(self) -> None:
         self._closing = True
+        if self.link.startup is not None:
+            self.link.startup.set()
+            self.link.startup = None
         if self._watch_task is not None:
             self._watch_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -715,9 +734,8 @@ async def proxy_to_engine(request: web.Request, *, origin: str | None = None) ->
         else _proxy_to_engine(request, origin=origin)
     )
     if (
-        request.method in {"GET", "HEAD"}
-        and request.headers.get("Upgrade", "").lower() != "websocket"
-    ):
+        request.method in {"GET", "HEAD"} or (request.method, request.path) == ("POST", "/api/jobs")
+    ) and request.headers.get("Upgrade", "").lower() != "websocket":
         return await while_connected(request, operation)
     return await operation
 
@@ -831,6 +849,18 @@ async def _proxy_to_engine(
             return EndpointError(
                 403, "remote-install-held", "A local managed engine is required."
             ).response()
+    if (request.method, request.path) == ("POST", "/api/jobs") and link.state == "starting":
+        # Only a managed child has a startup signal. A restart retires it
+        # before closing the old listener, even if the new child reuses its port.
+        startup = link.startup
+        if startup is not None:
+            await startup.wait()
+            if (
+                startup is not link.startup
+                or request.transport is None
+                or request.transport.is_closing()
+            ):
+                return _not_ready(link)
     if link.state != "ready":
         return _not_ready(link)
     if request.method == "POST" and request.path == "/api/queue/update":

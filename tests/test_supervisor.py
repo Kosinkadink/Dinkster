@@ -1,8 +1,8 @@
 """dinkster-supervisor: the layer-0 process that owns the public port.
 
 The supervisor binds instantly and narrates engine startup at
-/supervisor/status; every other route 503s with a pointer until the
-engine is healthy, then proxies transparently (HTTP + WebSocket). The
+/supervisor/status; early job submissions wait for that engine while
+other proxy routes return 503 until it is healthy. The
 HTTP surface is tested against an in-process engine by driving the
 EngineLink directly; process management (spawn, health probe, exit
 detection) is tested with a real stub engine subprocess.
@@ -15,7 +15,7 @@ import socket
 import sys
 import textwrap
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import aiohttp
@@ -91,9 +91,7 @@ def make_engine_app() -> web.Application:
 
 
 def test_status_and_gating_before_ready() -> None:
-    """The status surface is up from the first request; everything else is
-    a 503 pointing at it - never a connection refusal, never a hang. The
-    restart route without a process manager is an explicit 409."""
+    """Without a managed child the proxy refuses immediately and status stays available."""
 
     async def scenario() -> None:
         link = EngineLink()
@@ -850,7 +848,14 @@ STUB_ENGINE = textwrap.dedent(
         pending.replace(args.bound_endpoint)
 
     async def health(request):
+        while (Path(__file__).parent / 'booting').exists():
+            await asyncio.sleep(0.01)
         return web.json_response({"ok": True})
+
+    async def submit(request):
+        with (Path(__file__).parent / 'jobs').open('ab') as jobs:
+            jobs.write(await request.read())
+        return web.Response(status=202)
 
     async def lifetime(app):
         main = asyncio.current_task()
@@ -876,6 +881,7 @@ STUB_ENGINE = textwrap.dedent(
 
     app = web.Application()
     app.router.add_get("/api/health", health)
+    app.router.add_post("/api/jobs", submit)
     if listener is not None:
         app.cleanup_ctx.append(lifetime)
     web.run_app(app, host=args.host if listener is None else None,
@@ -922,6 +928,87 @@ def test_engine_process_lifecycle(tmp_path: Path, bound_endpoint: bool) -> None:
         assert link.state == "stopped" and link.pid is None
         if bound_endpoint:
             assert (tmp_path / "closed").read_text().splitlines() == ["closed", "closed"]
+
+    run_scenario(scenario())
+
+
+def test_early_jobs_wait_only_for_their_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = tmp_path / "stub_engine.py"
+    script.write_text(STUB_ENGINE)
+    booting = tmp_path / "booting"
+    booting.touch()
+
+    async def scenario() -> None:
+        link = EngineLink()
+        engine = EngineProcess([sys.executable, str(script)], link, probe_interval=0.05)
+        app = create_supervisor_app(link)
+        arrived = asyncio.Event()
+
+        @web.middleware
+        async def observe(
+            request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+        ) -> web.StreamResponse:
+            if request.path == "/api/jobs":
+                arrived.set()
+            return await handler(request)
+
+        app.middlewares.append(observe)
+        await engine.start()
+        try:
+            async with TestClient(TestServer(app)) as client:
+
+                async def submit(body: bytes) -> asyncio.Task[aiohttp.ClientResponse]:
+                    arrived.clear()
+                    task = asyncio.create_task(client.post("/api/jobs", data=body))
+                    await arrived.wait()
+                    return task
+
+                retired = await submit(b"retired")
+                assert (await client.post("/api/other")).status == 503
+                assert (await (await client.get(STATUS_PATH)).json())["state"] == "starting"
+                assert not retired.done()
+                spawn = asyncio.create_subprocess_exec
+                spawning, release = asyncio.Event(), asyncio.Event()
+
+                async def gated_spawn(
+                    *args: str, env: dict[str, str]
+                ) -> asyncio.subprocess.Process:
+                    spawning.set()
+                    await release.wait()
+                    if booting.exists():
+                        raise OSError("spawn failed")
+                    return await spawn(*args, env=env)
+
+                monkeypatch.setattr(asyncio, "create_subprocess_exec", gated_spawn)
+                restart = asyncio.create_task(engine.restart())
+                await spawning.wait()
+                assert (await retired).status == 503
+                failed = await submit(b"failed")
+                release.set()
+                with pytest.raises(OSError, match="spawn failed"):
+                    await restart
+                assert (await (await failed).json())["state"] == "failed"
+
+                spawning.clear()
+                release.clear()
+                restart = asyncio.create_task(engine.restart())
+                await spawning.wait()
+                cancelled = await submit(b"cancelled")
+                cancelled.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await cancelled
+                pending = await submit(b"once")
+                booting.unlink()
+                release.set()
+                await restart
+                assert (await pending).status == 202
+                await engine.close()
+                assert (tmp_path / "jobs").read_bytes() == b"once"
+                assert (await client.post("/api/jobs")).status == 503
+        finally:
+            await engine.close()
 
     run_scenario(scenario())
 
@@ -1039,7 +1126,10 @@ def test_engine_process_startup_failure(tmp_path: Path) -> None:
         link = EngineLink()
         engine = EngineProcess([sys.executable, str(script)], link, probe_interval=0.05)
         await engine.start()
-        await wait_for(lambda: link.state == "failed")
+        async with TestClient(TestServer(create_supervisor_app(link))) as client:
+            refused = await client.post("/api/jobs")
+            assert refused.status == 503
+            assert (await refused.json())["state"] == "failed"
         assert link.exit_code == 3
         assert "exit code 3" in link.detail
         assert link.status_wire()["reason"] == {"code": "engine-exited-during-startup"}
