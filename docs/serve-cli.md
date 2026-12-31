@@ -290,7 +290,7 @@ Adds one ComfyUI startup argument to every compat worker. Use the equals
 form when the argument begins with `--`, and repeat the option for values:
 
 ```
---comfy-arg=--preview-method --comfy-arg=auto
+--comfy-arg=--async-offload --comfy-arg=2
 ```
 
 Explicit CLI occurrences replace the persisted array; they do not append
@@ -298,8 +298,10 @@ to it. A bare occurrence explicitly replaces a persisted array with the
 empty tuple and cannot be combined with argument values. The complete
 ordered array travels only through child argv. Dinkster
 rejects server-owned and memory/aimdo-owned flags listed in
-[settings-api.md](settings-api.md); every other argument is validated by
-the installed ComfyUI parser when the worker starts.
+[settings-api.md](settings-api.md). Native workers skip the legacy ComfyUI
+`--extra-model-paths-config` option and its paths. Configure model locations
+in Dinkster. The installed inference parser validates the remaining arguments
+when the worker starts.
 
 ### --legacy-pack
 
