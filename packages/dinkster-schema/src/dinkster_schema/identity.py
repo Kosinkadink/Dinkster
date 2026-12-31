@@ -165,10 +165,9 @@ def _identity_rule(source: str, schema: NodeSchema) -> ReplacementRule:
 
 def with_identity_replacement(schema: NodeSchema, source_type: str) -> NodeSchema:
     """Declare an identity replacement without changing the authored node id."""
-    declared = replace(
+    return replace(
         schema,
         display_name=schema.display_name or source_type,
         search_terms=tuple(dict.fromkeys((*schema.search_terms, source_type))),
-        replacements=(),
+        replacements=(_identity_rule(source_type, schema),),
     )
-    return replace(declared, replacements=(_identity_rule(source_type, declared),))
