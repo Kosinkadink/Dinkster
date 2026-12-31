@@ -1085,14 +1085,14 @@ def image_array_fingerprint(type_id: str) -> Callable[[object], str]:
 def _array_fingerprint(type_id: str, array: Any) -> str:
     from blake3 import blake3
 
+    threads = blake3.AUTO if array.nbytes >= MEBIBYTE else 1
     if array.flags.c_contiguous:
         # One pass over a large batch is faster with every core sharing it.
-        threads = blake3.AUTO if array.nbytes >= MEBIBYTE else 1
         pixels = memoryview(array).cast("B") if array.size else b""
         digest = blake3(pixels, max_threads=threads).digest()
     else:
         # Hash the same C-order bytes without allocating an entire strided video.
-        hasher = blake3()
+        hasher = blake3(max_threads=threads)
         np = _numpy()
         for block in np.nditer(
             array,
