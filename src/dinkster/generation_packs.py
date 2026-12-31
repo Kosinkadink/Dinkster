@@ -801,16 +801,20 @@ def prepare_inference_process(
                 for package in lock.packages
                 if package.name == lock.pack and package.wheels
             }
+            available = replace(
+                facts,
+                versions={**shared, **sources},
+                requirements={k: v for k, v in facts.requirements.items() if k not in sources},
+            )
             for lock in locks:
-                peers = {name: version for name, version in sources.items() if name != lock.pack}
                 plan_pack(
                     lock,
-                    replace(facts, versions={**shared, **peers}),
+                    available,
                     variant=variant,
                     own_environment_size=0,
                     wheel_store=wheel_store,
                     offline=offline,
-                    verify_dependencies=lock.pack in sources,
+                    overrides=(lock.pack,) if lock.pack in sources else (),
                 ).require_layering()
         else:
             for names in eligible:

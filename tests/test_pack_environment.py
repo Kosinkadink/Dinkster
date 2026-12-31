@@ -1450,17 +1450,27 @@ def test_shared_inference_resolves_requirements_without_changing_parent(
         previous = managed
 
 
-def test_retained_inference_checks_source_wheels_against_selected_peers(tmp_path: Path) -> None:
+@pytest.mark.parametrize("collision", [None, "parent", "shared"])
+def test_retained_inference_checks_source_wheels_against_selected_peers(
+    tmp_path: Path, collision: str | None
+) -> None:
     from dinkster_registry import LockedPack, Lockfile, build_artifact
 
     from dinkster.generation_packs import prepare_inference_process, stage_generation_packs
 
     generation, previous = tmp_path / "target", tmp_path / "previous"
     baseline = ("torch", "dinkster-inference", "dinkster-aimdo")
-    parent = _generation(
-        generation / "python",
-        [_wheel(tmp_path, name, "1.0", name.replace("-", "_"), "") for name in baseline],
-    )
+    wheels = [_wheel(tmp_path, name, "1.0", name.replace("-", "_"), "") for name in baseline]
+    shadowed = []
+    if collision:
+        # Neither installed copy declares the source consumer's requirements.
+        for name in ("consumer", "provider"):
+            wheel = _wheel(tmp_path, name, "2.0", name, "")
+            if collision == "parent":
+                wheels.append(wheel)
+            else:
+                shadowed.append(LockedDistribution(name, "2.0", (wheel,)))
+    parent = _generation(generation / "python", wheels)
     if os.name != "nt":
         (parent.parent / "python3").symlink_to(parent.name)
     entries = []
@@ -1495,7 +1505,12 @@ def test_retained_inference_checks_source_wheels_against_selected_peers(tmp_path
     shared = Path("inference/shared-inference/pack-lock.json")
     (previous / shared).parent.mkdir(parents=True)
     PackLock(
-        "shared-inference", "linux-cpu", ">=3.12", tuple(f"{n}==1.0" for n in baseline), (), ()
+        "shared-inference",
+        "linux-cpu",
+        ">=3.12",
+        tuple(f"{n}==1.0" for n in baseline),
+        (),
+        tuple(shadowed),
     ).write(previous / shared)
 
     def prepare(requirement: str, *, changed_pin: bool = True) -> None:
