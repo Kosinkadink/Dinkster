@@ -15,7 +15,7 @@ python scripts/develop.py run -- python -m pytest -q -n0 tests/test_compose.py t
 
 To serve the pack explicitly and try its starter templates, follow
 [the CPU-only feature guide](../../docs/dev-node-features.md).
-See [contributor setup](../../README.md) and [testing](../../docs/testing.md).
+See [contributor setup](../../docs/install.md#develop-from-source) and [testing](../../docs/testing.md).
 
 ## Reference
 

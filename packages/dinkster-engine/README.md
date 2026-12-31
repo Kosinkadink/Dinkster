@@ -11,7 +11,7 @@ python scripts/develop.py setup --yes
 python scripts/develop.py run -- python -m pytest -q -n0 tests/test_engine.py tests/test_parallel.py tests/test_reporting.py
 ```
 
-See [contributor setup](../../README.md) and [testing](../../docs/testing.md).
+See [contributor setup](../../docs/install.md#develop-from-source) and [testing](../../docs/testing.md).
 For testing an independently installed pack, use [the pack testing guide](../../docs/pack-testing.md).
 
 ## Reference

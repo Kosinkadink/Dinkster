@@ -11,7 +11,7 @@ python scripts/develop.py setup --yes
 python scripts/develop.py run -- python -m pytest -q -n0 tests/test_graph.py tests/test_graph_wire.py tests/test_regions.py
 ```
 
-See [contributor setup](../../README.md) for prerequisites and
+See [contributor setup](../../docs/install.md#develop-from-source) for prerequisites and
 [testing](../../docs/testing.md) for validation commands.
 
 ## Reference
