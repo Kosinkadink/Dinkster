@@ -14,8 +14,9 @@ import dinkster_registry_plan
 from packaging.utils import parse_wheel_filename
 from packaging.version import InvalidVersion, Version
 
-from .environment_artifacts import EnvironmentCatalog, runtime_inputs
+from .environment_artifacts import EnvironmentCatalog, engine_package_versions, runtime_inputs
 from .environment_frontend import select_compiler, select_frontend
+from .environment_generations import validate_sampling
 from .environment_history import is_software_metadata
 from .environment_state import (
     EnvironmentError,
@@ -111,6 +112,11 @@ def review_registry(
         or {name.partition("~")[0] for name in locks} != registry
     ):
         raise EnvironmentError("Incomplete registry update review")
+    if "dinkster-sampling" in registry:
+        versions = engine_package_versions(catalog.engine, str(base["variant"]), base)
+        validate_sampling(
+            cast("dict[str, object]", plan["sources"]), versions.get("dinkster-inference")
+        )
     if selections is not None:
         for row in cast(
             "list[dict[str, object]]", cast("dict[str, object]", plan["sources"])["packs"]

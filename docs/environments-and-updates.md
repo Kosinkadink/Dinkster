@@ -293,9 +293,11 @@ The engine release and wheel do not supply official pack archives or dependency
 locks. The target engine interpreter resolves the committed default ids and
 minimum versions against the registry, selecting the newest version compatible
 with that engine. It downloads verified BLAKE3-addressed archives and the locks
-published for those exact archives and the selected base. A fresh installation
-reports unavailable defaults and can start with zero packs when the registry is
-offline. Updates re-resolve the installed official selection and refuse an
+published for those exact archives and the selected base. Standard setup requires
+Models, Conditioning, Latent, Sampling and Image for the SD1.5 quickstart. If one
+is unavailable, check the registry connection and retry setup. Other unavailable
+defaults are reported without blocking setup. Explicit catalog locks can omit
+quickstart packs. Updates re-resolve the installed official selection and refuse an
 unavailable compatible replacement before changing the active snapshot.
 
 Explicit paired `--catalog-lock`/`--artifacts` inputs select sources directly;
