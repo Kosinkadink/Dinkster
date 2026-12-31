@@ -540,6 +540,10 @@ def _start_engine(
     bound_endpoint = isinstance(capabilities, list) and "bound-endpoint/1" in capabilities
     from dinkster_store import library_lock
 
+    state_root = root.resolve() / "engine-state" / name
+    if move_health and activation_journal is not None:
+        # A probe must never publish its temporary partition as the engine's next state.
+        state_root = lifecycle / "engine-state"
     command = [
         sys.executable,
         "-B",
@@ -572,7 +576,7 @@ def _start_engine(
         *(
             [
                 "--engine-state",
-                str(root.resolve() / "engine-state" / name),
+                str(state_root),
                 str(generation),
                 _state_readers(root, generation),
                 "--",
