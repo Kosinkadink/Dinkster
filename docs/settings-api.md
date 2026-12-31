@@ -93,9 +93,8 @@ with the current effective policy, but does not alter an already running
 worker. `worker-comfy-args` follows the same reload seam: values persist
 immediately, and a replacement compat worker receives the complete array
 in order through explicit child argv. Values never travel through inherited
-environment variables. Native workers skip `--extra-model-paths-config` and
-its paths before inference parsing. Only model locations and mount grants
-control native model discovery.
+environment variables. Use model locations and mount grants for native model
+discovery. Unsupported arguments prevent worker startup.
 
 `dtype-policy` selects diffusion, text-encoder, and VAE compute dtypes
 independently. Auto preserves each native family's safe default. Explicit

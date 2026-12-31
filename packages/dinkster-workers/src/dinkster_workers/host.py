@@ -355,17 +355,6 @@ def configure_comfy_args(arguments: Sequence[str]) -> None:
         if exc.name != "dinkster_inference":
             raise
         return  # Non-inference packs need no inference installation.
-    # Desktop stored this ComfyUI application option alongside device flags.
-    # Only the engine's model mounts grant native workers filesystem access.
-    legacy = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    legacy.add_argument("--extra-model-paths-config", action="append", nargs="+")
-    mapping, remaining = legacy.parse_known_args(arguments)
-    if mapping.extra_model_paths_config:
-        log.warning(
-            "Native workers use Dinkster model locations instead of --extra-model-paths-config. "
-            "Add any missing folders in model settings."
-        )
-        sys.argv[1:] = remaining
     options.enable_args_parsing()
 
 

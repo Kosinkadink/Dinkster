@@ -93,6 +93,11 @@ Select the official `dinkster-models`, `dinkster-conditioning`,
 [development setup](install.md#development-packs-from-local-folders) before
 opening this workflow. The launcher alone selects no packs.
 
+If you already have the checkpoint, open **Storage > Add > Add a model folder**
+before running. Add your existing models root with downloads off for read-only
+access. See [model folders](install.md#model-folders) for operator permissions,
+project visibility and download settings.
+
 Save [the SD 1.5 quickstart workflow](quickstart-sd15.json), open it in the
 editor, and select **Run**. If the exact checkpoint is already in a configured
 model folder, Dinkster uses it. Otherwise the missing-assets dialog asks for
@@ -107,9 +112,6 @@ library. The provider filename is preserved. After verification, submission
 retries automatically. The existing consent view remains busy until acquisition
 and retry finish; it does not show byte progress. **Dismiss** closes that view,
 not the active operation.
-
-To use existing ComfyUI model folders or change the shared download location,
-see [model folders](install.md#model-folders).
 
 The run scripts select the execution interpreter automatically, including
 during pack-catalog preparation. No ComfyUI checkout or server is required.
@@ -126,9 +128,9 @@ To build the same graph manually on the empty canvas:
 4. Decode the sampled latent with `VAE Decode` and connect it to `Save Image`.
 5. Select **Run** and wait for the image preview and saved output.
 
-In `Load Checkpoint`, use **Browse** to select the mounted checkpoint. If no
-models are available, check the `models` path in `mounts.toml` and restart
-Dinkster so it can scan the folder.
+In `Load Checkpoint`, use **Browse** to select the checkpoint. If it is missing,
+check that **Storage** recognizes the checkpoint folder and that the project
+has it enabled. Restart the engine if prompted.
 
 This is the default SD 1.5 graph: checkpoint loader, two text encoders, empty
 latent image, sampler, VAE decoder, and image saver. No ComfyUI checkout or

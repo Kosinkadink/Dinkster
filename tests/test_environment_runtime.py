@@ -244,9 +244,7 @@ def test_managed_settings_permission_persists_with_installation(
     project = tmp_path / "environment.json"
     settings = {} if grant is None else {"allowSettingsChanges": grant}
     project.write_text(json.dumps(settings))
-    mapping = tmp_path / "extra_model_paths.yaml"
-    mapping.write_text("desktop:\n  checkpoints: /models/checkpoints\n")
-    arguments = ["--extra-model-paths-config", str(mapping)]
+    arguments = ["--async-offload", "2"]
     identity = "e" * 32
     (tmp_path / "environment-id").write_text(identity + "\n")
     with LibraryClient(tmp_path / "dinkster-library") as helper:
