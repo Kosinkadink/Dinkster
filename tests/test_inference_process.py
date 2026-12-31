@@ -49,12 +49,6 @@ from dinkster_values import TypeRegistry, register_core_types
 from dinkster_workers import GroupIsolatedWorker, RemoteWorker
 from dinkster_workers.service import READY_LINE_PREFIX
 entry, forwarded, directory = sys.argv[1], json.loads(sys.argv[2]), Path(sys.argv[3])
-arguments = forwarded.copy()
-if forwarded:
-    mapping = directory / 'model paths.yaml'
-    mapping.write_text('desktop:\\n  checkpoints: checkpoints/\\n')
-    arguments[1:1] = ['--extra-model-paths-config', str(mapping),
-                      '--extra-model-paths-config=' + str(mapping)]
 names = ('bf16_unet', 'use_ck_attention', 'disable_xformers', 'disable_comfy_compiler',
          'disable_cuda_graphs', 'deterministic', 'force_non_blocking')
 manifest = directory / 'dinkster-pack.toml'
@@ -91,14 +85,14 @@ async def run():
     try:
         if entry == 'host':
             group = GroupIsolatedWorker('shared', (manifest,), registry, aimdo_arm='off',
-                reserve_vram=536870912, comfy_args=tuple(arguments),
+                reserve_vram=536870912, comfy_args=tuple(forwarded),
                 extra_env={'PYTHONPATH': os.environ.get('PYTHONPATH', '')})
             await group.start()
             worker = group.members['policy']
         else:
             service = await asyncio.create_subprocess_exec(sys.executable, '-m',
                 'dinkster_workers.service', '--listen', '127.0.0.1:0', '--manifest', str(manifest),
-                '--comfy-args-json', json.dumps(arguments), stdout=asyncio.subprocess.PIPE,
+                '--comfy-args-json', json.dumps(forwarded), stdout=asyncio.subprocess.PIPE,
                 env=dict(os.environ, DINKSTER_REMOTE_TOKEN='local-test-token'))
             line = (await asyncio.wait_for(service.stdout.readline(), 30)).decode()
             assert line.startswith(READY_LINE_PREFIX), line

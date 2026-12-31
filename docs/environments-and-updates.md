@@ -262,11 +262,11 @@ an engine setting or a loose managed-start argument. Leave it off for remote
 or shared engines unless their clients should have that authority. Changing
 the grant requires stopping the engine before starting it again.
 
-Native workers discover models through Dinkster model locations. If an older
-installation saved `--extra-model-paths-config` in `worker-comfy-args`, the
-setting survives updates. Native workers skip this ComfyUI application option
-and log a warning. The YAML file does not grant folder access. Add missing
-model folders in model settings and restart the engine.
+Native workers discover models through Dinkster model locations. Register any
+missing folders in Storage. If an older installation saved the ComfyUI option
+`--extra-model-paths-config` in `worker-comfy-args`, remove that option and its
+paths, keep the other arguments and restart the engine. Native inference
+rejects unsupported options at startup.
 
 The wheel store is shared: every environment on a volume records the same
 `<data>` directory in its `store` file, so a second environment costs no second

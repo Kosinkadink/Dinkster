@@ -298,10 +298,9 @@ to it. A bare occurrence explicitly replaces a persisted array with the
 empty tuple and cannot be combined with argument values. The complete
 ordered array travels only through child argv. Dinkster
 rejects server-owned and memory/aimdo-owned flags listed in
-[settings-api.md](settings-api.md). Native workers skip the legacy ComfyUI
-`--extra-model-paths-config` option and its paths. Configure model locations
-in Dinkster. The installed inference parser validates the remaining arguments
-when the worker starts.
+[settings-api.md](settings-api.md). The installed inference parser validates
+all forwarded arguments when the worker starts. Configure model locations
+in Dinkster rather than forwarding ComfyUI application options.
 
 ### --legacy-pack
 
