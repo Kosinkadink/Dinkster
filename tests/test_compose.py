@@ -2051,7 +2051,9 @@ def test_sibling_execution_ownership_and_reload(tmp_path: Path, hosting: str) ->
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("hosting", ["isolated", "group", "warming_group"])
+@pytest.mark.parametrize(
+    "hosting", ["isolated", "group", "warming_group", "initial_group", "initial_isolated"]
+)
 def test_killed_catalog_worker_starts_again_for_the_next_run(
     tmp_path: Path, hosting: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2071,7 +2073,10 @@ def test_killed_catalog_worker_starts_again_for_the_next_run(
         "        return NodeSchema(node_type='respawn.main',\n"
         "            body=(Input('run', INT), Output('pid', INT)))\n"
         "    @classmethod\n"
-        "    def execute(cls, run): return cls.outputs(pid=os.getpid())\n"
+        "    def execute(cls, run):\n"
+        "        with open(os.environ['RESPAWN_EXECUTIONS'], 'a') as log:\n"
+        "            log.write(f'{cls.__name__}:{run}\\n')\n"
+        "        return cls.outputs(pid=os.getpid())\n"
         "class Plain(Main):\n"
         "    @classmethod\n"
         "    def define_schema(cls):\n"
@@ -2088,10 +2093,15 @@ def test_killed_catalog_worker_starts_again_for_the_next_run(
         f'[[pack.parts]]\nname="plain"\n[pack.parts.entry]\nnodes="{module}:PLAIN"\n',
         encoding="ascii",
     )
-    environment = {"PYTHONPATH": str(pack), "RESPAWN_BROKEN": str(broken)}
+    executions = tmp_path / "executions"
+    environment = {
+        "PYTHONPATH": str(pack),
+        "RESPAWN_BROKEN": str(broken),
+        "RESPAWN_EXECUTIONS": str(executions),
+    }
     for part in (None, "plain"):
         assert prepare_catalog(manifest, part=part, environment=environment).ok
-    grouped = hosting != "isolated"
+    grouped = hosting not in ("isolated", "initial_isolated")
     specs = tuple(
         PackSpec(
             manifest,
@@ -2133,6 +2143,23 @@ def test_killed_catalog_worker_starts_again_for_the_next_run(
                 async with asyncio.timeout(10):
                     while dead.alive:
                         await asyncio.sleep(0.01)
+
+            if hosting.startswith("initial_"):
+                broken.touch()
+                if grouped:
+                    await composer.prewarm_worker_groups()
+                else:
+                    with pytest.raises(RuntimeError, match="failed to start"):
+                        await composer._records["respawn"].worker.ensure_started()
+                with pytest.raises(
+                    ExecutionError,
+                    match="failed to start: exited with code 1",
+                ):
+                    await engine.run(
+                        Graph(nodes={"plain": GraphNode("respawn.plain", {"run": 0})}),
+                        ["plain"],
+                    )
+                broken.unlink()
 
             if hosting == "warming_group":
                 owner = composer._group_owners["respawn"]
@@ -2191,8 +2218,18 @@ def test_killed_catalog_worker_starts_again_for_the_next_run(
             recovered_main, recovered_plain = await run(4)
             assert recovered_main not in (main_pid, restarted_main)
             assert recovered_plain == (recovered_main if grouped else plain_pid)
+            expected = [f"{name}:{number}" for name in ("Main", "Plain") for number in (1, 2, 4)]
+            if hosting == "warming_group":
+                expected.append("Plain:0")
+            observed = executions.read_text().splitlines()
+            # The independent live worker may finish before the failed run is cancelled.
+            if not grouped and "Plain:3" in observed:
+                expected.append("Plain:3")
+            assert sorted(observed) == sorted(expected)
         finally:
             await composer.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            await composer._records["respawn"].worker.ensure_started()
 
     run_scenario(scenario())
 

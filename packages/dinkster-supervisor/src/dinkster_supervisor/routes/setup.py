@@ -32,8 +32,12 @@ class SetupQuery:
     channel: str = "stable"
     variant: str | None = None
     name: str | None = None
+    stage: str = "plan"
+    preview: str | None = None
 
     def __post_init__(self) -> None:
+        if self.stage not in {"location", "build", "plan"}:
+            raise ValueError("Unknown setup stage.")
         if self.channel not in {"stable", "nightly"}:
             raise ValueError("Choose the stable or nightly channel.")
 

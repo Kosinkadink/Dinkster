@@ -92,11 +92,7 @@ class LazyWorker:
 
     @property
     def cold(self) -> bool:
-        return (
-            not self._closed
-            and self._worker is None
-            and (self._activation is None or not self._activation.done())
-        )
+        return not self._closed and self._worker is None
 
     @property
     def alive(self) -> bool:
@@ -190,9 +186,9 @@ class LazyWorker:
             raise RuntimeError(f"pack {self.pack!r} is closed")
         if self._worker is not None and not self.died:
             return self._worker
-        # A failed first start stays failed. A worker that died after adoption
-        # gets one replacement attempt per call; concurrent callers share it.
-        if self._activation is None or (self.died and self._activation.done()):
+        # Failed starts and dead workers get one attempt per call; concurrent
+        # callers share the pending activation rather than replaying execution.
+        if self._activation is None or self._activation.done():
             self._activation = asyncio.create_task(self._activate())
         return await asyncio.shield(self._activation)
 

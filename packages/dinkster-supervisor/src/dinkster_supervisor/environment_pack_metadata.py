@@ -7,6 +7,7 @@ import json
 import os
 import re
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import cast
 from urllib.parse import urlparse
@@ -157,7 +158,9 @@ def default_pack_bound(
             raise ValueError("conflicting wheel sizes")
         wheels[key] = size
 
-    for pack, minimum in sorted(defaults.items()):
+    def resolve(pack: str) -> tuple[list[object], list[tuple[object, str, str]]]:
+        minimum = defaults[pack]
+        payloads: list[tuple[object, str, str]] = []
         if re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", pack) is None:
             raise ValueError("invalid default pack name")
         document = parse_metadata(read_metadata(REGISTRY, f"static/packs/{pack}/index.json"))
@@ -291,10 +294,15 @@ def default_pack_bound(
                 selected.append(lock)
                 bound.append(digest)
             else:
-                wheel(
-                    {**outer_wheel, "url": REGISTRY + "/static/" + cast("str", outer_wheel["url"])},
-                    pack,
-                    cast("str", row["version"]),
+                payloads.append(
+                    (
+                        {
+                            **outer_wheel,
+                            "url": REGISTRY + "/static/" + cast("str", outer_wheel["url"]),
+                        },
+                        pack,
+                        cast("str", row["version"]),
+                    )
                 )
                 for lock in selected:
                     distributions = lock.get("packages")
@@ -320,11 +328,17 @@ def default_pack_bound(
                         if not isinstance(locked_wheels, list):
                             raise ValueError("invalid locked wheels")
                         for value in cast("list[object]", locked_wheels):
-                            wheel(value, name, version)
-                identities.append([pack, row["version"], outer, bound])
-                break
-        else:
-            raise ValueError(f"no compatible default pack metadata for {pack}")
+                            payloads.append((value, name, version))
+                return [pack, row["version"], outer, bound], payloads
+        raise ValueError(f"no compatible default pack metadata for {pack}")
+
+    # Resolve independent packs concurrently, but deduplicate wheels and hash
+    # identities in pack order regardless of which registry request finished first.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for identity_row, payloads in pool.map(resolve, sorted(defaults)):
+            identities.append(identity_row)
+            for payload in payloads:
+                wheel(*payload)
 
     missing = 0
     for (digest, filename), size in wheels.items():

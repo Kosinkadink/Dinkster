@@ -8,6 +8,7 @@ import json
 import re
 import shutil
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from html.parser import HTMLParser
@@ -419,6 +420,7 @@ def discover(
     *,
     store: Path | None = None,
     offline: bool = False,
+    allow_cached_channel: bool = True,
 ) -> EnvironmentCatalog:
     """Read channel and exact manifests without creating project or store files."""
     if channel_name not in {"stable", "nightly"}:
@@ -435,7 +437,7 @@ def discover(
             break
         except (OSError, ValueError, HTTPException):
             continue
-    if channel is None and store is not None:
+    if channel is None and store is not None and allow_cached_channel:
         cached = _channel_cache(store, mirrors, channel_name)
         try:
             envelope = read_metadata(str(cached.parent), cached.name)
@@ -468,19 +470,30 @@ def discover(
         select_frontend(engine, document)
     bases: dict[str, dict[str, object]] = {}
     sources: dict[str, tuple[str, ...]] = {}
-    for variant, locations in channel.base_locations:
-        try:
-            base, roots, _ = discover_manifest(
-                locations, mirrors, channel.base_for(variant), variant, store=store, offline=offline
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        manifests = {
+            variant: pool.submit(
+                discover_manifest,
+                locations,
+                mirrors,
+                channel.base_for(variant),
+                variant,
+                store=store,
+                offline=offline,
             )
-        except EnvironmentError as exc:
-            if not offline:
-                raise
-            errors.append(f"base {variant} {channel.base_for(variant)}: {exc}")
-            continue
-        if engine is not None and not supports_base_protocol(engine, base):
-            raise EnvironmentError("base and engine workerProtocol mismatch")
-        bases[variant], sources[variant] = base, roots
+            for variant, locations in channel.base_locations
+        }
+        for variant, manifest in manifests.items():
+            try:
+                base, roots, _ = manifest.result()
+            except EnvironmentError as exc:
+                if not offline:
+                    raise
+                errors.append(f"base {variant} {channel.base_for(variant)}: {exc}")
+                continue
+            if engine is not None and not supports_base_protocol(engine, base):
+                raise EnvironmentError("base and engine workerProtocol mismatch")
+            bases[variant], sources[variant] = base, roots
     if errors:
         raise EnvironmentError("offline metadata inputs missing or invalid:\n" + "\n".join(errors))
     assert engine is not None

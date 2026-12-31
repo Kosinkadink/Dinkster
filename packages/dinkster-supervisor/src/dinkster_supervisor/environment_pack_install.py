@@ -30,6 +30,7 @@ from .environment_generations import (
     prepare_engine_interpreter,
     restore_pack_sources,
     retained_pack_archive,
+    validate_installed_sampling,
 )
 from .environment_history import history, is_software_metadata
 from .environment_library import project_environment, project_software_review
@@ -347,6 +348,8 @@ def inspect_pack_install(
             raise ValueError("target engine returned inconsistent identities")
     except ValueError as exc:
         raise EnvironmentError(f"published pack review returned invalid metadata: {exc}") from exc
+    if diagnostic_python is None:
+        validate_installed_sampling(source, cast("dict[str, object]", metadata["sources"]))
     metadata["constraints"] = _metadata_text(
         entries, source, generation, "constraints.txt", errors if diagnostic_python else None
     )

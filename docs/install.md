@@ -244,9 +244,10 @@ creating the output directory or changing an installed snapshot.
 
 Confirmed published `dinkster-env setup` and `update` run these commands with
 the acquired target engine, in isolated temporary storage before opening an
-activation journal. Fresh setup reports unavailable defaults in
-`unavailablePacks` and on stderr, and can activate an empty snapshot when
-the registry is offline. Updates re-resolve the installed official selection;
+activation journal. Standard setup stops if the registry cannot supply compatible
+Models, Conditioning, Latent, Sampling and Image packs. Check registry access and
+retry setup. Other unavailable defaults appear in `unavailablePacks` and on
+stderr. Updates re-resolve the installed official selection;
 an unavailable compatible release refuses without changing environment settings,
 the current snapshot or its journal. Non-registry sources are retained and
 checked against their recorded digests and the target engine; their dependency

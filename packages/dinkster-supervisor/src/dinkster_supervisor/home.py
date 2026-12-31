@@ -262,7 +262,7 @@ from .home_setup import (
     plan_sources,
     start,
 )
-from .home_sources import destination_space, git_refs
+from .home_sources import SpaceReports, destination_space, git_refs
 from .home_workflows import HomeWorkflows
 from .routes import HOME_LIBRARY_ROUTES
 from .routes.folders import FOLDER_CONTROLS_KEY
@@ -834,6 +834,7 @@ class Home:
         """Every engine this process opened, in order; shutdown stops them all."""
         self._installations = installations
         self._discovering: asyncio.Task[frozenset[Path]] | None = None
+        self.space_reports = SpaceReports()
         self.default_root = (default_root or dinkster_home() / "project").resolve()
         self._start: StartEngine = (
             (lambda target, found: start_managed_engine(target, found, owner=self.home_id))
@@ -2190,10 +2191,9 @@ async def _installation_space(request: web.Request, query: SpaceQuery) -> web.Re
         context = installation_context(root)
         return context.call(root, "space") if context is not None else space_report(root)
 
-    try:
-        return web.json_response({"root": str(root), "space": await asyncio.to_thread(observe)})
-    except (OSError, ValueError) as error:
-        raise EndpointError(503, "space-unavailable", str(error)) from error
+    home = request.app[HOME_KEY]
+    report = await home.space_reports.read(root, home.setup.active_job, observe)
+    return web.json_response({"root": str(root), "space": report})
 
 
 def project_installation_roots(
