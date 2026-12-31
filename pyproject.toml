@@ -1,7 +1,20 @@
 [project]
 name = "dinkster"
 version = "0.0.27"
-description = "Dinkster - a clean-slate ComfyUI backend (umbrella dev package + demo CLI)"
+description = "Local workflow engine, browser editor and command-line tools for image, video and audio generation"
+readme = { content-type = "text/markdown", text = """
+# Dinkster
+
+Dinkster is pre-release software. Build and run node-based workflows locally
+in the browser editor or run saved workflows from the command line.
+
+To get started, install `dinkster` and `uv` in a Python 3.12 or newer virtual
+environment. Follow the [pip setup guide](https://github.com/Kosinkadink/Dinkster/blob/main/docs/install.md#install-from-pip)
+to choose a runtime for your platform and launch the editor.
+
+Already installed? [Upgrade the pip launcher](https://github.com/Kosinkadink/Dinkster/blob/main/docs/install.md#upgrade-the-pip-launcher)
+and restart it before reviewing runtime and pack updates with `dinkster update --plan`.
+""" }
 requires-python = ">=3.12"
 dependencies = [
     "aiohttp>=3.10",
