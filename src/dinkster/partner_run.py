@@ -71,6 +71,7 @@ class PartnerRuns:
             graph,
             targets,
             job.execution.schemas,
+            partner_nodes=job.execution.partner_nodes,
             native_asset_inputs=job.execution.native_asset_inputs,
         )
         if plan["problems"]:

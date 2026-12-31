@@ -118,6 +118,7 @@ class BoundaryRunContext:
         self._wait_lock = asyncio.Lock()
         self._pending: dict[str, asyncio.Future[tuple[dict[str, Any], list[bytes]]]] = {}
         self._completed: set[str] = set()
+        self._partner_requests: set[str] = set()
         self._index = 0
         self._closed = False
 
@@ -129,23 +130,30 @@ class BoundaryRunContext:
     def inputs(self) -> Mapping[str, Value]:
         return self._inputs
 
-    def close(self) -> None:
+    def close(self) -> tuple[str, ...]:
         self._closed = True
         for future in self._pending.values():
             if not future.done():
                 future.cancel()
         self._pending.clear()
         self._completed.clear()
+        abandoned = tuple(self._partner_requests)
+        self._partner_requests.clear()
+        return abandoned
 
     def accept(self, header: dict[str, Any], blobs: list[bytes]) -> bool:
         request_id = header.get("requestId")
         if type(request_id) is not str or header.get("invocationId") != self._invocation_id:
             return False
         future = self._pending.pop(request_id, None)
+        known_partner = request_id in self._partner_requests
+        if known_partner:
+            self._partner_requests.discard(request_id)
+            self._completed.add(request_id)
         if future is None:
             return request_id in self._completed
         if future.done():
-            return False
+            return known_partner
         future.set_result((header, blobs))
         self._completed.add(request_id)
         return True
@@ -173,7 +181,10 @@ class BoundaryRunContext:
             asyncio.get_running_loop().create_future()
         )
         self._pending[request_id] = future
-        try:
+        if operation == "partner":
+            self._partner_requests.add(request_id)
+
+        async def exchange() -> tuple[dict[str, Any], list[bytes]]:
             await self._send(
                 {
                     "type": "runControl",
@@ -185,7 +196,25 @@ class BoundaryRunContext:
                 blobs,
                 segments,
             )
-            header, reply_blobs = await future
+            return await future
+
+        try:
+            if operation == "partner":
+                # This deadline belongs to the exchange, so caller cancellation
+                # cannot suppress it while an admitted request is being drained.
+                request = asyncio.create_task(asyncio.wait_for(exchange(), 30))
+                cancelled = False
+                while not request.done():
+                    try:
+                        await asyncio.shield(request)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                header, reply_blobs = request.result()
+                if cancelled:
+                    # Keep the original reply correlated until the host has delivered it.
+                    raise asyncio.CancelledError
+            else:
+                header, reply_blobs = await exchange()
         finally:
             self._pending.pop(request_id, None)
         error = header.get("error")

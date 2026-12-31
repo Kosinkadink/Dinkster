@@ -11,7 +11,7 @@ import pytest
 from dinkster_assets import AssetRef, AssetVault, digest_bytes
 from dinkster_assets.declared import produced_output_scratch
 from dinkster_caches import BudgetedDiskCAS, MemoryLRUCache
-from dinkster_engine import Engine
+from dinkster_engine import Engine, ExecutionError
 from dinkster_graph import Graph, GraphNode, Link
 from dinkster_memory import GovernorReservationService, MemoryGovernor, ReservationRequest
 from dinkster_protocol import Invocation
@@ -80,7 +80,187 @@ class PartnerReader(Node):
         return {"value": reply["value"]}
 
 
-PACK_NODES = [*NODES, SourcePublisher, SignallingWaiter, PartnerReader]
+class PartnerPoller(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema(
+            "control.poller",
+            body=(Output("value", TypeExpr.concrete("INT")),),
+            idempotent=False,
+            io_bound=True,
+        )
+
+    @classmethod
+    async def execute(cls) -> dict[str, object]:
+        context = current_execution_context()
+        assert context is not None and context.partner_operation is not None
+        try:
+            reply, _ = await context.partner_operation("poll", {"jobId": "owned"})
+        except asyncio.CancelledError:
+            await context.partner_operation("cancel", {"jobId": "owned"})
+            raise
+        return {"value": reply["value"]}
+
+
+PACK_NODES = [*NODES, SourcePublisher, SignallingWaiter, PartnerReader, PartnerPoller]
+
+
+@pytest.mark.parametrize(
+    "withheld", [None, "poll", "cancel", "late-reply", "late-cancel", "late-poll"]
+)
+def test_cancelled_partner_poll_reply_preserves_the_worker_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, withheld: str | None
+) -> None:
+    async def scenario() -> None:
+        manifest = tmp_path / "dinkster-pack.toml"
+        manifest.write_text(
+            '[pack]\nname = "control"\nnamespaces = ["control"]\n'
+            '[pack.entry]\nnodes = "tests.test_run_control_boundary:PACK_NODES"\n',
+            encoding="ascii",
+        )
+        registry = TypeRegistry()
+        register_core_types(registry)
+        worker = IsolatedWorker(
+            manifest,
+            registry,
+            extra_env={"PYTHONPATH": str(Path(__file__).resolve().parent.parent)},
+        )
+        first_poll, release_first = asyncio.Event(), asyncio.Event()
+        first_reply, cancelling = asyncio.Event(), asyncio.Event()
+        second_poll, release_second = asyncio.Event(), asyncio.Event()
+        release_cancel = asyncio.Event()
+        delayed_cancel, deliver_cancel = asyncio.Event(), asyncio.Event()
+        first_id = ""
+        delayed_replies = []
+        from dinkster_workers import session as session_module
+        from dinkster_workers.boundary import read_frame
+
+        original_send = session_module.BoundarySession.send
+
+        async def send(session, header, blobs, segments=()):
+            if (
+                withheld == "late-reply"
+                and header.get("type") == "runControlResult"
+                and header.get("invocationId") == first_id
+            ):
+                delayed_replies.append((session, header, blobs, segments))
+                return
+            await original_send(session, header, blobs, segments)
+
+        async def read(reader):
+            frame = await read_frame(reader)
+            if (
+                withheld == "late-poll"
+                and frame is not None
+                and frame[0].get("invocationId") == first_id
+                and frame[0].get("partnerOperation") == "poll"
+            ):
+                first_poll.set()
+                await deliver_cancel.wait()
+            if (
+                withheld == "late-cancel"
+                and frame is not None
+                and frame[0].get("partnerOperation") == "cancel"
+            ):
+                delayed_cancel.set()
+                await deliver_cancel.wait()
+            return frame
+
+        monkeypatch.setattr(session_module.BoundarySession, "send", send)
+        monkeypatch.setattr(session_module, "read_frame", read)
+
+        async def bind(invocation: Invocation):
+            nonlocal first_id
+            if invocation.node_id == "first":
+                first_id = invocation.invocation_id
+
+            async def operation(name: str, document: Mapping[str, object], payload: bytes = b""):
+                assert document == {"jobId": "owned"} and not payload
+                if name == "cancel":
+                    cancelling.set()
+                    await release_cancel.wait()
+                    return {"jobId": "owned", "state": "cancelled"}, b""
+                assert name == "poll"
+                if invocation.node_id == "first":
+                    first_poll.set()
+                    await release_first.wait()
+                    first_reply.set()
+                else:
+                    second_poll.set()
+                    await release_second.wait()
+                return {"value": -37}, b""
+
+            return operation
+
+        try:
+            await worker.start()
+            engine = Engine(
+                schemas=build_schemas(PACK_NODES),
+                registry=registry,
+                worker=worker,
+                cache=MemoryLRUCache(),
+            )
+            runtime = replace(engine.pin_execution(), partner_operation=bind)
+            first = asyncio.create_task(
+                engine.run(
+                    Graph({"first": GraphNode("control.poller")}), ["first"], execution=runtime
+                )
+            )
+            await asyncio.wait_for(first_poll.wait(), 5)
+            if withheld != "late-reply":
+                first.cancel()
+            else:
+                # The host bounds handlers at 25s and the worker bounds replies
+                # at 30s. Keep the second handler active past the first deadline.
+                staggered = asyncio.Event()
+                asyncio.get_running_loop().call_later(10, staggered.set)
+                await staggered.wait()
+            second = asyncio.create_task(
+                engine.run(
+                    Graph({"second": GraphNode("control.poller")}), ["second"], execution=runtime
+                )
+            )
+            if withheld != "late-poll":
+                await asyncio.wait_for(second_poll.wait(), 5)
+            if withheld not in ("poll", "late-poll"):
+                release_first.set()
+                await asyncio.wait_for(first_reply.wait(), 5)
+            if withheld in ("late-reply", "late-cancel", "late-poll"):
+                if withheld == "late-cancel":
+                    await asyncio.wait_for(delayed_cancel.wait(), 5)
+                with pytest.raises(ExecutionError):
+                    await asyncio.wait_for(first, 40)
+                if withheld == "late-reply":
+                    assert len(delayed_replies) == 1
+                    await original_send(*delayed_replies[0])
+                else:
+                    deliver_cancel.set()
+            release_second.set()
+            result = await asyncio.wait_for(second, 5)
+            assert result.outputs["second"]["value"].resolve() == -37
+            if withheld in ("late-cancel", "late-poll"):
+                assert not cancelling.is_set()
+            if withheld == "late-poll":
+                assert not first_reply.is_set()
+            if withheld is None:
+                await asyncio.wait_for(cancelling.wait(), 5)
+                release_cancel.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(first, 5)
+            elif withheld in ("poll", "cancel"):
+                with pytest.raises(ExecutionError, match="cancellation is unconfirmed"):
+                    await asyncio.wait_for(first, 10)
+            assert worker.alive
+            await worker.close()
+            assert worker._proc is not None and worker._proc.returncode == 0
+        finally:
+            release_first.set()
+            release_second.set()
+            release_cancel.set()
+            deliver_cancel.set()
+            await worker.close()
+
+    run_scenario(scenario())
 
 
 def test_partner_operations_bind_to_the_actual_isolated_invocation(tmp_path: Path) -> None:

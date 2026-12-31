@@ -44,8 +44,10 @@ from dinkster_protocol import (
     MachineIdentity,
     PackSettingsSchema,
 )
+from dinkster_protocol.partner_operations import PartnerMetadata
 from dinkster_schema import (
     Choice,
+    ComboWidget,
     Formula,
     Input,
     MappingSource,
@@ -305,20 +307,16 @@ async def make_client() -> TestClient:
     return client
 
 
-@pytest.mark.parametrize(
-    "node_type",
-    [
-        "dinkster.remote.image.generate",
-        "dinkster.remote.kling45.video",
-        "dinkster.remote.seedance26.video",
-    ],
-)
-def test_remote_estimates_refresh_without_schema_or_execution_changes(node_type: str) -> None:
+def test_remote_estimates_refresh_without_schema_or_execution_changes() -> None:
+    node_type = "dinkster.remote.prism.image"
+
+    from dinkster_values import IMAGE_TYPE, MASK_TYPE
+
     async def scenario() -> None:
-        rates: dict[str, object] = {"1K": "123456", "4K": "987654"}
+        rates: dict[str, object] = {"draft": "123456", "fine": "987654"}
         environment = "qa"
         requests: list[str] = []
-        wrong_duration = False
+        wrong_presence = False
 
         async def gateway(request: web.Request) -> web.Response:
             requests.append(request.path)
@@ -331,14 +329,12 @@ def test_remote_estimates_refresh_without_schema_or_execution_changes(node_type:
             assert dict(request.query) == {
                 "nodeType": node_type,
                 "schemaVersion": "1",
-                "resolution": request.query["resolution"],
-                **({"duration": request.query["duration"]} if "duration" in request.query else {}),
+                "settings": request.query["settings"],
+                "providedInputs": request.query["providedInputs"],
             }
-            amount = rates[request.query["resolution"]]
-            settings: dict[str, object] = {"resolution": request.query["resolution"]}
-            if "duration" in request.query:
-                settings["duration"] = 5 if wrong_duration else int(request.query["duration"])
-                amount = "172839" if request.query["duration"] == "7" else "246810"
+            settings = json.loads(request.query["settings"])
+            provided = json.loads(request.query["providedInputs"])
+            amount = rates[settings["quality"]]
             if amount == "outage":
                 return web.Response(status=503)
             if amount == "redirect":
@@ -348,6 +344,7 @@ def test_remote_estimates_refresh_without_schema_or_execution_changes(node_type:
                     "nodeType": node_type,
                     "schemaVersion": 1,
                     "settings": settings,
+                    "providedInputs": {"stencil": 1} if wrong_presence else provided,
                     "amountUc": amount,
                     "unavailableReason": "rate_unavailable" if amount is None else None,
                 }
@@ -357,13 +354,76 @@ def test_remote_estimates_refresh_without_schema_or_execution_changes(node_type:
         upstream.router.add_route("*", "/{path:.*}", gateway)
         async with TestServer(upstream) as service:
             services = {"gatewayBase": str(service.make_url("")).rstrip("/"), "environment": "qa"}
-            schemas = {node_type: replace(SCHEMAS["test.echo"], node_type=node_type)}
+            schemas = {
+                node_type: NodeSchema(
+                    node_type,
+                    body=(
+                        Input(
+                            "quality",
+                            TypeExpr.concrete("COMBO"),
+                            default="draft",
+                            widget=ComboWidget(options=("draft", "fine")),
+                        ),
+                        Input(
+                            "samples",
+                            TypeExpr.concrete("INT"),
+                            required=False,
+                            widget=NumberWidget(min=2, max=7),
+                        ),
+                        Input("enabled", TypeExpr.concrete("BOOLEAN"), required=False),
+                        Input(
+                            "preview_scale",
+                            TypeExpr.concrete("INT"),
+                            required=False,
+                            widget=NumberWidget(min=1, max=4),
+                        ),
+                        Input("text", TypeExpr.concrete("STRING"), required=False),
+                        Input("ratio", TypeExpr.concrete("FLOAT"), required=False),
+                        Input(
+                            "source_image",
+                            TypeExpr.asset_of(TypeExpr.concrete(IMAGE_TYPE)),
+                            required=False,
+                        ),
+                        Input(
+                            "stencil",
+                            TypeExpr.asset_of(TypeExpr.concrete(MASK_TYPE)),
+                            required=False,
+                        ),
+                        Output("result", TypeExpr.concrete("STRING")),
+                    ),
+                    io_bound=True,
+                    idempotent=False,
+                )
+            }
+
+            def estimate_engine(on_event: EventListener | None = None) -> Engine:
+                engine = make_engine(on_event)
+                runtime = replace(
+                    engine.pin_execution(),
+                    partner_nodes={
+                        node_type: PartnerMetadata(
+                            True,
+                            ("quality", "samples", "enabled", "text", "ratio"),
+                            ("source_image", "stencil"),
+                            {},
+                            "image",
+                        )
+                    },
+                )
+                engine._pin_execution = lambda: runtime
+                return engine
+
             async with TestClient(
-                TestServer(create_app(make_engine, schemas, services=services))
+                TestServer(create_app(estimate_engine, schemas, services=services))
             ) as client:
                 before = await client.get("/api/nodes")
                 before_body, before_etag = await before.read(), before.headers["ETag"]
-                query = {"nodeType": node_type, "schemaVersion": "1", "resolution": "1K"}
+                query = {
+                    "nodeType": node_type,
+                    "schemaVersion": "1",
+                    "settings": '{"quality":"draft"}',
+                    "providedInputs": '{"stencil":true}',
+                }
 
                 async def read() -> dict[str, object]:
                     response = await client.get(
@@ -374,37 +434,32 @@ def test_remote_estimates_refresh_without_schema_or_execution_changes(node_type:
                     return await response.json()
 
                 assert (await read())["amountUc"] == "123456"
-                rates["1K"] = "345678"
+                rates["draft"] = "345678"
                 assert (await read())["amountUc"] == "345678"
-                query["resolution"] = "4K"
+                query["settings"] = '{"quality":"fine"}'
+                query["providedInputs"] = '{"source_image":true,"stencil":true}'
                 assert (await read())["amountUc"] == "987654"
-                query["resolution"] = "1K"
-                if node_type.endswith(".video"):
-                    minimum, maximum = (3, 45) if "kling45" in node_type else (4, 30)
-                    for duration, expected in (
-                        ("7", "172839"),
-                        ("8", "246810"),
-                        (str(minimum), "246810"),
-                        (str(maximum), "246810"),
-                    ):
-                        query["duration"] = duration
-                        value = await read()
-                        assert value["amountUc"] == expected
-                        assert value["settings"] == {"resolution": "1K", "duration": int(duration)}
-                    wrong_duration = True
-                    assert (await read())["amountUc"] is None
-                    wrong_duration = False
-                    count = len(requests)
-                    for duration in (str(minimum - 1), str(maximum + 1), "3.5", "true"):
-                        response = await client.get(
-                            "/api/nodes/estimate", params={**query, "duration": duration}
-                        )
-                        assert response.status == 400
-                    assert len(requests) == count
-                    del query["duration"]
-                    assert (await read())["settings"] == {"resolution": "1K"}
+                assert (await read())["settings"] == {"quality": "fine"}
+                assert (await read())["providedInputs"] == {"source_image": True, "stencil": True}
+                for presence in ("{}", '{"source_image":true}'):
+                    query["providedInputs"] = presence
+                    assert (await read())["providedInputs"] == json.loads(presence)
+                query["providedInputs"] = '{"source_image":true,"stencil":true}'
+                for samples in (2, 7):
+                    query["settings"] = json.dumps(
+                        {"quality": "draft", "samples": samples, "enabled": False}
+                    )
+                    assert (await read())["settings"] == {
+                        "quality": "draft",
+                        "samples": samples,
+                        "enabled": False,
+                    }
+                query["settings"] = '{"quality":"draft"}'
+                wrong_presence = True
+                assert (await read())["amountUc"] is None
+                wrong_presence = False
                 for invalid in (None, "outage", "redirect", -1, True, "NaN", "-1", "1.5"):
-                    rates["1K"] = invalid
+                    rates["draft"] = invalid
                     value = await read()
                     assert value["amountUc"] is None and value["unavailableReason"]
                 count = len(requests)
@@ -415,6 +470,39 @@ def test_remote_estimates_refresh_without_schema_or_execution_changes(node_type:
                     assert response.status == 400
                     assert response.headers["Cache-Control"] == "no-store"
                 assert len(requests) == count
+                for invalid in (
+                    "[]",
+                    "null",
+                    "{",
+                    '{"quality":NaN}',
+                    '{"prompt":"private"}',
+                    '{"quality":{"prompt":"private"}}',
+                    '{"quality":["private"]}',
+                    '{"quality":"unlisted"}',
+                    '{"samples":1}',
+                    '{"samples":8}',
+                    '{"samples":true}',
+                    '{"samples":2.0}',
+                    '{"samples":9007199254740992}',
+                    '{"enabled":1}',
+                    '{"preview_scale":2}',
+                    '{"text":"private"}',
+                    '{"ratio":0.5}',
+                ):
+                    response = await client.get(
+                        "/api/nodes/estimate", params={**query, "settings": invalid}
+                    )
+                    assert response.status == 400
+                for invalid in (
+                    '{"stencil":"private"}',
+                    '{"source_image":false}',
+                    '{"missing":true}',
+                ):
+                    response = await client.get(
+                        "/api/nodes/estimate", params={**query, "providedInputs": invalid}
+                    )
+                    assert response.status == 400
+                assert len(requests) == count
                 environment = "production"
                 value = await read()
                 assert value["amountUc"] is None
@@ -423,7 +511,7 @@ def test_remote_estimates_refresh_without_schema_or_execution_changes(node_type:
                 assert await after.read() == before_body and after.headers["ETag"] == before_etag
             async with TestClient(
                 TestServer(
-                    create_app(make_engine, schemas, services=services, runtime_offline=True)
+                    create_app(estimate_engine, schemas, services=services, runtime_offline=True)
                 )
             ) as offline:
                 count = len(requests)
@@ -2589,6 +2677,42 @@ def test_job_lifecycle_over_http() -> None:
             # A rerun is a new execution: same (clientId, jobId), new jobRef.
             assert (await resp.json())["jobRef"] != first_ref
         finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
+def test_cancelled_job_interrupts_only_live_nodes_in_status_and_events() -> None:
+    async def scenario() -> None:
+        reset_sleeper()
+        client = await make_client()
+        try:
+            graph = Graph(
+                nodes={
+                    "finished": GraphNode("test.echo", {"text": "finished peer"}),
+                    "active": GraphNode("test.sleeper", {"tag": Link("finished", "out")}),
+                }
+            )
+            response = await client.post("/api/jobs", json=submit_body(graph, ["active"]))
+            assert response.status == 202
+            job_ref = (await response.json())["jobRef"]
+            await asyncio.wait_for(Sleeper.entered.wait(), 5)
+            live = await (await client.get("/api/jobs/c1/j1")).json()
+            assert live["nodeStates"] == {"finished": "completed", "active": "running"}
+            assert (await client.delete("/api/jobs/c1/j1")).status == 200
+            async with asyncio.timeout(5):
+                while True:
+                    status = await (await client.get("/api/jobs/c1/j1")).json()
+                    if status["state"] == "cancelled":
+                        break
+                    await asyncio.sleep(0.01)
+            assert status["nodeStates"] == {"finished": "completed", "active": "interrupted"}
+            replay = await (await client.get(f"/api/jobs/by-ref/{job_ref}/events")).json()
+            terminal = [event for event in replay["events"] if event.get("state") == "cancelled"]
+            assert len(terminal) == 1
+            assert terminal[0]["nodeStates"] == status["nodeStates"]
+        finally:
+            Sleeper.gate.set()
             await client.close()
 
     run_scenario(scenario())

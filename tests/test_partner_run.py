@@ -8,6 +8,8 @@ import hashlib
 import json
 import time
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -19,13 +21,16 @@ from aiohttp.test_utils import TestServer
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from dinkster_assets import digest_bytes
 from dinkster_caches import MemoryLRUCache
-from dinkster_engine import Engine
+from dinkster_engine import Engine, ExecutionError
 from dinkster_graph import Graph, GraphNode, Link, TypedLiteral, graph_to_wire
-from dinkster_protocol import Invocation
+from dinkster_protocol import Invocation, NodeError
+from dinkster_protocol.partner_operations import PartnerMetadata
 from dinkster_schema import (
+    ComboWidget,
     Input,
     Node,
     NodeSchema,
+    NumberWidget,
     Output,
     TypeExpr,
     build_node_types,
@@ -34,7 +39,14 @@ from dinkster_schema import (
 from dinkster_server.journal import JournalStore
 from dinkster_server.partner_runs import partner_call_plan
 from dinkster_server.queue import Job, JobQueue
-from dinkster_values import CORE_INT, CORE_STRING, TypeRegistry, register_core_types
+from dinkster_values import (
+    CORE_COMBO,
+    CORE_INT,
+    CORE_STRING,
+    MASK_TYPE,
+    TypeRegistry,
+    register_core_types,
+)
 from dinkster_workers import InProcessWorker
 
 from dinkster.account import AccountError
@@ -92,6 +104,320 @@ def test_partner_mode_is_engine_selected_and_signed(
     run_scenario(scenario())
 
 
+def test_new_gateway_model_pins_quality_presence_and_native_transport(tmp_path: Path) -> None:
+    from aiohttp.test_utils import TestClient
+    from dinkster_assets import register_asset_type
+    from dinkster_engine import ExecutionRuntime
+    from dinkster_inference_wire.media_wire import register_media_types
+    from dinkster_registry import artifact_digest
+    from dinkster_schema import ComboWidget, schema_signature, schema_to_wire
+    from dinkster_server import PackInfo, create_app
+    from dinkster_values import CORE_COMBO, IMAGE_TYPE, MASK_TYPE
+    from dinkster_workers import load_manifest
+
+    from dinkster.partner_catalog import load_partner_catalog
+
+    async def scenario() -> None:
+        schema = NodeSchema(
+            "dinkster.remote.prism.image",
+            version=7,
+            body=(
+                Input(
+                    "quality",
+                    TypeExpr.concrete(CORE_COMBO),
+                    default="fine",
+                    widget=ComboWidget(options=("draft", "fine")),
+                ),
+                Input("prompt", TypeExpr.concrete(CORE_STRING), default="private prompt"),
+                Input(
+                    "source_image", TypeExpr.asset_of(TypeExpr.concrete(IMAGE_TYPE)), required=False
+                ),
+                Input("stencil", TypeExpr.asset_of(TypeExpr.concrete(MASK_TYPE)), required=False),
+                Output("result", TypeExpr.concrete(CORE_STRING)),
+            ),
+            io_bound=True,
+            idempotent=False,
+        )
+        local = replace(schema, input_values=False)
+        metadata: dict[str, object] = {
+            "version": 1,
+            "generation": True,
+            "selectors": ["quality"],
+            "presence": ["source_image", "stencil"],
+            "nativeAssetInputs": {"source_image": IMAGE_TYPE, "stencil": MASK_TYPE},
+            "unit": "image",
+        }
+        selected: dict[str, object] = {
+            "schema": schema_to_wire(schema, wire_version=2),
+            "signature": schema_signature(schema),
+            "partner": metadata,
+        }
+        announcement = {"epoch": 3, "nodes": {schema.node_type: selected}}
+
+        manifest_path = tmp_path / "dinkster-pack.toml"
+        manifest_path.write_text(
+            '[pack]\nname="dinkster-nodes-remote"\npublisher="dinkster"\n'
+            'node-source="remote-gateway-catalog"\nnamespaces=["dinkster.remote"]\n'
+            '[pack.capabilities]\n"remote.native-png-inputs"="1.0.0"\n'
+            '"remote.partner-catalog"="1.0.0"\n'
+            '[pack.entry]\nnodes="unused:NODES"\n'
+        )
+        manifest = load_manifest(manifest_path)
+        info = PackInfo(
+            "Remote", publisher="dinkster", artifact_digest=artifact_digest(b"installed")
+        )
+        schemas = {local.node_type: local}
+        partners = load_partner_catalog(manifest, schemas, info, announcement, trusted=True)
+        assert partners[local.node_type].to_wire() == metadata
+        for options in (
+            {"trusted": False},
+            {"manifest": replace(manifest, name="foreign")},
+            {"manifest": replace(manifest, capabilities=())},
+            {"info": replace(info, artifact_digest="")},
+            {"announcement": None},
+        ):
+            args = {
+                "manifest": manifest,
+                "schemas": schemas,
+                "info": info,
+                "announcement": announcement,
+                "trusted": True,
+                **options,
+            }
+            assert load_partner_catalog(**args) == {}
+        for bad in (
+            {**metadata, "selectors": ["undeclared"]},
+            {**metadata, "presence": ["missing"]},
+            {**metadata, "nativeAssetInputs": {"quality": IMAGE_TYPE}},
+            {**metadata, "version": 2},
+        ):
+            selected["partner"] = bad
+            assert load_partner_catalog(manifest, schemas, info, announcement, trusted=True) == {}
+        selected["partner"] = metadata
+        selected["signature"] = "wrong"
+        assert load_partner_catalog(manifest, schemas, info, announcement, trusted=True) == {}
+        selected["signature"] = schema_signature(schema)
+        assert (
+            load_partner_catalog(
+                manifest,
+                {local.node_type: replace(local, version=8)},
+                info,
+                announcement,
+                trusted=True,
+            )
+            == {}
+        )
+        assert partners[local.node_type].to_wire() == metadata
+
+        rule_schema = NodeSchema(
+            schema.node_type,
+            body=(
+                *schema.body,
+                Input(
+                    "images",
+                    TypeExpr.asset_of(TypeExpr.concrete(IMAGE_TYPE)),
+                    required=False,
+                    accepts_list=True,
+                ),
+                Input(
+                    "reference_images",
+                    TypeExpr.list_of(TypeExpr.asset_of(TypeExpr.concrete(IMAGE_TYPE))),
+                    required=False,
+                ),
+                Input(
+                    "first_frame", TypeExpr.asset_of(TypeExpr.concrete(IMAGE_TYPE)), required=False
+                ),
+                Input(
+                    "last_frame", TypeExpr.asset_of(TypeExpr.concrete(IMAGE_TYPE)), required=False
+                ),
+            ),
+            io_bound=True,
+            idempotent=False,
+        )
+        rules = {
+            "limits": {"images": 14, "reference_images": 30},
+            "excludes": {"reference_images": ["first_frame", "last_frame"]},
+            "requiresSingle": {"stencil": "images"},
+            "overrides": {"stencil": {"quality": "draft"}},
+        }
+        rule_metadata = {**metadata, "presence": ["stencil"], **rules}
+        assert PartnerMetadata.from_wire(rule_metadata, rule_schema).to_wire() == rule_metadata
+        with pytest.raises(ValueError, match="presence"):
+            PartnerMetadata.from_wire({**rule_metadata, "presence": []}, rule_schema)
+        for malformed in (
+            {"limits": {"missing": 14}},
+            {"limits": {"images": True}},
+            {"limits": {"source_image": 14}},
+            {"excludes": {"reference_images": ["missing"]}},
+            {"requiresSingle": {"stencil": "source_image"}},
+            {"overrides": {"stencil": {"quality": "unlisted"}}},
+            {"overrides": {"stencil": {"prompt": "must not leak"}}},
+        ):
+            with pytest.raises(ValueError):
+                PartnerMetadata.from_wire({**rule_metadata, **malformed}, rule_schema)
+
+        asset = {
+            "digest": digest_bytes(b"abc"),
+            "name": "source.png",
+            "size": 3,
+            "mediaType": "image/png",
+        }
+        graph = Graph(
+            {
+                "new": GraphNode(
+                    local.node_type,
+                    {
+                        "quality": "fine",
+                        "source_image": TypedLiteral("asset<IMAGE>", asset),
+                        "stencil": TypedLiteral("asset<MASK>", {**asset, "name": "stencil.png"}),
+                    },
+                )
+            }
+        )
+        plan = partner_call_plan(graph, ["new"], schemas, partner_nodes=partners)
+        assert plan["problems"] == []
+        calls = cast(list[Mapping[str, object]], plan["calls"])
+        assert calls[0]["inputs"] == {"quality": "fine"}
+        assert calls[0]["providedInputs"] == {"source_image": True, "stencil": True}
+        assert "private prompt" not in json.dumps(plan)
+        assert partner_call_plan(graph, ["new"], schemas)["problems"]
+        registry = TypeRegistry()
+        register_core_types(registry)
+        register_asset_type(registry)
+        register_media_types(registry)
+        worker = InProcessWorker({}, registry)
+        runtime = ExecutionRuntime(
+            worker=worker,
+            schemas=schemas,
+            partner_nodes=partners,
+            native_asset_inputs={local.node_type: partners[local.node_type].native_asset_inputs},
+        )
+        engine = Engine(
+            schemas=schemas,
+            registry=registry,
+            worker=worker,
+            cache=MemoryLRUCache(),
+            pin_execution=lambda: runtime,
+        )
+        schemas["test.native-source"] = NodeSchema(
+            "test.native-source",
+            body=(
+                Output("image", TypeExpr.concrete(IMAGE_TYPE)),
+                Output("mask", TypeExpr.concrete(MASK_TYPE)),
+            ),
+        )
+        native_graph = Graph(
+            {
+                "source": GraphNode("test.native-source"),
+                "new": GraphNode(
+                    local.node_type,
+                    {"source_image": Link("source", "image"), "stencil": Link("source", "mask")},
+                ),
+            }
+        )
+        assert not partner_call_plan(
+            native_graph,
+            ["new"],
+            schemas,
+            partner_nodes=partners,
+            native_asset_inputs=runtime.native_asset_inputs,
+        )["problems"]
+        await engine.compile_for_execution(native_graph, ["new"])
+        async with TestClient(TestServer(create_app(lambda event: engine, schemas))) as client:
+            entry = (await (await client.get("/api/nodes")).json())["nodes"][local.node_type]
+            assert entry["partner"] == metadata
+            assert entry["nativeAssetInputs"] == metadata["nativeAssetInputs"]
+        run = _PartnerRun(
+            Services(
+                "test", "http://127.0.0.1:1", "http://127.0.0.1:1", "http://127.0.0.1:1", "gateway"
+            ),
+            str(uuid4()),
+            str(uuid4()),
+        )
+        run._calls = list(calls)
+        run._token, run._expiry = "synthetic", int(time.time()) + 60
+        invocation = Invocation(
+            "inv",
+            "new",
+            local.node_type,
+            {
+                "quality": registry.wrap(CORE_COMBO, "fine"),
+                "source_image": registry.wrap(f"asset<{IMAGE_TYPE}>", asset),
+                "stencil": registry.wrap(f"asset<{MASK_TYPE}>", {**asset, "name": "stencil.png"}),
+            },
+            local,
+            job_ref=run.run_id,
+        )
+        # Ordinary JSON asset descriptors suffice here; native byte binding has its own regression.
+        assert await run.bind(invocation) is not None
+        with pytest.raises(AccountError, match="selectors"):
+            await run.bind(
+                replace(
+                    invocation,
+                    inputs={**invocation.inputs, "quality": registry.wrap(CORE_COMBO, "draft")},
+                )
+            )
+        with pytest.raises(AccountError, match="presence"):
+            await run.bind(
+                replace(
+                    invocation,
+                    inputs={
+                        key: value for key, value in invocation.inputs.items() if key != "stencil"
+                    },
+                )
+            )
+        with pytest.raises(AccountError, match="outside"):
+            await run.bind(replace(invocation, node_id="undeclared"))
+        with pytest.raises(AccountError, match="schema"):
+            await run.bind(replace(invocation, effective_schema=replace(local, version=8)))
+
+    run_scenario(scenario())
+
+
+def test_legacy_reference_lists_stay_in_authenticated_non_generation_plans() -> None:
+    schema = NodeSchema(
+        "dinkster.remote.future.legacy",
+        body=(
+            Input("owned_ids", TypeExpr.list_of(TypeExpr.concrete(CORE_STRING)), required=False),
+            Input("previous_job", TypeExpr.concrete(CORE_STRING), default="", required=False),
+            Output("result", TypeExpr.concrete(CORE_STRING)),
+        ),
+        io_bound=True,
+        idempotent=False,
+    )
+    partner = PartnerMetadata(False, ("owned_ids", "previous_job"), (), {}, None)
+    ids = [str(uuid4()), str(uuid4())]
+    graph = Graph({"legacy": GraphNode(schema.node_type, {"owned_ids": ids})})
+    plan = partner_call_plan(
+        graph, ["legacy"], {schema.node_type: schema}, partner_nodes={schema.node_type: partner}
+    )
+    assert not plan["problems"]
+    assert cast(list[dict[str, object]], plan["calls"])[0]["inputs"] == {
+        "owned_ids": ids,
+        "previous_job": "",
+    }
+    with pytest.raises(ValueError):
+        partner.validate_settings(schema, partner.selectors, {"owned_ids": ids})
+    generated = partner_call_plan(
+        graph,
+        ["legacy"],
+        {schema.node_type: schema},
+        partner_nodes={schema.node_type: replace(partner, generation=True)},
+    )
+    assert generated["calls"] == []
+    assert (
+        cast(list[dict[str, object]], generated["problems"])[0]["code"]
+        == "partner-invalid-selector"
+    )
+    graph = Graph(
+        {"legacy": GraphNode(schema.node_type, {"owned_ids": [{"id": ids[0], "kind": "image"}]})}
+    )
+    refused = partner_call_plan(
+        graph, ["legacy"], {schema.node_type: schema}, partner_nodes={schema.node_type: partner}
+    )
+    assert refused["calls"] == [] and refused["problems"]
+
+
 @pytest.mark.parametrize(
     ("node_type", "default_resolution", "selected_resolution"),
     [
@@ -108,10 +434,24 @@ def test_paid_generation_admission_pins_resolution_and_refuses_executed_selector
         node_type,
         version=1,
         body=(
-            Input("resolution", text, default=default_resolution, required=False),
+            Input(
+                "resolution",
+                TypeExpr.concrete(CORE_COMBO),
+                default=default_resolution,
+                required=False,
+                widget=ComboWidget(options=(default_resolution, selected_resolution)),
+            ),
             Input("mask", TypeExpr.asset_of(TypeExpr.concrete("MASK")), required=False),
             *(
-                (Input("duration", TypeExpr.concrete(CORE_INT), default=5, required=False),)
+                (
+                    Input(
+                        "duration",
+                        TypeExpr.concrete(CORE_INT),
+                        default=5,
+                        required=False,
+                        widget=NumberWidget(min=1, max=45),
+                    ),
+                )
                 if node_type.endswith(".video")
                 else ()
             ),
@@ -120,13 +460,28 @@ def test_paid_generation_admission_pins_resolution_and_refuses_executed_selector
         io_bound=True,
         idempotent=False,
     )
-    source = NodeSchema("test.resolution", body=(Output("value", text),))
-    schemas = {schema.node_type: schema, source.node_type: source}
+    source = NodeSchema("test.resolution", body=(Output("value", TypeExpr.concrete(CORE_COMBO)),))
+    mask_source = NodeSchema(
+        "test.mask", body=(Output("value", TypeExpr.asset_of(TypeExpr.concrete(MASK_TYPE))),)
+    )
+    schemas = {
+        schema.node_type: schema,
+        source.node_type: source,
+        mask_source.node_type: mask_source,
+    }
     duration = {"duration": 7} if node_type.endswith(".video") else {}
+    draft = partial(
+        partner_call_plan,
+        partner_nodes={
+            node_type: PartnerMetadata(
+                True, ("resolution", *(("duration",) if duration else ())), ("mask",), {}, "image"
+            )
+        },
+    )
     graph = Graph(
         {"video": GraphNode(schema.node_type, {"resolution": selected_resolution, **duration})}
     )
-    plan = partner_call_plan(graph, ["video"], schemas)
+    plan = draft(graph, ["video"], schemas)
     assert plan == {
         "calls": [
             {
@@ -135,47 +490,40 @@ def test_paid_generation_admission_pins_resolution_and_refuses_executed_selector
                 "nodeType": schema.node_type,
                 "schemaVersion": 1,
                 "inputs": {"resolution": selected_resolution, **duration},
-                "providedInputs": {},
+                "providedInputs": {"mask": False},
                 "maxInvocations": 1,
             }
         ],
         "problems": [],
     }
-    default = partner_call_plan(Graph({"video": GraphNode(schema.node_type)}), ["video"], schemas)
+    default = draft(Graph({"video": GraphNode(schema.node_type)}), ["video"], schemas)
     assert cast(list[dict[str, object]], default["calls"])[0]["inputs"] == {
         "resolution": default_resolution,
         **({"duration": 5} if duration else {}),
     }
     masked = Graph(
         {
-            "mask": GraphNode(source.node_type),
+            "mask": GraphNode(mask_source.node_type),
             "video": GraphNode(
                 schema.node_type,
                 {"resolution": selected_resolution, "mask": Link("mask", "value")},
             ),
         }
     )
-    masked_call = cast(
-        list[dict[str, object]], partner_call_plan(masked, ["video"], schemas)["calls"]
-    )[0]
-    assert masked_call["providedInputs"] == (
-        {"mask": True} if node_type == "dinkster.remote.nanobanana3.image" else {}
-    )
+    masked_call = cast(list[dict[str, object]], draft(masked, ["video"], schemas)["calls"])[0]
+    assert masked_call["providedInputs"] == {"mask": True}
     assert cast(dict[str, object], masked_call["inputs"])["resolution"] == selected_resolution
     unmasked = Graph({"video": GraphNode(schema.node_type, {"resolution": selected_resolution})})
-    assert (
-        cast(list[dict[str, object]], partner_call_plan(unmasked, ["video"], schemas)["calls"])[0][
-            "providedInputs"
-        ]
-        == {}
-    )
+    assert cast(list[dict[str, object]], draft(unmasked, ["video"], schemas)["calls"])[0][
+        "providedInputs"
+    ] == {"mask": False}
     graph = Graph(
         {
             "resolution": GraphNode(source.node_type),
             "video": GraphNode(schema.node_type, {"resolution": Link("resolution", "value")}),
         }
     )
-    assert partner_call_plan(graph, ["video"], schemas) == {
+    assert draft(graph, ["video"], schemas) == {
         "calls": [],
         "problems": [
             {"code": "partner-executed-selector", "nodeId": "video", "inputId": "resolution"}
@@ -192,7 +540,7 @@ def test_paid_generation_admission_pins_resolution_and_refuses_executed_selector
                 "video": GraphNode(schema.node_type, {"duration": Link("duration", "value")}),
             }
         )
-        assert partner_call_plan(graph, ["video"], schemas)["problems"] == [
+        assert draft(graph, ["video"], schemas)["problems"] == [
             {"code": "partner-executed-selector", "nodeId": "video", "inputId": "duration"}
         ]
     unknown = NodeSchema("dinkster.remote.unknown", body=(Output("value", text),))
@@ -313,13 +661,9 @@ def test_native_partner_admission_is_host_scoped_and_revocable(tmp_path: Path) -
     from aiohttp.test_utils import TestClient
     from dinkster_engine import ExecutionRuntime, GraphCompileError, GraphValidationError
     from dinkster_inference_wire.media_wire import register_media_types
-    from dinkster_registry import artifact_digest
     from dinkster_schema import schema_signature, schema_to_wire
-    from dinkster_server import PackInfo, create_app
+    from dinkster_server import create_app
     from dinkster_values import IMAGE_TYPE, MASK_TYPE
-    from dinkster_workers import load_manifest
-
-    from dinkster.packs import native_asset_inputs
 
     class Source(Node):
         @classmethod
@@ -368,37 +712,19 @@ def test_native_partner_admission_is_host_scoped_and_revocable(tmp_path: Path) -
         schemas = build_schemas([Source, Remote])
         remote = Remote.define_schema().node_type
         before = schema_to_wire(schemas[remote]), schema_signature(schemas[remote])
-        manifest_path = tmp_path / "dinkster-pack.toml"
-        manifest_path.write_text(
-            '[pack]\nname="dinkster-nodes-remote"\npublisher="dinkster"\n'
-            'node-source="remote-gateway-catalog"\nnamespaces=["dinkster.remote"]\n'
-            '[pack.capabilities]\n"remote.native-png-inputs"="1.0.0"\n'
-            '[pack.entry]\nnodes="unused:NODES"\n'
-        )
-        manifest = load_manifest(manifest_path)
-        info = PackInfo(
-            "Remote", publisher="dinkster", artifact_digest=artifact_digest(b"installed")
-        )
-        allowed = native_asset_inputs(manifest, schemas, info, trusted=True)
-        assert allowed == {remote: {"images": IMAGE_TYPE, "mask": MASK_TYPE}}
-        assert native_asset_inputs(manifest, schemas, info, trusted=False) == {}
-        assert (
-            native_asset_inputs(replace(manifest, capabilities=()), schemas, info, trusted=True)
-            == {}
-        )
-        assert (
-            native_asset_inputs(replace(manifest, name="foreign"), schemas, info, trusted=True)
-            == {}
-        )
-        assert (
-            native_asset_inputs(manifest, schemas, replace(info, artifact_digest=""), trusted=True)
-            == {}
-        )
+        partners = {
+            remote: PartnerMetadata(
+                True, (), (), {"images": IMAGE_TYPE, "mask": MASK_TYPE}, "image"
+            )
+        }
+        allowed = {remote: partners[remote].native_asset_inputs}
         registry = TypeRegistry()
         register_core_types(registry)
         register_media_types(registry)
         worker = InProcessWorker(build_node_types([Source, Remote]), registry)
-        runtime = ExecutionRuntime(worker=worker, schemas=schemas, native_asset_inputs=allowed)
+        runtime = ExecutionRuntime(
+            worker=worker, schemas=schemas, partner_nodes=partners, native_asset_inputs=allowed
+        )
         engine = Engine(
             schemas=schemas,
             registry=registry,
@@ -416,7 +742,9 @@ def test_native_partner_admission_is_host_scoped_and_revocable(tmp_path: Path) -
             }
         )
         assert (
-            partner_call_plan(graph, ["remote"], schemas, native_asset_inputs=allowed)["problems"]
+            partner_call_plan(
+                graph, ["remote"], schemas, partner_nodes=partners, native_asset_inputs=allowed
+            )["problems"]
             == []
         )
         assert partner_call_plan(graph, ["remote"], schemas)["problems"]
@@ -425,8 +753,6 @@ def test_native_partner_admission_is_host_scoped_and_revocable(tmp_path: Path) -
                 create_app(
                     lambda event: engine,
                     schemas,
-                    node_packs={remote: manifest.name},
-                    packs={manifest.name: info},
                 )
             )
         ) as client:
@@ -824,6 +1150,13 @@ def test_pending_return_cutoff_prevents_preparation_and_preserves_revocation(
                     worker=InProcessWorker(build_node_types([PartnerNode]), registry),
                     cache=MemoryLRUCache(),
                 )
+                runtime = replace(
+                    engine.pin_execution(),
+                    partner_nodes={
+                        PartnerNode.schema().node_type: PartnerMetadata(False, (), (), {}, None)
+                    },
+                )
+                engine._pin_execution = lambda: runtime
 
                 async def prepare(job: Job) -> None:
                     await manager.prepare_run(job, {"issuer": base, "id": str(uuid4())})
@@ -964,6 +1297,15 @@ def test_queue_cancellation_drains_consent_without_dispatch(action: str, deliver
                 worker=InProcessWorker(build_node_types([PartnerNode]), registry),
                 cache=MemoryLRUCache(),
             )
+            from dataclasses import replace
+
+            runtime = replace(
+                engine.pin_execution(),
+                partner_nodes={
+                    PartnerNode.schema().node_type: PartnerMetadata(False, (), (), {}, None)
+                },
+            )
+            engine._pin_execution = lambda: runtime
 
             async def prepare(job: Job) -> None:
                 await manager.prepare_run(job, {"issuer": base, "id": str(uuid4())})
@@ -1003,5 +1345,56 @@ def test_queue_cancellation_drains_consent_without_dispatch(action: str, deliver
                 await queue.close()
                 if closing is not None:
                     await closing
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("cleanup_failed", [False, True])
+def test_duplicate_cancel_preserves_cleanup_failure(cleanup_failed: bool) -> None:
+    async def scenario() -> None:
+        entered, finishing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def prepare(job: Job) -> None:
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if cleanup_failed:
+                    raise ExecutionError(
+                        NodeError("node", "test.node", "cleanup unconfirmed")
+                    ) from None
+                raise
+
+        async def finish(run_id: str) -> None:
+            finishing.set()
+            await release.wait()
+
+        registry = TypeRegistry()
+        register_core_types(registry)
+        engine = Engine(
+            schemas={},
+            registry=registry,
+            worker=InProcessWorker({}, registry),
+            cache=MemoryLRUCache(),
+        )
+        queue = JobQueue(engine, prepare_job=prepare, finish_run=finish)
+        queue.start()
+        try:
+            job = queue.submit("client", "pending", Graph({}), [])
+            await asyncio.wait_for(entered.wait(), 5)
+            queue.cancel("client", "pending")
+            await asyncio.wait_for(finishing.wait(), 5)
+            queue.cancel("client", "pending")
+            await asyncio.sleep(0)
+            release.set()
+            assert job.task is not None
+            await asyncio.gather(job.task, return_exceptions=True)
+            assert job.state == ("failed" if cleanup_failed else "cancelled")
+            assert (job.error or {}).get("message") == (
+                "cleanup unconfirmed" if cleanup_failed else None
+            )
+        finally:
+            release.set()
+            await queue.close()
 
     run_scenario(scenario())

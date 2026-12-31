@@ -20,6 +20,7 @@ import pytest
 from aiohttp import ClientResponse
 from aiohttp.test_utils import TestClient, TestServer
 from dinkster_caches import BudgetedDiskCAS
+from dinkster_engine import ExecutionError
 from dinkster_engine.control import EngineRunContext
 from dinkster_graph import Graph, GraphNode, Link, graph_to_wire
 from dinkster_memory import GovernorReservationService, MemoryGovernor
@@ -615,7 +616,7 @@ def test_cancellation_during_disconnect_is_applied_before_rebind(tmp_path: Path)
             session._writer.transport.abort()
             await wait_for_connected(composer, "box1", False)
             run.cancel()
-            with pytest.raises(asyncio.CancelledError):
+            with pytest.raises(ExecutionError, match="cancellation is unconfirmed"):
                 await run
             outcome = await composer.reattach_remote(spec)
             assert outcome.same_instance is True

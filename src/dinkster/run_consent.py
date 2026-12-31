@@ -26,7 +26,6 @@ from dinkster_server.auth import (
     principal_for,
 )
 from dinkster_server.journal import JournalStore
-from dinkster_server.partner_runs import PARTNER_SELECTORS
 from dinkster_server.projects import PROJECTS_KEY, project_for_run
 from dinkster_server.queue import TERMINAL_STATES, Job
 from dinkster_server.routes.execution import run_consent_routes
@@ -221,7 +220,7 @@ class EngineRunConsent:
         if self.services.partner_mode != "real" or self.runs.services != self.services:
             return None
         return {
-            "nodeTypes": sorted(set(node_types).intersection(PARTNER_SELECTORS)),
+            "nodeTypes": sorted(node_types),
             "identityOrigin": self.services.identity_base,
         }
 

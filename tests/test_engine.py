@@ -31,6 +31,7 @@ from dinkster_protocol import (
     CachedResult,
     SavedArtifact,
 )
+from dinkster_protocol.partner_operations import PartnerMetadata
 from dinkster_schema import (
     Group,
     Input,
@@ -1268,6 +1269,7 @@ def save_graph() -> Graph:
         "dinkster.remote.nanobanana3.image",
         "dinkster.remote.kling45.video",
         "dinkster.remote.seedance26.video",
+        "dinkster.remote.future.quality-model",
         "dinkster.remote.nanobanana.image",
         "test.side_effect",
     ],
@@ -1307,7 +1309,17 @@ def test_generation_reuses_only_live_successful_same_context_outputs(node_type: 
         register_core_types(registry)
         worker = InProcessWorker(build_node_types((Source, Generate)), registry)
         runtime = ExecutionRuntime(
-            worker=worker, partner_generation_scope="session/account/project"
+            worker=worker,
+            partner_generation_scope="session/account/project",
+            partner_nodes={
+                node_type: PartnerMetadata(
+                    node_type not in {"dinkster.remote.nanobanana.image", "test.side_effect"},
+                    (),
+                    (),
+                    {},
+                    None,
+                )
+            },
         )
         engine = Engine(
             schemas=build_schemas((Source, Generate)),

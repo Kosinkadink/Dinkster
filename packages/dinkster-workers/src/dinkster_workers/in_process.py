@@ -165,10 +165,12 @@ async def await_task_settlement[T](task: asyncio.Future[T]) -> T:
             pass
     if cancelled:
         if not task.cancelled():
-            # A discarded failure can keep native weights alive through its frame locals.
             error = task.exception()
-            if error is not None and error.__traceback__ is not None:
-                traceback.clear_frames(error.__traceback__)
+            if error is not None:
+                # Preserve cleanup failure without retaining native frame locals.
+                if error.__traceback__ is not None:
+                    traceback.clear_frames(error.__traceback__)
+                raise error.with_traceback(None) from None
         raise asyncio.CancelledError
     return task.result()
 
@@ -274,8 +276,10 @@ class InProcessWorker:
         reservations: ReservationService | None = None,
         planner: ReservationPlanner | None = None,
         schemas: Mapping[str, NodeSchema] | None = None,
+        partner_catalog: object = None,
     ) -> None:
         self._node_types = dict(node_types)
+        self.partner_catalog = partner_catalog
         self._reservations = reservations
         self._planner = planner
         self._governor: MemoryGovernor | None = None

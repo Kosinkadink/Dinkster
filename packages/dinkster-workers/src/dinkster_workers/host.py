@@ -541,6 +541,7 @@ def load_pack(
                 manifest.choices_entry,
                 manifest.consumers_entry,
                 manifest.reservations_entry,
+                manifest.partner_catalog_entry,
             )
             if entry is not None
         )
@@ -622,6 +623,7 @@ def load_pack(
         # served per fetch by the in-process worker itself.
         choices = load_choices(manifest, resolve=resolve_pack_entry)
         consumers = load_consumers(manifest, resolve=resolve_pack_entry)
+        partner_catalog = load_partner_catalog(manifest, resolve=resolve_pack_entry)
         # Boundary workers acquire their lease in serve_connection instead.
         planner = (
             load_planner(manifest, resolve=resolve_pack_entry) if reservations is not None else None
@@ -652,6 +654,7 @@ def load_pack(
                 )
             ),
             schemas=default_schemas,
+            partner_catalog=partner_catalog,
         )
         arm_workers: dict[str, InProcessWorker] = {}
         declared_arms = dict(manifest.arms)
@@ -799,6 +802,17 @@ class LoadedChoices(NamedTuple):
 
     static: dict[str, tuple[str, ...]]
     lazy: dict[str, Callable[[], Sequence[str]]]
+
+
+def load_partner_catalog(
+    manifest: PackManifest, *, resolve: Callable[[str], object] | None = None
+) -> object:
+    if manifest.partner_catalog_entry is None:
+        return None
+    provider = (resolve or resolve_entry)(manifest.partner_catalog_entry)
+    if not callable(provider):
+        raise ManifestError("partner_catalog entry must be callable")
+    return provider()
 
 
 def load_choices(
@@ -1216,6 +1230,7 @@ async def serve_connection(
     terminal_invocations: set[str] = set()
     cancellation_events: dict[str, threading.Event] = {}
     run_contexts: dict[str, BoundaryRunContext] = {}
+    abandoned_partner_replies: dict[tuple[str, str], None] = {}
     # In-flight stageAssets requests: requestId -> (task, abort event). The
     # event reaches into the fetch thread (checked between chunks), so a
     # cancelStage stops the download at the next chunk boundary and the
@@ -1406,6 +1421,10 @@ async def serve_connection(
         "lazyStatus": True,
         "imageStorageFloat16": True,
         "partnerOperations": PARTNER_OPERATIONS_VERSION,
+        "cancellationAcknowledgements": True,
+        **(
+            {"partnerCatalog": worker.partner_catalog} if worker.partner_catalog is not None else {}
+        ),
         **({"softHandles": True} if use_soft_handles else {}),
         # This process lifetime's identity: the same token resident codecs
         # stamp as RESOURCE_OWNER_META_KEY on the envelopes they produce, so
@@ -2088,7 +2107,10 @@ async def serve_connection(
                 produced_context.close()
                 context = run_contexts.pop(invocation_id, None)
                 if context is not None:
-                    context.close()
+                    for request_id in context.close():
+                        abandoned_partner_replies[invocation_id, request_id] = None
+                    while len(abandoned_partner_replies) > 1024:
+                        abandoned_partner_replies.pop(next(iter(abandoned_partner_replies)))
                 inflight_control_refs.pop(invocation_id, None)
                 if result_send_locked:
                     result_transfer_lock.release()
@@ -3325,9 +3347,12 @@ async def serve_connection(
                     future.set_result((header, blobs))
             elif kind == "runControlResult":
                 invocation_id = header.get("invocationId")
-                if type(invocation_id) is not str:
+                request_id = header.get("requestId")
+                if type(invocation_id) is not str or type(request_id) is not str:
                     raise BoundaryError("run control response identity is malformed")
                 context = run_contexts.get(invocation_id)
+                if context is None and (invocation_id, request_id) in abandoned_partner_replies:
+                    continue
                 if context is None or not context.accept(header, blobs):
                     raise BoundaryError("run control response names no pending request")
             elif kind == "rebind":
@@ -3438,31 +3463,37 @@ async def serve_connection(
                     await asyncio.gather(stage_entry[0], return_exceptions=True)
             elif kind == "cancel":
                 invocation_id = str(header.get("invocationId"))
-                cancel_key: InvocationKey | None = None
+                cancel_key = InvocationKey.from_header(header)
                 if resume is not None:
-                    cancel_key = InvocationKey.from_header(header)
                     if resume.key_for_invocation(invocation_id) != cancel_key:
                         raise BoundaryError("cancel names no resumable invocation")
                 cancellation = cancellation_events.get(invocation_id)
                 if cancellation is not None:
                     cancellation.set()
                 task = tasks.get(invocation_id)
-                if task is not None:
+                if task is not None and not task.cancelling():
                     task.cancel()
-                if resume is not None and cancel_key is not None:
 
-                    async def complete_cancel(
-                        invocation_task: asyncio.Task[None] | None,
-                        key: InvocationKey,
-                    ) -> None:
-                        if invocation_task is not None:
-                            await asyncio.gather(invocation_task, return_exceptions=True)
+                async def complete_cancel(
+                    invocation_task: asyncio.Task[None] | None,
+                    key: InvocationKey,
+                ) -> None:
+                    if invocation_task is not None:
+                        await asyncio.gather(invocation_task, return_exceptions=True)
+                    if resume is not None:
                         finish_resumable_cancellation(key.invocation_id)
-                        await send({"type": "cancelAck", **key.to_wire()})
+                    await send(
+                        {
+                            "type": "cancelAck",
+                            **key.to_wire(),
+                            "confirmed": invocation_task is not None
+                            and invocation_task.cancelled(),
+                        }
+                    )
 
-                    cancel_task = asyncio.create_task(complete_cancel(task, cancel_key))
-                    shed_tasks.add(cancel_task)
-                    cancel_task.add_done_callback(shed_tasks.discard)
+                cancel_task = asyncio.create_task(complete_cancel(task, cancel_key))
+                shed_tasks.add(cancel_task)
+                cancel_task.add_done_callback(shed_tasks.discard)
             elif kind == "memoryPressureResult":
                 pressure.reply(header)
             elif kind == "memoryGrant":
@@ -3599,6 +3630,8 @@ async def serve_connection(
     finally:
         codec.clear_handles()
         pressure.close()
+        for context in run_contexts.values():
+            context.close()
         pending = (
             list(tasks.values())
             + list(shed_tasks)

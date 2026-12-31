@@ -103,7 +103,7 @@ from dinkster_protocol import (
     resolve_attention_runtime_status,
     use_transient_cache_writes,
 )
-from dinkster_protocol.partner_operations import PARTNER_GENERATION_NODES, PartnerOperation
+from dinkster_protocol.partner_operations import PartnerMetadata, PartnerOperation
 from dinkster_protocol.run_control import InvocationLease
 from dinkster_schema import (
     ColorWidget,
@@ -340,6 +340,8 @@ class ExecutionRuntime:
     graph_compiler_registry: GraphCompilerRegistrySnapshot = GraphCompilerRegistrySnapshot()
     graph_compile_transport: GraphCompileTransport | None = None
     schemas: Mapping[str, NodeSchema] | None = None
+    partner_nodes: Mapping[str, PartnerMetadata] = field(default_factory=dict[str, PartnerMetadata])
+    """Host-validated Gateway policy, pinned with the installed schema generation."""
     native_asset_inputs: Mapping[str, Mapping[str, str]] = field(
         default_factory=dict[str, Mapping[str, str]]
     )
@@ -2312,7 +2314,8 @@ class Engine:
             for output in schema.outputs
         )
         generation_scope = self._runtime().partner_generation_scope
-        generation = generation_scope is not None and node.node_type in PARTNER_GENERATION_NODES
+        partner = self._runtime().partner_nodes.get(node.node_type)
+        generation = generation_scope is not None and partner is not None and partner.generation
         generation_identity = json.dumps((generation_scope, label)) if generation else None
         key = self._cache_key(
             schema,
@@ -3521,12 +3524,16 @@ class Engine:
                     else selected,
                 )
             await asyncio.gather(*(ensure_node(node_id) for node_id in initial_targets))
-        except BaseException:
+        except BaseException as exc:
             for task in tasks.values():
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(*tasks.values(), return_exceptions=True)
+            settled = await asyncio.gather(*tasks.values(), return_exceptions=True)
             produced.clear()
+            if isinstance(exc, asyncio.CancelledError):
+                for result in settled:
+                    if isinstance(result, Exception):
+                        raise result from None
             raise
         finally:
             controls.close()
