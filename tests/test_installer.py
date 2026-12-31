@@ -536,8 +536,12 @@ def test_unsealed_generation_catalog_preparation(
         prepare_pack_catalogs(generation, ("healthy",) if hosted else ())
 
     if problem in {"missing", "tampered", "sealed", "legacy-sealed", "import"}:
-        with pytest.raises(EnvironmentError, match="pack catalog preparation failed"):
+        with pytest.raises(EnvironmentError, match="pack catalog preparation failed") as error:
             invoke()
+        if problem == "import":
+            summary, _, details = str(error.value).partition("Review companion pack updates")
+            assert "healthy" in summary and "catalog import refused" in summary
+            assert "entry.unresolvable" in details
         assert not catalog_path(manifest).exists()
     else:
         with monkeypatch.context() as host:
