@@ -40,7 +40,9 @@ TOOLS_ARCHIVES = frozenset(
     f"dinkster-tools-{platform}.zip"
     for platform in ("linux-x86_64", "windows-x86_64", "macos-arm64")
 )
-_REQUIRED = frozenset({"records.coordination", "grants.sources"})
+# The launcher supplies prior publishers even when the restored engine predates
+# that binding. Its manifest alone cannot establish helper compatibility.
+_REQUIRED = frozenset({"records.coordination", "grants.sources", "results.sources"})
 
 
 @dataclass(frozen=True)

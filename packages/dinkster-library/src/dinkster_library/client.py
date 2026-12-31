@@ -56,6 +56,7 @@ CAPABILITIES = (
     "results.offers",
     "results.offers.put_many",
     "results.renditions",
+    "results.sources",
     "results.terminal",
     "settings",
     "cleanup.policy",

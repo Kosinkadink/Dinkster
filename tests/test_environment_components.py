@@ -368,6 +368,18 @@ def test_explicit_tools_selection_installs_real_helper_without_engine_payloads(
     assert not list((project / "tools").rglob("dinkster_library/__pycache__"))
     assert (mirror / "channels/nightly.json").read_bytes() == channel_json(initial, "nightly")
 
+    # A retained API 1 helper may predate the launcher's prior-publisher binding.
+    pointer = project / "library-tools.json"
+    before = pointer.read_bytes()
+    retained = next((project / "tools").rglob("dinkster_library/client.py"))
+    retained.write_bytes(retained.read_bytes().replace(b'"results.sources",', b""))
+    assert library_command(project, engine, sources=ordinary, acquire=False) == current
+    with pytest.raises(EnvironmentError, match="update tools first"):
+        library_command(project, engine, sources=sources, acquire=False)
+    with pytest.raises(EnvironmentError, match="lacks capabilities: results.sources"):
+        library_command(project, engine, sources=sources)
+    assert pointer.read_bytes() == before
+
 
 @pytest.mark.parametrize(
     "fault",
