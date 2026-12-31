@@ -120,8 +120,17 @@ revoke to disable Home. The latter two work locally without Identity.
 After enrollment, sign in as the enrolled owner on the selected installation.
 Use `dinkster remote-access` with these commands on Home:
 
-1. `allow-project --root ROOT --project ID --uid UID` enables discovery for
-   one project, replacing the previous approval. Refresh the remote picker.
+For owner-only discovery, use `allow-discovery --root ROOT --project ID --uid UID`.
+This replaces any previous project and run approval with `assets:read` for that
+project UID only. Refresh the remote picker to see the project ID, UID and name.
+It grants no job access or run destination. Use `withdraw-run --root ROOT` to
+stop discovery even offline.
+
+To authorize a saved run instead:
+
+1. `allow-project --root ROOT --project ID --uid UID` allows discovery,
+   `jobs:read` and `jobs:submit` for one project, replacing the previous
+   approval. Refresh the remote picker.
 2. `pending-run --root ROOT` shows the requesting grant, owner, enrollment,
    Home and selection. Check them before using the challenge.
 3. `approve-run --root ROOT --challenge CHALLENGE --uid UID --record RECORD

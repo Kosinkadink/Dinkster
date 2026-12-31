@@ -123,17 +123,31 @@ def test_installed_binding_ends_on_consent_loss_or_supervisor_shutdown(tmp_path,
                 lambda *_: ("session", subject),
             )
             args = ["allow-project", "--root", str(active), "--project", "film", "--uid"]
+            discovery = ["allow-discovery", *args[1:]]
             assert remote_home.main([*args, uid]) == 1
+            assert remote_home.main([*discovery, uid]) == 1
             subject = "alice"
             assert remote_home.main([*args, "replaced"]) == 1
+            assert remote_home.main([*discovery, "replaced"]) == 1
             acl = active / "remote-run.toml"
             assert not acl.exists()
             assert remote_home.main([*args, uid]) == 0
             principal = load_authenticator(acl).principal(subject)
-            assert principal and set(principal.grants) == {"project:" + uid}
+            scope = "project:" + uid
+            assert principal and principal.grants == {
+                scope: {"assets:read", "jobs:read", "jobs:submit"}
+            }
+            approval = active / "remote-approval.json"
+            approval.write_text("{}")
+            assert remote_home.main([*discovery, uid]) == 0
+            assert not approval.exists()
+            principal = load_authenticator(acl).principal(subject)
+            assert principal and principal.grants == {scope: {"assets:read"}}
+            assert load_authenticator(acl).principal("bob") is None
             home.remote_access.set_enabled(False)
             assert home.enrollment.active(record["identity"]) is None
             assert remote_home.main([*args, uid]) == 1
+            assert remote_home.main([*discovery, uid]) == 1
             assert remote_home.main(["withdraw-run", "--root", str(active)]) == 0
             assert not acl.exists()
         await home.close()
@@ -436,6 +450,19 @@ def test_inventory_uses_live_home_selection_and_project_grants(
                     with pytest.raises(EndpointError) as denied:
                         await relay.read(discovery)
                     assert denied.value.status == 403
+                    with pytest.raises(EndpointError) as refused_run:
+                        await relay.submit(
+                            "denied",
+                            {
+                                "clientId": "client",
+                                "jobId": "job",
+                                "project": "visible",
+                                "expectedProjectUid": replacement["uid"],
+                                "expectedEnvironmentId": engine_id,
+                                "destination": environment["runDestination"],
+                            },
+                        )
+                    assert refused_run.value.status == 409
                     person = Principal(
                         "alice", {new_scope: frozenset({"assets:read", "jobs:submit"})}
                     )

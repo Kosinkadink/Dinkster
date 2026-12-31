@@ -35,14 +35,19 @@ def withdraw(root: Path) -> None:
         (root / name).unlink(missing_ok=True)
 
 
-def allow_project(root: Path, library: LibraryClient, subject: str, project: str, uid: str) -> None:
+def allow_project(
+    root: Path, library: LibraryClient, subject: str, project: str, uid: str, *, allow_jobs: bool
+) -> None:
     _check_project(library, project, uid)
     withdraw(root)
+    capabilities = ["assets:read"]
+    if allow_jobs:
+        capabilities.extend(["jobs:read", "jobs:submit"])
     atomic_write(
         root / "remote-run.toml",
         f'version=1\n[[tokens]]\ntoken="{secrets.token_hex(32)}"\n'
         f"principalId={json.dumps(subject)}\n[tokens.grants]\n"
-        f'{json.dumps("project:" + uid)}=["assets:read","jobs:read","jobs:submit"]\n',
+        f"{json.dumps('project:' + uid)}={json.dumps(capabilities)}\n",
         mode=0o600,
     )
 
@@ -107,12 +112,16 @@ def _owner(args: argparse.Namespace, account: AccountSession) -> None:
         atomic_write(approval_dir / grant, json.dumps(approval), mode=0o600)
         print(json.dumps(result))
         return
-    if args.operation == "allow-project":
+    if args.operation in {"allow-discovery", "allow-project"}:
         if not args.project or not args.uid:
             raise AccountError("Choose --project and its exact --uid")
+        allow_jobs = args.operation == "allow-project"
         with LibraryClient(Path(library_root(root))) as library:
-            allow_project(root, library, identity[1], args.project, args.uid)
-        print("Project discovery allowed. Refresh the remote picker before approving a run.")
+            allow_project(root, library, identity[1], args.project, args.uid, allow_jobs=allow_jobs)
+        if allow_jobs:
+            print("Project job access allowed. Refresh the remote picker before approving a run.")
+        else:
+            print("Owner project discovery allowed without job access.")
         return
     pending = json.loads(read_text(request))
     if (
@@ -162,6 +171,7 @@ def main(argv: list[str] | None = None) -> int:
         return consent_main(argv)
     parser = argparse.ArgumentParser(description=__doc__)
     owner = (
+        "allow-discovery",
         "allow-project",
         "pending-run",
         "approve-run",
