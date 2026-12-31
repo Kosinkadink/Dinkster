@@ -301,12 +301,27 @@ def test_pack_install_uses_first_ingress_authority_without_replacing_agent_owner
 def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import json
+
     authority = MachineAuthority()
     monkeypatch.setenv(SUPERVISOR_KEY_ENV, authority.public_key)
 
     async def scenario() -> None:
         composer = ServingComposer()
         composition = composer.composition
+        prior = LibraryClient(tmp_path / "library")
+        prior.call("references.engine.attach", engine="34" * 16)
+        old_store = LibraryStore(prior)
+        monkeypatch.setenv(
+            "DINKSTER_RESULT_SOURCES",
+            json.dumps(
+                {
+                    "publisher": "12" * 16,
+                    "sources": ["34" * 16],
+                    "library": str((tmp_path / "library").resolve()),
+                }
+            ),
+        )
         helper = LibraryClient(tmp_path / "library")
         helper.call("references.engine.attach", engine="12" * 16)
         library = ServerLibrary(AssetVault(tmp_path / "vault"), LibraryStore(helper))
@@ -434,10 +449,11 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
                             {"type": "job_state", "jobRef": run_id, "state": "completed"},
                             scope="local",
                         )
-                        offer = library.store.offer_result_assets(
+                        store = library.store if run_id == job.run_id else old_store
+                        offer = store.offer_result_assets(
                             "local", run_id, 1, "n", "out", 1, [], complete=True
                         )
-                        library.store.publish_terminal_result(
+                        store.publish_terminal_result(
                             "local",
                             run_id,
                             1,
@@ -447,6 +463,7 @@ def test_installed_target_uses_its_own_authentication_and_keeps_home_selection(
                             artifacts_complete=True,
                         )
                         run_resources.append((project, run_id, offer.token))
+                prior.close()
                 await journal.flush()
                 target = create_supervisor_app(
                     EngineLink(state="ready", base_url=str(engine.make_url("")).rstrip("/")),

@@ -354,6 +354,92 @@ def test_managed_state_selection_requires_helper_capability(
         assert not (tmp_path / "engine-state").exists()
 
 
+def test_downgrade_reads_prior_publications_without_writing_as_their_owner(tmp_path: Path) -> None:
+    from dinkster_store import library_lock
+
+    library = tmp_path / "library"
+    package = tmp_path / "dinkster"
+    package.mkdir()
+    (package / "__init__.py").touch()
+    (package / "serve.py").write_text("""
+import json
+import sys
+from pathlib import Path
+from dinkster_library import LibraryClient
+from dinkster_store.library_lock import prepare_records
+
+library, action, _, state = sys.argv[1:]
+_, publisher = prepare_records(Path(library), Path(state))
+with LibraryClient(Path(library)) as helper:
+    helper.call('references.engine.attach', engine=publisher)
+    token = 'ab' * 16
+    if action == 'publish':
+        helper.call('results.offers.put', scope='local', offer=dict(token=token, jobRef='old',
+            attemptId=1, nodeId='n', outputId='image', publication=1, digests=[], complete=True))
+        helper.call('results.terminal.put', scope='local', jobRef='old', attemptId=1,
+            tokens=[token], state='completed', identity={}, artifactsComplete=True)
+    result = helper.call('results.terminal.get', scope='local', jobRef='old')['result']
+    offer = helper.call('results.offers.get', scope='local', token=token)['offer']
+    if action == 'unrelated':
+        assert result is None and offer is None
+    else:
+        assert result and offer and result['resultOffers']['n']['image'] == offer
+        assert helper.call('results.terminal.get', scope='other', jobRef='old')['result'] is None
+        if action == 'read':
+            assert result['engine'] != publisher
+            assert helper.call('results.renditions.put', scope='local', token=token,
+                cacheKey='new', rendition={'documentDigest':'blake3:'+'01'*32, 'digests':[]}
+            ) == {'created': False, 'rendition': None}
+    print(json.dumps([state, result, offer]))
+""")
+    old, new = ("sha256:" + char * 64 for char in "ab")
+    published: list[object] = []
+
+    def launch(snapshot: int, release: str, action: str, name: str = "main") -> str:
+        readers = [old] if release == old else [old, new]
+        output = subprocess.check_output(
+            [
+                sys.executable,
+                library_lock.__file__,
+                str(library),
+                "test",
+                "--engine-state",
+                str(tmp_path / name),
+                str(snapshot),
+                json.dumps({"engine": release, "readers": readers}),
+                "--",
+                str(library),
+                action,
+            ],
+            env={
+                **os.environ,
+                "PYTHONPATH": str(tmp_path),
+                "DINKSTER_ENGINE_IDENTITY": json.dumps({"environment": "12" * 16}),
+            },
+            text=True,
+            timeout=30,
+        )
+        state, *documents = json.loads(output)
+        if action == "publish":
+            published.extend(documents)
+        elif action == "read":
+            assert documents == published
+        return state
+
+    original = launch(2, new, "publish")
+    sentinel = Path(original) / "private-work"
+    sentinel.write_bytes(b"original")
+    restored = launch(3, old, "read")
+    assert restored != original
+    assert launch(4, new, "read") == restored
+    again = launch(5, old, "read")
+    assert again not in (restored, original)
+    assert launch(6, new, "read") == again
+    assert launch(6, new, "read") == again
+    assert sentinel.read_bytes() == b"original"
+    launch(6, new, "unrelated", "other")
+
+
 def test_overlapping_managed_state_preserves_live_work_and_reuses_stopped_selection(
     tmp_path: Path,
 ) -> None:
@@ -368,7 +454,8 @@ from pathlib import Path
 from dinkster_store.library_lock import engine_lock, engine_state, LibraryInUse
 state, library, previous = map(Path, sys.argv[1:])
 engine = 'sha256:' + 'a' * 64
-with engine_state(state, library, 2, engine=engine, readers=(engine,)) as selected:
+with engine_state(state, library, 2, engine=engine, readers=(engine,)) as (selected, sources):
+    assert not sources
     assert selected != previous
     (selected / 'work').write_bytes(b'candidate work')
     try:
@@ -378,7 +465,7 @@ with engine_state(state, library, 2, engine=engine, readers=(engine,)) as select
         pass
     print(selected, flush=True)
 """
-    with engine_state(state, library, 1, engine=engine, readers=(engine,)) as previous:
+    with engine_state(state, library, 1, engine=engine, readers=(engine,)) as (previous, _):
         (previous / "work").write_bytes(b"old client work")
         completed = subprocess.run(
             [sys.executable, "-c", script, str(state), str(library), str(previous)],
@@ -391,7 +478,7 @@ with engine_state(state, library, 2, engine=engine, readers=(engine,)) as select
         assert selected.parent == state
         assert (selected / "work").read_bytes() == b"candidate work"
         assert (previous / "work").read_bytes() == b"old client work"
-        with engine_state(state, library, 3, engine=engine, readers=(engine,)) as resumed:
+        with engine_state(state, library, 3, engine=engine, readers=(engine,)) as (resumed, _):
             assert resumed == selected
             assert (resumed / "work").read_bytes() == b"candidate work"
         assert (previous / "work").read_bytes() == b"old client work"
@@ -408,7 +495,7 @@ def test_managed_state_retries_refusal_without_library(
     if created_before_refusal:
         library.mkdir()
     with pytest.raises(RuntimeError, match="record migration refused"):
-        with engine_state(state, library, 7, engine=engine, readers=(engine,)) as selected:
+        with engine_state(state, library, 7, engine=engine, readers=(engine,)) as (selected, _):
             sentinel = selected / "private-work"
             sentinel.write_bytes(b"unfinished work")
             raise RuntimeError("record migration refused")
@@ -420,7 +507,7 @@ def test_managed_state_retries_refusal_without_library(
         library.rmdir()
     assert not library.exists()
 
-    with engine_state(state, library, 7, engine=engine, readers=(engine,)) as retried:
+    with engine_state(state, library, 7, engine=engine, readers=(engine,)) as (retried, _):
         assert retried == state / record["directory"]
         assert (retried / "private-work").read_bytes() == b"unfinished work"
         assert json.loads(marker.read_text()) == record
@@ -429,7 +516,8 @@ def test_managed_state_retries_refusal_without_library(
 
 
 @pytest.mark.parametrize(
-    "fault", ["unbound", "snapshot-type", "escape", "other-library", "missing-other-library"]
+    "fault",
+    ["unbound", "snapshot-type", "escape", "source", "other-library", "missing-other-library"],
 )
 def test_managed_state_refuses_unknown_or_incompatible_selection(
     tmp_path: Path, fault: str
@@ -454,6 +542,8 @@ def test_managed_state_refuses_unknown_or_incompatible_selection(
         record["lastSnapshot"] = True
     elif fault == "escape":
         record["directory"] = "../outside"
+    elif fault == "source":
+        record["resultSources"] = ["../other/" + retained.name]
     elif fault in {"other-library", "missing-other-library"}:
         other = tmp_path / "other-library"
         if fault == "other-library":
