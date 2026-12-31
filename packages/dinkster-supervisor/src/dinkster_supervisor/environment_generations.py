@@ -19,6 +19,8 @@ from typing import cast
 from blake3 import blake3
 from dinkster_store import object_entries, object_path, pack_archive_path, pack_label
 from dinkster_store.primitives import filesystem_path, open_read, read_bytes, read_text
+from packaging.utils import parse_wheel_filename
+from packaging.version import Version
 
 from .environment_constraints import (
     installed_wheel_origins,
@@ -521,6 +523,37 @@ def restore_pack_sources(
             )
 
 
+def validate_sampling(sources: dict[str, object], inference: str | None) -> None:
+    """Older Sampling releases omitted their inference API requirement."""
+    for row in cast("list[dict[str, str]]", sources["packs"]):
+        if row["pack"] != "dinkster-sampling" or row["publisher"] != "dinkster":
+            continue
+        modern = Version(row["version"]) >= Version("0.0.36")
+        if modern != (inference is not None and Version(inference) >= Version("0.1.22")):
+            raise EnvironmentError(
+                f"dinkster-sampling {row['version']} is incompatible with "
+                f"dinkster-inference {inference or 'absent'}. "
+                "Check the registry and retry with dinkster-sampling >= 0.0.36 "
+                "and dinkster-inference >= 0.1.22 together."
+            )
+
+
+def validate_installed_sampling(generation: Path, sources: dict[str, object]) -> None:
+    rows = cast("list[dict[str, str]]", sources["packs"])
+    if not any(row["pack"] == "dinkster-sampling" for row in rows):
+        return
+    wheels = cast(
+        "list[dict[str, str]]", read_document(generation / "installed-wheels.json")["wheels"]
+    )
+    inference = None
+    for wheel in wheels:
+        name, version, _, _ = parse_wheel_filename(wheel["filename"])
+        if name == "dinkster-inference":
+            inference = str(version)
+            break
+    validate_sampling(sources, inference)
+
+
 def stage_pack_sources(generation: Path, *, catalog_lock: Path, artifacts: Path) -> tuple[str, ...]:
     """Run source admission in the unsealed target, never in the supervisor interpreter."""
     if not all(path.is_absolute() for path in (generation, catalog_lock, artifacts)):
@@ -566,6 +599,8 @@ def stage_pack_sources(generation: Path, *, catalog_lock: Path, artifacts: Path)
         raise EnvironmentError(f"pack source staging refused: {details}")
     if not (generation / "dinkster.lock").is_file():
         raise EnvironmentError("pack source staging did not write the installed source lock")
+    if "dinkster-sampling" in names:
+        validate_installed_sampling(generation, read_document(generation / "dinkster.lock"))
     return tuple(cast("list[str]", names))
 
 
@@ -842,8 +877,27 @@ def prepare_registry_inputs(
             raise EnvironmentError(
                 "target registry preparation returned inconsistent source inputs"
             )
+        required = {
+            "dinkster-models",
+            "dinkster-conditioning",
+            "dinkster-latent",
+            "dinkster-sampling",
+            "dinkster-image",
+        }
+        unavailable = cast("dict[str, str]", unavailable)
+        missing = required.intersection(unavailable)
+        if missing:
+            details = "; ".join(
+                f"{name}: {unavailable[name].removeprefix(name + ': ')}" for name in sorted(missing)
+            )
+            raise EnvironmentError(
+                f"Standard setup requires compatible quickstart packs: {details}. "
+                "Check the registry connection and retry setup."
+            )
+        selected_sources = read_document(catalog)
+        validate_installed_sampling(scratch / "engine", selected_sources)
         if reviewed is not None:
-            admitted = cast("list[dict[str, str]]", read_document(catalog)["packs"])
+            admitted = cast("list[dict[str, str]]", selected_sources["packs"])
             # Claims are derived from the digest-checked wheel during admission.
             if [dict(row, claims=[]) for row in admitted] != [
                 dict(row, claims=[]) for row in reviewed
@@ -852,7 +906,7 @@ def prepare_registry_inputs(
         if preflight is not None:
             preflight(scratch / "engine", catalog, artifacts)
         if pack_locks:
-            yield catalog, artifacts, pack_locks, cast("dict[str, str]", unavailable)
+            yield catalog, artifacts, pack_locks, unavailable
             return
         if prepare_locks is not None:
             raw_locks: object = [
@@ -896,7 +950,7 @@ def prepare_registry_inputs(
             ):
                 raise EnvironmentError("target registry preparation returned invalid lock paths")
             paths.append(path)
-        yield catalog, artifacts, tuple(paths), cast("dict[str, str]", unavailable)
+        yield catalog, artifacts, tuple(paths), unavailable
 
 
 def build_generation(
