@@ -81,8 +81,8 @@ def engine_state(
     *,
     engine: str,
     readers: tuple[str, ...],
-) -> Generator[Path]:
-    """Select working state using the tools' code before importing any engine."""
+) -> Generator[tuple[Path, Path]]:
+    """Select private working state and the stable path used to key library results."""
     library = library.resolve()
     if not root.is_absolute() or ".." in root.parts or type(snapshot) is not int or snapshot < 1:
         raise ValueError("engine state needs an absolute directory and a positive snapshot")
@@ -97,6 +97,7 @@ def engine_state(
         if marker.is_symlink() or marker.is_junction():
             raise ValueError("engine state selection must not be linked")
         selected = "working-" + uuid4().hex
+        results = selected
         record: dict[str, object] = {
             "format": "dinkster.engine-state-selection/1",
             "library": str(library),
@@ -109,6 +110,8 @@ def engine_state(
             stored_library = record.get("library")
             last_snapshot = record.get("lastSnapshot")
             directory = record.get("directory")
+            # Older selections keyed published results by the current working directory.
+            results = record.get("resultDirectory", directory)
             stored_engine = record.get("engine")
             if (
                 record.get("format") != "dinkster.engine-state-selection/1"
@@ -118,6 +121,8 @@ def engine_state(
                 or last_snapshot < 1
                 or not isinstance(directory, str)
                 or re.fullmatch(r"working-[a-f0-9]{32}", directory) is None
+                or not isinstance(results, str)
+                or re.fullmatch(r"working-[a-f0-9]{32}", results) is None
                 or not isinstance(stored_engine, str)
                 or re.fullmatch(r"sha256:[a-f0-9]{64}", stored_engine) is None
             ):
@@ -158,7 +163,9 @@ def engine_state(
             lifetime.enter_context(
                 engine_lock(root, "managed working state", filename=f".{selected}.lock")
             )
-        record.update(lastSnapshot=snapshot, directory=selected, engine=engine)
+        record.update(
+            lastSnapshot=snapshot, directory=selected, resultDirectory=results, engine=engine
+        )
         # Publish before stores open: a killed first use or downgrade can retry
         # its selected empty directory without touching the prior working files.
         with pending.open("w", encoding="utf-8") as stream:
@@ -166,7 +173,12 @@ def engine_state(
         replace_file(pending, marker)
         working.mkdir(mode=0o700, exist_ok=True)
         selection.close()
-        yield working
+        # Only the name participates in the key. Never follow or open old working files.
+        yield working, root.resolve() / results
+
+
+def _engine_id(environment: str, path: Path) -> str:
+    return hashlib.sha256((environment + "\n" + str(path)).encode()).hexdigest()[:32]
 
 
 def prepare_records(library: Path, state: Path) -> tuple[str, str]:
@@ -180,7 +192,7 @@ def prepare_records(library: Path, state: Path) -> tuple[str, str]:
             raise ValueError("invalid managed environment identity")
     else:
         raise ValueError("invalid managed environment identity")
-    engine = hashlib.sha256((environment + "\n" + str(state.resolve())).encode()).hexdigest()[:32]
+    engine = _engine_id(environment, state.resolve())
     journal = library / "record-migration.json"
     publication: object = json.loads(read_text(journal, "utf-8")) if journal.is_file() else None
     complete = (
@@ -285,7 +297,7 @@ if __name__ == "__main__":
                     forwarded = arguments[5:]
                     if any(value.split("=", 1)[0] == "--engine-state-root" for value in forwarded):
                         raise ValueError("managed engine state cannot be overridden")
-                    working = stack.enter_context(
+                    working, result_path = stack.enter_context(
                         engine_state(
                             Path(arguments[1]),
                             Path(library),
@@ -294,7 +306,10 @@ if __name__ == "__main__":
                             readers=readers,
                         )
                     )
-                    prepare_records(Path(library), working)
+                    environment, publisher = prepare_records(Path(library), working)
+                    os.environ["DINKSTER_RESULT_BINDING"] = (
+                        f"{publisher}:{_engine_id(environment, result_path)}"
+                    )
                     arguments = [*forwarded, "--engine-state-root", str(working)]
                 except (OSError, ValueError, subprocess.SubprocessError) as exc:
                     raise SystemExit(f"Cannot prepare engine state: {exc}") from exc
