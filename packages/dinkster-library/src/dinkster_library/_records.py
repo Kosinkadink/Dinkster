@@ -787,6 +787,13 @@ class Records:
             from ._results import results
 
             engine = self._references.engine_id
+            # Only this managed publisher inherits its predecessor's durable results.
+            # Reference manifests and lifetime locks still belong to each working state.
+            publisher, _, owner = os.environ.get("DINKSTER_RESULT_BINDING", "").partition(":")
+            if publisher == engine:
+                if re.fullmatch(r"[a-f0-9]{32}", owner) is None:
+                    raise LibraryError("invalid", "invalid managed result binding")
+                engine = owner
             if operation.endswith(".get"):
                 return results(self, engine, operation, arguments)
             with self._references.writing():
