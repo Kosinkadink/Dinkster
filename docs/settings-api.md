@@ -57,7 +57,7 @@ section in the same shape used by GET.
 | `aimdo-policy` | `"auto"`, `"on"`, or `"off"`; Aimdo provides partial weight offload on supported NVIDIA Linux and Windows workers and otherwise explicitly falls back to eager residency | on-worker-restart |
 | `dtype-policy` | `{"diffusion":"auto","textEncoder":"float16","vae":"float32"}`; each value is `"auto"`, `"float16"`, `"bfloat16"`, or `"float32"` | on-worker-restart |
 | `fp8-matmul` | Boolean | on-worker-restart |
-| `worker-comfy-args` | JSON array of strings, for example `["--preview-size","768"]` | on-worker-restart |
+| `worker-comfy-args` | JSON array of strings, for example `["--async-offload","2"]` | on-worker-restart |
 | `jobs` | `{"maxRunningJobs":2}` where the value is an integer >= 1 | live |
 | `logging` | `{"level":"info","overrides":{"dinkster.pack.a":"debug"}}` | live |
 | `execution-cache-ram` | `{"activeHeadroomBytes":"4G","inactiveHeadroomBytes":null,"capBytes":null}`; each value is bytes, a K/M/G/T string, or null for the default | live |
@@ -93,7 +93,9 @@ with the current effective policy, but does not alter an already running
 worker. `worker-comfy-args` follows the same reload seam: values persist
 immediately, and a replacement compat worker receives the complete array
 in order through explicit child argv. Values never travel through inherited
-environment variables.
+environment variables. Native workers skip `--extra-model-paths-config` and
+its paths before inference parsing. Only model locations and mount grants
+control native model discovery.
 
 `dtype-policy` selects diffusion, text-encoder, and VAE compute dtypes
 independently. Auto preserves each native family's safe default. Explicit
@@ -158,7 +160,7 @@ The persisted file uses category names directly:
   "aimdo-policy": "off",
   "dtype-policy": {"diffusion":"auto","textEncoder":"float16","vae":"float32"},
   "fp8-matmul": true,
-  "worker-comfy-args": ["--preview-size", "768"],
+  "worker-comfy-args": ["--async-offload", "2"],
   "jobs": {"maxRunningJobs": 2},
   "memory-headroom": 268435456
 }
