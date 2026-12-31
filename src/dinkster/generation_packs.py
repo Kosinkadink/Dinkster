@@ -650,7 +650,10 @@ def prepare_inference_process(
     unsandboxed: list[str] = []
 
     def lock_of(name: str) -> PackLock:
-        return PackLock.read(generation / "packs" / name / "pack-lock.json")
+        lock = PackLock.read(generation / "packs" / name / "pack-lock.json")
+        if lock.execution_id != name:
+            raise CompositionError(f"{name}: execution lock identity differs")
+        return lock
 
     def plan_shared(names: Sequence[str]) -> PackPlan:
         assert wheel_store is not None
@@ -788,13 +791,30 @@ def prepare_inference_process(
                     and Version(package.version) != Version(facts.versions[package.name])
                 ),
             )
+            locks = tuple(lock_of(name) for name in (*members, *unsandboxed))
+            shared = {**facts.versions, **{p.name: p.version for p in retained.packages}}
+            # Group imports expose sibling pack sources, not their private dependencies.
+            # Leave each member's own wheel in its plan so its metadata is checked.
+            sources = {
+                package.name: package.version
+                for lock in locks
+                for package in lock.packages
+                if package.name == lock.pack and package.wheels
+            }
             available = replace(
                 facts,
-                versions={**facts.versions, **{p.name: p.version for p in retained.packages}},
+                versions={**shared, **sources},
+                requirements={k: v for k, v in facts.requirements.items() if k not in sources},
             )
-            for name in (*members, *unsandboxed):
+            for lock in locks:
                 plan_pack(
-                    lock_of(name), available, variant=variant, own_environment_size=0
+                    lock,
+                    available,
+                    variant=variant,
+                    own_environment_size=0,
+                    wheel_store=wheel_store,
+                    offline=offline,
+                    overrides=(lock.pack,) if lock.pack in sources else (),
                 ).require_layering()
         else:
             for names in eligible:
@@ -824,7 +844,7 @@ def prepare_inference_process(
                     offline=offline,
                     uv=uv,
                 )
-        locks = tuple(lock_of(name) for name in (*members, *unsandboxed))
+            locks = tuple(lock_of(name) for name in (*members, *unsandboxed))
         origins = {
             wheel.sha256: wheel.registry
             for lock in locks
