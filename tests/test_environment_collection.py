@@ -2484,6 +2484,10 @@ def test_space_report_counts_shared_allocation_once_without_changing_project(
             assert refused.status == 503
             assert (await refused.json())["error"] == "space-unavailable"
             (root / "current").write_bytes(protected[root / "current"])
+            with (root / "current").open("rb") as stream:
+                os.fsync(stream.fileno())
+            recovered = await client.get(endpoint, params={"root": str(root)})
+            assert (await recovered.json())["space"]["allocatedBytes"] == expected
         finally:
             await client.close()
 

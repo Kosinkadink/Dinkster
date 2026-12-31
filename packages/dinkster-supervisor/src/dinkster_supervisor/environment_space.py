@@ -313,7 +313,10 @@ def _allocation(
     automatic_enabled: bool,
 ) -> dict[str, object]:
     files: dict[tuple[int, int], _File] = {}
-    observed: dict[Path, tuple[int, ...]] = {}
+    # Keep native names for the second stat pass, not a Path object per file.
+    observed: dict[str, tuple[int, ...]] = {}
+    explicit_names = {os.path.normcase(path) for path in explicit_paths}
+    group_names = {os.path.normcase(path): group for path, group in group_paths.items()}
     warnings: list[str] = []
     exclusive: dict[str, int] = defaultdict(int)
     shared: dict[str, int] = defaultdict(int)
@@ -343,23 +346,24 @@ def _allocation(
             if gc:
                 explicit += length
 
-    def visit(path: Path, owner: _Owner, parent_fd: int | None = None) -> None:
+    def visit(path: str, owner: _Owner, parent_fd: int | None = None, child_name: str = "") -> None:
         nonlocal total, automatic, explicit
-        if path in group_paths:
-            owner = _Owner(group_paths[path], owner.automatic, owner.explicit)
-        if path in explicit_paths:
+        key = os.path.normcase(path)
+        if key in group_names:
+            owner = _Owner(group_names[key], owner.automatic, owner.explicit)
+        if key in explicit_names:
             owner = _Owner(owner.group, owner.automatic, True)
-        name = path if parent_fd is None else path.name
+        name = path if parent_fd is None else child_name
         info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         signature = _signature(info)
         observed[path] = signature
         if sys.platform == "win32":
-            identity, item, children = _windows_allocation(path)
+            identity, item, children = _windows_allocation(Path(path))
             if stat.S_ISDIR(info.st_mode):
                 item.owners.append(owner)
                 account(item.allocated, [item], False)
                 for child in children:
-                    visit(path / child, owner)
+                    visit(os.path.join(path, child), owner)
             elif identity in files:
                 files[identity].owners.append(owner)
             else:
@@ -393,7 +397,7 @@ def _allocation(
                 if owner.explicit or owner.automatic:
                     explicit += size
                 for child in os.listdir(fd):
-                    visit(path / child, owner, fd)
+                    visit(os.path.join(path, child), owner, fd, child)
                 return
             identity = (info.st_dev, info.st_ino)
             if identity in files:
@@ -410,7 +414,7 @@ def _allocation(
 
     for path, owner in trees:
         try:
-            visit(path, owner)
+            visit(str(path), owner)
         except (OSError, ValueError) as exc:
             warnings.append(f"Allocation unavailable under {path}: {exc}")
     for item in files.values():
@@ -433,10 +437,10 @@ def _allocation(
             if not active[identity]:
                 del active[identity]
             previous = position
-    for path, signature in observed.items():
+    for filename, signature in observed.items():
         try:
-            if _signature(path.lstat()) != signature:
-                warnings.append(f"managed software changed during observation: {path}")
+            if _signature(os.lstat(filename)) != signature:
+                warnings.append(f"managed software changed during observation: {filename}")
         except OSError as exc:
             warnings.append(str(exc))
     complete = not warnings

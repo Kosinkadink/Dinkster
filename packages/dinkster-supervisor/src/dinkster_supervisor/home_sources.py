@@ -26,11 +26,13 @@ import asyncio
 import json
 import shutil
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from aiohttp import web
+from dinkster_store.http_endpoints import EndpointError
 
 from .environment_development import (
     development_selection,
@@ -66,6 +68,35 @@ def move_facts(root: Path, destination: str) -> dict[str, object]:
     except (OSError, ValueError) as error:
         result["refusal"] = refusal(error)
     return result
+
+
+class SpaceReports:
+    """Share only overlapping observations within one Home and setup job state."""
+
+    def __init__(self) -> None:
+        self.pending: dict[tuple[Path, object, object], asyncio.Task[object]] = {}
+
+    async def read(
+        self, root: Path, job: dict[str, object] | None, observe: Callable[[], object]
+    ) -> object:
+        # A refresh after an update or cleanup must not join the pre-change scan.
+        key = (root, (job or {}).get("id"), (job or {}).get("state"))
+        task = self.pending.get(key)
+        if task is None or task.done():
+            task = asyncio.create_task(asyncio.to_thread(observe))
+            self.pending[key] = task
+
+            def finished(done: asyncio.Task[object]) -> None:
+                if self.pending.get(key) is done:
+                    del self.pending[key]
+                if not done.cancelled():
+                    done.exception()  # Observe failures even if all readers disconnected.
+
+            task.add_done_callback(finished)
+        try:
+            return await asyncio.shield(task)
+        except (OSError, ValueError) as error:
+            raise EndpointError(503, "space-unavailable", str(error)) from error
 
 
 def destination_space(destination: str) -> dict[str, object]:
