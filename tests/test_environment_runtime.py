@@ -1310,7 +1310,7 @@ def test_managed_public_listener_persists_bindings_tls_and_browser_boundary(
 
 @pytest.mark.parametrize("grouped", [False, True])
 def test_managed_pack_selection_preserves_software_and_restores_ordinary_launch(
-    tmp_path: Path, grouped: bool
+    tmp_path: Path, grouped: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import asyncio
 
@@ -1511,6 +1511,12 @@ def test_managed_pack_selection_preserves_software_and_restores_ordinary_launch(
         assert preview.returncode == 0, preview.stdout + preview.stderr
         assert "runtimeOffline" not in json.loads(project.read_text())
         partner_import.unlink(missing_ok=True)
+        monkeypatch.delenv("DINKSTER_SERVICES", raising=False)
+        start_engine(tmp_path, 1, "main", port)
+        asyncio.run(probe({61, 62, 64}))
+        assert not partner_import.exists()
+        stop_engine(tmp_path, "main")
+        monkeypatch.setenv("DINKSTER_SERVICES", "qa")
         for mode in ("offline", "online"):
             applied = subprocess.run(
                 [*command, "network", mode, "--yes", "--json"], capture_output=True, text=True
