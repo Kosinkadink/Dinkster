@@ -689,35 +689,29 @@ alone does not enable runtime mount editing. Managed local `dinkster-env`
 launches also enable operator folder editing; direct server launches remain
 opt-in. A deliberately unconfigured library can still report `outputMount: null`.
 
-Model downloads use folders shared by all projects. Every engine, with or
-without a library, keeps them in `~/.dinkster/model-settings.sqlite`
-(`%USERPROFILE%\.dinkster\model-settings.sqlite` on Windows), or the same
-filename under `DINKSTER_HOME` when set. Its default
-location is `~/Dinkster/Models`, with ordinary ComfyUI subfolders including
-`checkpoints`, `loras`, `vae`, `text_encoders`, `diffusion_models`, `controlnet`,
-`upscale_models`, `embeddings`, and `clip_vision`. An existing `clip` folder is
-also recognized; new text encoders prefer `text_encoders`. The shared folders
-are visible in model pickers and do not live inside an environment library.
+### Use existing models
 
-The model settings file contains no credentials. To choose another download
-root or share an existing ComfyUI models tree, stop the engine, edit the file,
-and restart. Paths must be absolute. For example:
+1. As the operator, open **Storage > Add > Add a model folder**. If the action
+   is missing, check that the server allows folder changes. Direct launches
+   require a library root and [--allow-mount-changes](serve-cli.md#--allow-mount-changes).
+2. Choose the `ComfyUI/models` folder on the engine machine or enter its
+   absolute path. Check the detected subfolders, such as `checkpoints`, `loras`
+   and `vae`. For a single folder, select its model type when prompted.
+3. Set **Used by** to choose which projects can see the folder. Leave
+   **Download new models into this folder** off for read-only access.
+4. Select **Add folder**. Restart the engine if prompted. If you chose opt-in,
+   enable the folder for your project. Open **Browse** in the corresponding
+   loader, such as `Load Checkpoint`, and check that the model appears.
 
-```json
-{
-  "version": 1,
-  "downloadLocation": "downloads",
-  "locations": [
-    { "id": "downloads", "path": "/home/name/Models", "mode": "readwrite" },
-    { "id": "comfy", "path": "/home/name/ComfyUI/models", "mode": "read" }
-  ]
-}
-```
+Add each separate model location this way. A ComfyUI YAML file does not grant
+Dinkster access. Do not edit `model-settings.sqlite` directly.
 
-On Windows use paths such as `C:/Users/name/Models`. `downloadLocation` must
-name a writable location; other locations may be read-only or writable. Each
-location is a root containing the ComfyUI category subfolders, not an individual
-checkpoint folder. The default writable root is preferred for downloads.
+### Choose a download folder
+
+The default download root is `~/Dinkster/Models`. To use a different root,
+turn on **Download new models into this folder** when adding it. This grants
+write access and selects it for downloads. If all locations are read-only,
+there is no download destination.
 Existing files are not moved or renamed. Files with the same name but different
 content are preserved; a new download receives a digest suffix on collision.
 To find or delete a downloaded model, open its displayed download folder in
@@ -725,13 +719,15 @@ your file manager. Stop work that uses it before deleting it; Dinkster can ask
 to acquire it again when a workflow references it. A stock ComfyUI installation
 can use the same root without copying files or changing provider filenames.
 
+### Library mounts
+
 The library keeps per-project output and mount configuration. The
 managed engine initializes `<library-root>/mounts.toml`
 on first serve. With the default Dinkster home folder this is
 `~/.dinkster/library/mounts.toml` on Linux and macOS and
 `%USERPROFILE%\.dinkster\library\mounts.toml` on Windows.
-For a single model directory rather than a shared category tree, keep a
-project-specific read-only grant with an absolute path:
+For a general read-only file mount, use an absolute path. For model discovery
+by type, use [a model folder](#use-existing-models) instead.
 
 ```toml
 [mounts.models]
