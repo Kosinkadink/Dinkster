@@ -181,6 +181,7 @@ async def startup_generation(
                 state.mark_pack_failed(report_keys.pop(pack), detail)
                 _log.error("pack %s retracted: %s", pack, detail)
         surface = await staged.finish_startup()
+        await staged.prewarm_worker_groups(required_inference=True)
         epoch = await _publish_generation(state, surface)
         old = composer.adopt(staged)
         for key in report_keys.values():

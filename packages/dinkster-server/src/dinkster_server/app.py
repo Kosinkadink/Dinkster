@@ -333,6 +333,7 @@ from dinkster_store.http_policy import install_cors as install_http_cors
 from dinkster_store.http_policy import (
     install_response_compression,
     install_runtime_network_policy,
+    while_connected,
 )
 from dinkster_store.primitives import replace_file
 from dinkster_values import (
@@ -1481,8 +1482,10 @@ class ServerState:
         # protocol), /api/nodes' "composing" flag, and the composition_*
         # events. Hosts drive it through narrate_composition /
         # complete_composition; None means the surface is fully composed.
-        # Advisory - never gates any route.
         self.composition_progress: dict[str, object] | None = None
+        self.composition_failure: str | None = None
+        self.shutting_down = False
+        self.surface_changed = asyncio.Event()
         # Per-pack composition report, alive for the process lifetime: the
         # startup-error cache /api/composition serves. Keyed by pack label,
         # entries are {"state": "pending"} -> {"state": "announced",
@@ -1725,6 +1728,7 @@ class ServerState:
             client_id=None,
             droppable=False,
         )
+        self.surface_changed.set()
         return self.schema_epoch
 
     def publish_generation(
@@ -1822,6 +1826,7 @@ class ServerState:
             client_id=None,
             droppable=False,
         )
+        self.surface_changed.set()
         return self.schema_epoch
 
     async def _prepare_surface_validation(
@@ -2123,6 +2128,7 @@ class ServerState:
             client_id=None,
             droppable=False,
         )
+        self.surface_changed.set()
         return self.schema_epoch
 
     def seed_composition(self, labels: Sequence[str]) -> list[str]:
@@ -2187,6 +2193,12 @@ class ServerState:
             droppable=True,
         )
 
+    def fail_composition(self, component: str) -> None:
+        """Wake admission waiters before fatal startup shuts down the listener."""
+        self.composition_failure = component
+        self.mark_pack_failed(component, "Required startup component failed to initialize.")
+        self.surface_changed.set()
+
     def complete_composition(self) -> None:
         """Mark the surface fully composed. If composition was being
         narrated, broadcasts {"type": "composition_complete", "epoch": N}
@@ -2202,6 +2214,7 @@ class ServerState:
         if self.composition_progress is None:
             return
         self.composition_progress = None
+        self.surface_changed.set()
         event: dict[str, object] = {
             "type": "composition_complete",
             "epoch": self.schema_epoch,
@@ -3537,6 +3550,44 @@ async def handle_submit(
             )
             wire["duplicate"] = True
             return web.json_response(wire, status=202)
+        composing_at_admission = (
+            state.composition_progress is not None
+            or state.composition_failure is not None
+            or state.shutting_down
+        )
+        if composing_at_admission:
+            while True:
+                if state.composition_failure is not None:
+                    raise EndpointError(
+                        503,
+                        "composition-failed",
+                        "Required startup component failed to initialize. "
+                        "Check server diagnostics.",
+                        component=state.composition_failure,
+                    )
+                if state.shutting_down:
+                    raise EndpointError(503, "server-shutting-down", "The server is shutting down.")
+                try:
+                    pending_graph = migrate_node_replacements(graph, state.schemas)
+                except ValueError as exc:
+                    raise EndpointError(400, "node-replacement", str(exc)) from exc
+                unpublished = {
+                    node.node_type
+                    for node in placement_nodes(pending_graph).values()
+                    if isinstance(node, GraphNode)
+                    and node.node_type not in state.schemas
+                    and node.node_type not in NUMERIC_OPERATIONS
+                }
+                if not unpublished:
+                    break
+                if state.composition_progress is None:
+                    break
+                # Publication and this predicate run synchronously on the same loop.
+                # Worker/host startup owns the deadline; admission does not shorten it.
+                state.surface_changed.clear()
+                await while_connected(request, state.surface_changed.wait())
+                if request.transport is None or request.transport.is_closing():
+                    raise asyncio.CancelledError
         execution = state.engine.pin_execution()
         assert execution.schemas is not None
         try:
@@ -5454,6 +5505,11 @@ def create_app(
                 sample_memory(memory_status_interval)
             )
 
+    async def on_shutdown(app: web.Application) -> None:
+        # HTTP handlers drain before cleanup cancels startup composition.
+        state.shutting_down = True
+        state.surface_changed.set()
+
     async def on_cleanup(app: web.Application) -> None:
         if sampler_task is not None:
             sampler_task.cancel()
@@ -5496,5 +5552,6 @@ def create_app(
         state.hub.close()
 
     app.on_startup.append(on_startup)
+    app.on_shutdown.append(on_shutdown)
     app.on_cleanup.append(on_cleanup)
     return app
