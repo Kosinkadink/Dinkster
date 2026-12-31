@@ -39,6 +39,7 @@ from .environment_state import (
     retryable_setup_root,
     shared_library,
 )
+from .environment_stores import select_store
 from .home_context import installation_context, resolve_installation_root
 from .home_sources import development_arguments, move_facts, refusal
 from .routes.setup import Operation, SetupQuery
@@ -226,7 +227,9 @@ def setup_facts(
     if refusal is not None and refusal["code"] != "library-held":
         return facts
     try:
-        catalog = discover((RELEASE_MIRROR,), channel)
+        catalog = discover(
+            (RELEASE_MIRROR,), channel, store=select_store(root, None), allow_cached_channel=False
+        )
     except (OSError, ValueError) as exc:
         facts["refusal"] = refusal or {
             "code": "build-unavailable",
@@ -316,6 +319,7 @@ class SetupJobs:
         self._moving = moving
         self._moved = moved
         self._removed = removed
+        self._previews: dict[str, tuple[float, Path, dict[str, object], str | None]] = {}
         self._plans: dict[str, dict[str, object]] = {}
         self._pack_identities: dict[str, str | None] = {}
         self._pack_reviews: dict[
@@ -358,7 +362,13 @@ class SetupJobs:
         return self._jobs[job_id] if job_id is not None else None
 
     async def plan(
-        self, root: Path, channel: str, variant: str | None, name: str | None = None
+        self,
+        root: Path,
+        channel: str,
+        variant: str | None,
+        name: str | None = None,
+        *,
+        preview: bool = False,
     ) -> dict[str, object]:
         from .environment_stores import display_name
 
@@ -383,6 +393,33 @@ class SetupJobs:
             facts = await asyncio.to_thread(setup_facts, root, channel, variant, cancelled=True)
         else:
             facts = await asyncio.to_thread(setup_facts, root, channel, variant)
+        if preview and facts["engineRelease"] is not None:
+            # A preview can only resume this read. It is never a startable plan.
+            token = uuid4().hex
+            self._previews[token] = (time.monotonic(), root, facts, name)
+            if len(self._previews) > 16:
+                del self._previews[next(iter(self._previews))]
+            return {"preview": token, "build": facts}
+        return await self._finish_plan(root, facts, name)
+
+    async def finish_preview(self, token: str, query: SetupQuery) -> dict[str, object]:
+        preview = self._previews.pop(token, None)
+        if preview is None or time.monotonic() - preview[0] > 30:
+            raise SetupRefused("unknown-preview", "Check the available builds again.")
+        _, root, facts, name = preview
+        if (
+            query.stage != "plan"
+            or query.channel != facts["channel"]
+            or (query.root is not None and Path(query.root) != root)
+            or query.variant not in (None, facts["variant"])
+            or query.name not in (None, name)
+        ):
+            raise SetupRefused("plan-changed", "Check the selected installation again.")
+        return await self._finish_plan(root, facts, name)
+
+    async def _finish_plan(
+        self, root: Path, facts: dict[str, object], name: str | None
+    ) -> dict[str, object]:
         pack_identity = None
         if facts["engineRelease"] is not None:
             try:
@@ -390,7 +427,7 @@ class SetupJobs:
                     root,
                     "setup",
                     "--channel",
-                    channel,
+                    cast("str", facts["channel"]),
                     "--variant",
                     cast("str", facts["variant"]),
                     "--engine-release",
@@ -1143,21 +1180,35 @@ async def active_job(request: web.Request) -> web.Response:
 async def plan_setup(request: web.Request, query: SetupQuery) -> web.Response:
     try:
         jobs = request.app[SETUP_KEY]
-        plan = await jobs.plan(
+        root = (
             Path(query.root)
             if query.root is not None
-            else await asyncio.to_thread(default_setup_root),
-            query.channel,
-            query.variant,
-            query.name,
+            else await asyncio.to_thread(default_setup_root)
         )
+        if query.stage == "location":
+            return web.json_response(
+                {
+                    "location": {"root": str(root), "channel": query.channel},
+                    "activeJob": jobs.active_job,
+                }
+            )
+        # Older clients request both stages in one round trip.
+        async with asyncio.timeout(30 if query.stage == "plan" and query.preview is None else 15):
+            if query.preview is not None:
+                plan = await jobs.finish_preview(query.preview, query)
+            else:
+                plan = await jobs.plan(
+                    root, query.channel, query.variant, query.name, preview=query.stage == "build"
+                )
         active = jobs.active_job
         return web.json_response(
             {
-                "plan": plan,
+                **(plan if "preview" in plan else {"plan": plan}),
                 "activeJob": None if active is None else await jobs.get(cast("str", active["id"])),
             }
         )
+    except TimeoutError as exc:
+        raise EndpointError(504, "setup-timeout", "Setup checks timed out. Try again.") from exc
     except (OSError, ValueError) as exc:
         raise EndpointError(400, getattr(exc, "code", "invalid-setup"), str(exc)) from exc
 

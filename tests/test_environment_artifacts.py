@@ -509,6 +509,8 @@ def test_discovery_reuses_verified_acquisition_metadata_without_network_or_write
         assert offline.document == dict(channel, channel="nightly")
         assert offline.engine == engine
         assert offline.bases == {"fixture-cpu": base}
+    with pytest.raises(EnvironmentError, match="no mirror"):
+        discover((str(mirror),), "nightly", store=store, allow_cached_channel=False)
     cached = discover((str(mirror),), "nightly", store=store)
     assert cached.document == dict(channel, channel="nightly")
     assert cached.engine == engine
