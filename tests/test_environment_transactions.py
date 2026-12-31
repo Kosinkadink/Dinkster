@@ -11,6 +11,7 @@ from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
+from urllib.error import HTTPError
 from urllib.request import urlopen
 
 import pytest
@@ -94,11 +95,12 @@ def _target(root: Path, number: int, *, helper: bool = False, overlap: bool = Tr
     target = root / "builds" / str(number)
     if helper:
         (target / "dinkster.lock").write_text(Lockfile().record_json())
+        manifest = target / "engine-manifest.json"
+        document = json.loads(manifest.read_text())
+        document["capabilities"].append("library-move-health/2")
         if not overlap:
-            manifest = target / "engine-manifest.json"
-            document = json.loads(manifest.read_text())
             document["capabilities"].remove("library-overlap/1")
-            manifest.write_text(json.dumps(document))
+        manifest.write_text(json.dumps(document))
     generation = Generation.read(target / "build.json")
     hashes = tuple(
         sorted(
@@ -478,8 +480,11 @@ def test_helper_activation_keeps_old_clients_working_until_candidate_is_accepted
         for url in (str(previous["url"]), f"http://127.0.0.1:{candidate_port}"):
             with urlopen(url + "/api/health", timeout=5) as response:  # noqa: S310
                 assert response.status == 200
+        with pytest.raises(HTTPError) as unavailable:
+            urlopen(f"http://127.0.0.1:{candidate_port}/api/queue/idle", timeout=5)  # noqa: S310
+        assert unavailable.value.code == 503
         selected = state / json.loads((state / "state.json").read_text())["directory"]
-        assert selected != old_working
+        assert selected == old_working
         assert (
             old_working / "private-work"
         ).read_bytes() == b"keep old clients and unfinished work"
@@ -499,9 +504,44 @@ def test_helper_activation_keeps_old_clients_working_until_candidate_is_accepted
             assert read_current(tmp_path) == 2
             assert engine_status(tmp_path)[0]["state"] == "ready"
             assert not engine_assignments(tmp_path, 1)[0]["running"]
+        assert state / json.loads((state / "state.json").read_text())["directory"] == old_working
         assert (
             old_working / "private-work"
         ).read_bytes() == b"keep old clients and unfinished work"
+    finally:
+        stop_engine(tmp_path, "main", generation=1)
+        stop_engine(tmp_path, "main", generation=2)
+
+
+def test_interrupted_helper_switch_restores_working_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared_model_folders: dict[str, Path]
+) -> None:
+    for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
+        monkeypatch.setenv(variable, str(tmp_path / "user-data"))
+    _target(tmp_path, 1, helper=True)
+    start_engine(tmp_path, 1, "main", free_port())
+    try:
+        state = tmp_path / "engine-state/main"
+        marker = state / "state.json"
+        previous = json.loads(marker.read_text())
+        work = state / previous["directory"] / "private-work"
+        work.write_bytes(b"original")
+        path = begin_activation(tmp_path, 2, "update")
+        _target(tmp_path, 2, helper=True)
+
+        def interrupt(root: Path, number: int) -> None:
+            assert json.loads(marker.read_text())["lastSnapshot"] == 2
+            work.write_bytes(b"migrated")
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+            patch.setattr("dinkster_supervisor.environment_transactions.set_current", interrupt)
+            activate(tmp_path, path, revalidate=lambda: None)
+        recover_activation(tmp_path, path)
+        assert read_current(tmp_path) == 1
+        assert engine_status(tmp_path)[0]["state"] == "ready"
+        assert json.loads(marker.read_text()) == previous
+        assert work.read_bytes() == b"original"
     finally:
         stop_engine(tmp_path, "main", generation=1)
         stop_engine(tmp_path, "main", generation=2)
@@ -722,6 +762,7 @@ def test_confirmed_workflow_update_checks_inputs_after_candidate_health(
         activation_journal: Path | None = None,
         replacing_generation: int | None = None,
         sandbox_packs: bool = False,
+        move_health: bool = False,
     ) -> dict[str, object]:
         result = original_start(
             root,
@@ -732,6 +773,7 @@ def test_confirmed_workflow_update_checks_inputs_after_candidate_health(
             activation_journal=activation_journal,
             replacing_generation=replacing_generation,
             sandbox_packs=sandbox_packs,
+            move_health=move_health,
         )
         if generation != 2:
             return result

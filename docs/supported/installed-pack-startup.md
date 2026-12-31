@@ -148,12 +148,16 @@
 
 - A managed update, repair, restore or restore previous can start its replacement on
   another OS-assigned port if the planned port is occupied. The recorded URL
-  follows the actual listener. Helper-era replacements open beside the previous
-  engine in separate working state. The previous engine's clients remain usable
-  through candidate health checks and revalidation; it stops only after those
-  checks pass. A refused candidate leaves the previous engine running. Direct
-  engines still take turns on the library, and a failed replacement restarts the
-  previous engine. Interrupted activation remains recoverable. An explicit
+  follows the actual listener. When both engines support overlap and the candidate
+  supports health-only checks, the supervisor checks it in separate process state.
+  The previous engine serves clients through revalidation. A refused probe leaves
+  it running. After acceptance, the supervisor stops the probe, checks that the
+  previous engine is idle and stops it. The replacement then starts normally,
+  reusing compatible working state so its published results stay accessible.
+  The supervisor keeps a temporary copy of the previous engine's working files
+  until the switch commits. If startup fails or the switch is interrupted, it
+  restores those files and their selection before restarting the previous engine.
+  Other engines take turns on the library. An explicit
   standalone start still uses its requested port.
 
 - Helper-era engines with private working state can share one library. A live

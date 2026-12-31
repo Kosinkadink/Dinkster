@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import socket
 import time
@@ -11,6 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
+from dinkster_store.library_lock import engine_lock
 from dinkster_store.primitives import filesystem_path, read_bytes
 
 from .environment_history import prepare_entry, publish_entry, record_failed_restore
@@ -28,6 +30,7 @@ from .environment_state import (
     Generation,
     Journal,
     atomic_write,
+    durable_rename,
     durable_unlink,
     journal_paths,
     read_current,
@@ -175,6 +178,44 @@ def begin_activation(
             sock.close()
 
 
+def _handoff_state(state: Path, journal: Path, *, restore: bool) -> None:
+    """Keep the original files until the replacement commits at the same working path."""
+    saved = state / f".handoff-{journal.stem}"
+    marker = (saved if restore else state) / "state.json"
+    if any(p.is_symlink() or p.is_junction() for p in (state.parent, state, saved, marker)):
+        raise EnvironmentError("engine state handoff must not follow links")
+    if not marker.is_file():
+        return
+    with engine_lock(state, "managed state selection", timeout=3):
+        directory = read_document(marker).get("directory")
+        if not isinstance(directory, str) or not re.fullmatch(r"working-[a-f0-9]{32}", directory):
+            raise EnvironmentError("invalid engine state selection")
+        working, original = state / directory, saved / directory
+        if any(p.is_symlink() or p.is_junction() for p in (working, original)):
+            raise EnvironmentError("engine working state must not be linked")
+        if restore and not original.is_dir():
+            # A prior recovery may already have restarted the predecessor.
+            return
+        with engine_lock(state, "managed working state", filename=f".{directory}.lock"):
+            if restore:
+                atomic_write(state / "state.json", read_bytes(marker))
+                if working.exists():
+                    durable_rename(working, saved / "failed", replace_existing=False)
+                durable_rename(original, working, replace_existing=False)
+            else:
+                from .environment_move import copy_tree, sync_tree
+
+                saved.mkdir(mode=0o700)
+                # Never expose a partial copy as a usable checkpoint.
+                try:
+                    copy_tree(working, original)
+                    sync_tree(original)
+                    atomic_write(saved / "state.json", read_bytes(marker))
+                except OSError:
+                    shutil.rmtree(filesystem_path(saved), ignore_errors=True)
+                    raise
+
+
 def activate(root: Path, path: Path, *, revalidate: Callable[[], None]) -> None:
     """Check helper-era candidates beside the old engine; recover on failure."""
     journal = Journal.read(path)
@@ -223,6 +264,7 @@ def activate(root: Path, path: Path, *, revalidate: Callable[[], None]) -> None:
             isinstance(target_capabilities, list)
             and "library-helper/1" in target_capabilities
             and "library-overlap/1" in target_capabilities
+            and "library-move-health/2" in target_capabilities
             and isinstance(previous_capabilities, list)
             and "library-helper/1" in previous_capabilities
             and "library-overlap/1" in previous_capabilities
@@ -238,11 +280,11 @@ def activate(root: Path, path: Path, *, revalidate: Callable[[], None]) -> None:
         require_idle(root)
         journal = replace(journal, stage="starting")
         journal.write(path)
-        for binding in journal.bindings:
-            if binding["running"] and journal.previous is not None and not overlap:
-                stop_engine(root, cast("str", binding["name"]), generation=journal.previous)
-        for binding in journal.bindings:
-            if binding["running"]:
+
+        def start_running(journal: Journal, *, probe: bool) -> Journal:
+            for binding in journal.bindings:
+                if not binding["running"]:
+                    continue
                 start_engine(
                     root,
                     journal.target,
@@ -252,9 +294,29 @@ def activate(root: Path, path: Path, *, revalidate: Callable[[], None]) -> None:
                     activation_journal=path,
                     replacing_generation=journal.previous,
                     sandbox_packs=binding.get("sandboxPacks") is True,
+                    move_health=probe,
                 )
                 journal = Journal.read(path)
-            elif journal.previous is not None:
+            return journal
+
+        if overlap:
+            # Keep clients on the previous engine until the isolated probe passes.
+            journal = start_running(journal, probe=True)
+            revalidate()
+            for binding in journal.bindings:
+                if binding["running"]:
+                    stop_engine(root, cast("str", binding["name"]), generation=journal.target)
+            require_idle(root)
+        for binding in journal.bindings:
+            if journal.previous is None:
+                continue
+            if binding["running"]:
+                stop_engine(root, cast("str", binding["name"]), generation=journal.previous)
+                if overlap:
+                    _handoff_state(
+                        root / "engine-state" / str(binding["name"]), path, restore=False
+                    )
+            else:
                 preserve_stopped_engine(
                     root,
                     cast("str", binding["name"]),
@@ -262,12 +324,10 @@ def activate(root: Path, path: Path, *, revalidate: Callable[[], None]) -> None:
                     journal.target,
                     cast("int", binding["targetPort"]),
                 )
-        revalidate()
+        journal = start_running(journal, probe=False)
+        if not overlap:
+            revalidate()
         require_idle(root)
-        if overlap:
-            for binding in journal.bindings:
-                if binding["running"] and journal.previous is not None:
-                    stop_engine(root, cast("str", binding["name"]), generation=journal.previous)
         journal = replace(journal, stage="switching")
         journal.write(path)
         if journal.project_settings is not None:
@@ -279,7 +339,19 @@ def activate(root: Path, path: Path, *, revalidate: Callable[[], None]) -> None:
         recover_activation(root, path)
         raise
     assert journal.history_entry is not None
+    _discard_handoffs(root, path, journal)
     publish_entry(root, journal.history_entry)
+
+
+def _discard_handoffs(root: Path, path: Path, journal: Journal) -> None:
+    for binding in journal.bindings:
+        if binding["running"] and journal.previous is not None:
+            state = root / "engine-state" / str(binding["name"])
+            saved = state / f".handoff-{path.stem}"
+            if any(p.is_symlink() or p.is_junction() for p in (state.parent, state, saved)):
+                continue
+            if (saved / "state.json").is_file():
+                shutil.rmtree(filesystem_path(saved), ignore_errors=True)
 
 
 def recover_activation(root: Path, path: Path) -> None:
@@ -287,6 +359,7 @@ def recover_activation(root: Path, path: Path) -> None:
     journal = Journal.read(path)
     if not journal.incomplete:
         if journal.stage == "complete" and journal.history_entry is not None:
+            _discard_handoffs(root, path, journal)
             publish_entry(root, journal.history_entry)
         return
     if journal.operation not in {"setup", "update", "rollback", "repair", "restore"}:
@@ -309,6 +382,7 @@ def recover_activation(root: Path, path: Path) -> None:
         set_current(root, journal.previous)
     for binding in journal.bindings:
         if binding["running"] and journal.previous is not None:
+            _handoff_state(root / "engine-state" / str(binding["name"]), path, restore=True)
             start_engine(
                 root,
                 journal.previous,
@@ -333,3 +407,4 @@ def recover_activation(root: Path, path: Path) -> None:
             journal.error or "restore interrupted before successful activation",
         )
     replace(journal, stage="rolled-back").write(path)
+    _discard_handoffs(root, path, journal)
