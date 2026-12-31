@@ -1627,7 +1627,8 @@ def _cmd_prepare_catalogs(args: argparse.Namespace) -> None:
         if args.in_process_pack:
             raise InstallError("--in-process-pack requires --generation")
         specs = _prepared_pack_specs(args)
-    failed = False
+    failures: list[str] = []
+    imports: dict[str, list[str]] = {}
     for spec in specs:
         if args.generation is not None and not spec.require_catalog:
             continue
@@ -1649,9 +1650,20 @@ def _cmd_prepare_catalogs(args: argparse.Namespace) -> None:
         if report.ok:
             print(f"Prepared runtime catalog: {report.pack_name} ({len(report.node_types)} nodes)")
         else:
-            print(render_text(report), file=sys.stderr)
-            failed = True
-    if failed:
+            failures.append(render_text(report))
+            for finding in report.findings:
+                if finding.code == "entry.unresolvable":
+                    name = report.pack_name
+                    if report.part:
+                        name += f" ({report.part})"
+                    imports.setdefault(finding.message, []).append(name)
+    if failures:
+        for message, packs in imports.items():
+            print(f"{', '.join(packs)}: {message}", file=sys.stderr)
+        if imports:
+            print("Review companion pack updates before retrying.", file=sys.stderr)
+        for failure in failures:
+            print(failure, file=sys.stderr)
         raise InstallError("runtime catalog preparation failed; repair findings and retry")
 
 
