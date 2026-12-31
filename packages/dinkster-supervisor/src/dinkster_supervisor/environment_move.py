@@ -961,7 +961,7 @@ def _prepare(plan: MovePlan, path: Path, journal: Journal) -> None:
                 for lock in (owner.gate, owner.lifetime):
                     assert lock.fd is not None
                     os.fsync(lock.fd)
-            _sync_tree(reservation)
+            sync_tree(reservation)
             held_identities: dict[str, tuple[int, int]] = {}
             if relocating and os.name == "nt":
                 owner = owners["targetLibrary"]
@@ -1033,7 +1033,7 @@ def _prepare(plan: MovePlan, path: Path, journal: Journal) -> None:
         journal.write(target / "journal" / path.name)
 
 
-def _sync_tree(root: Path) -> None:
+def sync_tree(root: Path) -> None:
     for entry in root.rglob("*"):
         if entry.is_file() and not entry.is_symlink() and not _retained_lock(entry.name):
             with entry.open("r+b" if os.name == "nt" else "rb") as stream:
@@ -1130,7 +1130,7 @@ def _copy_installation(plan: MovePlan, path: Path, journal: Journal) -> None:
                         for p in staging.rglob("*")
                     ):
                         raise EnvironmentError("move refuses linked cache inputs")
-                    _sync_tree(staging)
+                    sync_tree(staging)
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     durable_rename(staging, destination)
     for tree in sorted((source / "builds").iterdir()):
@@ -1202,7 +1202,7 @@ def _copy_installation(plan: MovePlan, path: Path, journal: Journal) -> None:
             )
     if plan.cross_volume:
         atomic_write(target / "current", f"{plan.current}\n")
-    _sync_tree(target)
+    sync_tree(target)
 
 
 def _prepare_library(plan: MovePlan, path: Path, journal: Journal) -> None:
