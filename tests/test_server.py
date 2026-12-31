@@ -1369,6 +1369,53 @@ def test_composing_admission_requires_published_node_types(outcome: str) -> None
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("node_type", ["test.unpublished", "dinkster.remote.probe"])
+def test_pending_invalid_graph_preserves_validation_after_pack_failure(
+    node_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        async with await make_client() as client:
+            state = client.app[STATE_KEY]
+            state.narrate_composition(0, 1)
+            waiting = asyncio.Event()
+            original_wait = state.surface_changed.wait
+
+            async def observed_wait() -> bool:
+                waiting.set()
+                return await original_wait()
+
+            monkeypatch.setattr(state.surface_changed, "wait", observed_wait)
+            graph = Graph({"missing": GraphNode(node_type, {})})
+            body = submit_body(graph, ["missing"])
+            pending = asyncio.create_task(client.post("/api/jobs", json=body))
+            await asyncio.wait_for(waiting.wait(), 5)
+            state.mark_pack_failed("unrelated-pack", "Optional pack unavailable")
+            state.complete_composition()
+            early = await asyncio.wait_for(pending, 5)
+            later = await client.post("/api/jobs", json={**body, "jobId": "later"})
+            assert early.status == later.status
+            if node_type.startswith("dinkster.remote."):
+                assert early.status == 403
+                assert await early.json() == await later.json()
+                assert (await later.json())["error"] == "partner-disabled"
+                assert state.queue.get("c1", "j1") is None
+                assert state.queue.get("c1", "later") is None
+            else:
+                assert early.status == 202
+                diagnostics = []
+                for job_id in ("j1", "later"):
+                    job = state.queue.get("c1", job_id)
+                    assert job is not None
+                    await wait_for_state(job, "completed", "failed")
+                    assert job.state == "failed"
+                    wire = await (await client.get(f"/api/jobs/c1/{job_id}")).json()
+                    diagnostics.append(wire["error"]["diagnostics"])
+                assert diagnostics[0] == diagnostics[1]
+                assert diagnostics[0][0]["code"] == "unknown-node-type"
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize("cold", [False, True])
 def test_node_catalog_reports_run_validation_type_acceptance(cold: bool) -> None:
     from dinkster.lazy_worker import CatalogTypeRegistry

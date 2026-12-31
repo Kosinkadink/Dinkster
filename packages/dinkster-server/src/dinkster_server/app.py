@@ -3581,14 +3581,6 @@ async def handle_submit(
                 if not unpublished:
                     break
                 if state.composition_progress is None:
-                    if any(
-                        entry.get("state") == "failed" for entry in state.composition_packs.values()
-                    ):
-                        raise EndpointError(
-                            503,
-                            "composition-failed",
-                            "Required node types failed to become available.",
-                        )
                     break
                 # Publication and this predicate run synchronously on the same loop.
                 # Worker/host startup owns the deadline; admission does not shorten it.
