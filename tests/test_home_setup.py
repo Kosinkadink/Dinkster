@@ -904,6 +904,40 @@ environment.main()
         stop_engine(root, "main")
 
 
+def test_space_readers_share_only_unfinished_measurements(tmp_path: Path) -> None:
+    from dinkster_supervisor.home_sources import SpaceReports
+
+    async def scenario() -> None:
+        reports = SpaceReports()
+        entered, release = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        job: dict[str, object] = {"id": "cleanup", "state": "running"}
+
+        def slow() -> int:
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(10)
+            return 11
+
+        first = asyncio.create_task(reports.read(tmp_path, job, slow))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            joined = asyncio.create_task(reports.read(tmp_path, job, lambda: 22))
+            other = await reports.read(tmp_path / "other", job, lambda: 33)
+            assert other == 33
+            job["state"] = "completed"
+            refreshed = await reports.read(tmp_path, job, lambda: 44)
+            assert refreshed == 44
+        finally:
+            release.set()
+        assert await joined == 11
+        assert await reports.read(tmp_path, job, lambda: 55) == 55
+
+    run_scenario(scenario())
+
+
 def test_home_source_field_refusals_and_destination_space(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, git_server
 ) -> None:
