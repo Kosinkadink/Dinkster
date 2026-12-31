@@ -25,10 +25,17 @@ _PENDING = "dinkster_editor_login"
 _HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 
 
+def _project_authority(snapshot: Mapping[str, object]) -> str:
+    # Run metadata changes do not revoke a project's browser authority.
+    return json.dumps(
+        {key: snapshot.get(key) for key in ("id", "uid", "accountProject")}, sort_keys=True
+    )
+
+
 @dataclass
 class _Login:
     project: str
-    snapshot: dict[str, object]
+    project_authority: str
     scope: str
     origin: str
     tab: str = field(repr=False)
@@ -101,7 +108,13 @@ class EditorBrowserLogin:
             raise EndpointError(503, "login-limit", "Too many browser sessions.")
         snapshot, scope = await self._project(request.app, project, None)
         cookie, tab = secrets.token_hex(32), secrets.token_hex(32)
-        login = _Login(project, snapshot, scope, origin, hashlib.sha256(tab.encode()).hexdigest())
+        login = _Login(
+            project,
+            _project_authority(snapshot),
+            scope,
+            origin,
+            hashlib.sha256(tab.encode()).hexdigest(),
+        )
         value = await self._private(
             "start", {"ticket": login.ticket, "project_id": scope[8:], "origin": origin}
         )
@@ -164,7 +177,7 @@ class EditorBrowserLogin:
             value = await self._private("redeem", {"ticket": login.ticket, "code": code})
             principal = self._attest(login, value)
             snapshot, scope = await self._project(request.app, login.project, None)
-            if (snapshot, scope) != (login.snapshot, login.scope):
+            if (_project_authority(snapshot), scope) != (login.project_authority, login.scope):
                 raise AccountError("The linked project changed")
         except (AccountError, ValueError, TimeoutError, ClientError, OSError):
             raise EndpointError(403, "login-ended", "Sign in again from this browser.") from None
@@ -196,7 +209,10 @@ class EditorBrowserLogin:
             value = await self._private("current", {"login_id": principal.browser_session_id})
             self._attest(login, value)
             snapshot, scope = await self._project(self._app, login.project, None)
-            if value != login.attestation or (snapshot, scope) != (login.snapshot, login.scope):
+            if value != login.attestation or (_project_authority(snapshot), scope) != (
+                login.project_authority,
+                login.scope,
+            ):
                 raise AccountError("Browser project authority changed")
         except (AccountError, EndpointError, ValueError, TimeoutError, ClientError, OSError):
             login.ended = True
