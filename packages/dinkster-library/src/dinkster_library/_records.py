@@ -100,6 +100,22 @@ class Records:
 
         self._resolvers = Resolvers(self)
         self._coordination = Coordination(root, environment=environment, wait_noticed=wait_noticed)
+        self.result_sources: dict[str, tuple[str, ...]] = {}
+        if raw := self._coordination.environment.get("DINKSTER_RESULT_SOURCES"):
+            binding = object_value(json.loads(raw), "managed result sources")
+            publisher = binding.get("publisher")
+            sources = binding.get("sources")
+            if (
+                not isinstance(publisher, str)
+                or not isinstance(sources, list)
+                or any(
+                    not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{32}", value)
+                    for value in cast("list[object]", sources)
+                )
+            ):
+                raise LibraryError("invalid", "invalid managed result sources")
+            if binding.get("library") == str(root.resolve()):
+                self.result_sources[publisher] = tuple(cast("list[str]", sources))
         self._connection: sqlite3.Connection | None = None
         try:
             with self._coordination.admission():
