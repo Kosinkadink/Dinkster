@@ -1186,6 +1186,8 @@ def test_retained_setup_job_discovery_does_not_wait_for_planning(
             channel: str,
             variant: str | None,
             name: str | None = None,
+            *,
+            preview: bool = False,
         ) -> dict[str, object]:
             entered.set()
             await release.wait()
@@ -1200,6 +1202,8 @@ def test_retained_setup_job_discovery_does_not_wait_for_planning(
                 response = await client.get("/supervisor/setup/active")
                 assert response.status == 200
                 assert await response.json() == {"activeJob": None}
+                location = await client.get("/supervisor/setup?stage=location")
+                assert (await location.json())["location"]["channel"] == "stable"
                 assert not planning.done()
             finally:
                 release.set()
@@ -2006,7 +2010,7 @@ def test_setup_details_follow_the_selected_build_not_the_planning_host(
         channel=SimpleNamespace(engine_release="release", base_for=lambda variant: variant),
         engine={"version": "0.0.19.dev123"},
     )
-    monkeypatch.setattr(home_setup, "discover", lambda *args: catalog)
+    monkeypatch.setattr(home_setup, "discover", lambda *args, **kwargs: catalog)
     monkeypatch.setattr(home_setup, "detect_graphics_cards", list)
     monkeypatch.setattr(home_setup, "library_engine", lambda _: None)
 
@@ -2458,7 +2462,7 @@ def test_repairable_card_requires_a_build_choice_before_setup(
     monkeypatch.setattr(
         home_setup,
         "discover",
-        lambda *args: SimpleNamespace(
+        lambda *args, **kwargs: SimpleNamespace(
             bases={"linux-cpu": cpu, "linux-nvidia": gpu},
             channel=SimpleNamespace(engine_release="release", base_for=lambda _: "base"),
         ),
@@ -2538,7 +2542,7 @@ def test_explicit_cpu_setup_does_not_require_graphics_detection(
     monkeypatch.setattr(
         home_setup,
         "discover",
-        lambda *args: SimpleNamespace(
+        lambda *args, **kwargs: SimpleNamespace(
             bases={"win-cpu": cpu, "win-nvidia": gpu},
             channel=SimpleNamespace(engine_release="release", base_for=lambda _: "base"),
         ),
@@ -2636,7 +2640,24 @@ def test_implicit_setup_skips_only_completed_removals_and_keeps_reviewed_root(
             assert (await review())["refusal"]["code"] == "invalid-root"
             write_document(projects, {"format": "dinkster.store/1", "projects": []})
             assert (await review(root=str(first)))["refusal"]["code"] == "invalid-root"
-            plan = await review()
+            location = await client.get("/supervisor/setup?stage=location")
+            assert await location.json() == {
+                "location": {"root": str(second), "channel": "stable"},
+                "activeJob": None,
+            }
+            preview = await (await client.get("/supervisor/setup?stage=build")).json()
+            assert "id" not in preview["build"] and "plan" not in preview
+            token = preview["preview"]
+            assert (await client.post("/supervisor/setup", json={"planId": token})).status == 404
+            reviewed = await review(preview=token)
+            assert reviewed["runtimeDownloadBytes"] == 123 and reviewed["id"] != token
+            assert (await client.get("/supervisor/setup", params={"preview": token})).status == 400
+            stale = await (await client.get("/supervisor/setup?stage=build")).json()
+            mismatch = await client.get(
+                "/supervisor/setup", params={"preview": stale["preview"], "root": str(third)}
+            )
+            assert mismatch.status == 400 and (await mismatch.json())["error"] == "plan-changed"
+            plan = reviewed
             assert plan["root"] == str(second) and plan["refusal"] is None
             second.mkdir()
             for record in (
@@ -2668,7 +2689,7 @@ def test_setup_retries_only_released_first_install_state(
         pass
     lock = root / ".lock"
     released = lock.read_bytes()
-    monkeypatch.setattr(home_setup, "discover", lambda *_: SimpleNamespace(bases={}))
+    monkeypatch.setattr(home_setup, "discover", lambda *args, **kwargs: SimpleNamespace(bases={}))
     monkeypatch.setattr(home_setup, "detect_graphics_cards", lambda: None)
 
     async def scenario() -> None:
