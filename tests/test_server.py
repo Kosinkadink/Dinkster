@@ -305,6 +305,35 @@ async def make_client() -> TestClient:
     return client
 
 
+@pytest.mark.parametrize("services", [None, {}, {"environment": "production"}])
+def test_partner_requires_qa_even_with_retained_schema(services: dict[str, str] | None) -> None:
+    async def scenario() -> None:
+        remote = "dinkster.remote.probe"
+        schemas = {**SCHEMAS, remote: replace(Echo.define_schema(), node_type=remote)}
+        app = (
+            create_app(make_engine, schemas)
+            if services is None
+            else create_app(make_engine, schemas, services=services)
+        )
+        async with TestClient(TestServer(app)) as client:
+            catalog = await (await client.get("/api/nodes")).json()
+            assert "test.echo" in catalog["nodes"] and remote not in catalog["nodes"]
+            graph = Graph({"p": GraphNode(remote, {"text": "test"})})
+            response = await client.post(
+                "/api/jobs",
+                json={
+                    "clientId": "demo",
+                    "jobId": "probe",
+                    "graph": graph_to_wire(graph),
+                    "targets": ["p"],
+                },
+            )
+            assert response.status == 403
+            assert (await response.json())["error"] == "partner-disabled"
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize(
     "node_type",
     [

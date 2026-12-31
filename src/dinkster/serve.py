@@ -2322,6 +2322,8 @@ def _serve(
 
     def with_remote_settings(spec: PackSpec) -> PackSpec:
         manifest = load_manifest(resolve_manifest_path(spec.manifest), part=spec.part)
+        if services.environment != "qa" and manifest.node_source == "remote-gateway-catalog":
+            raise CompositionError("Partner nodes require QA services")
         if manifest.name != "dinkster-nodes-remote":
             return spec
         return _with_remote_config(
@@ -2341,6 +2343,8 @@ def _serve(
     live_pack_names: set[str] = set()
     suite_ids = args.trusted_installed_pack or (() if args.no_default_packs else default_pack_ids())
     for pack_id in dict.fromkeys(suite_ids):
+        if pack_id == "dinkster-nodes-remote" and services.environment != "qa":
+            continue
         try:
             spec = replace(default_pack_spec(pack_id), require_catalog=True)
             if args.trusted_installed_pack and (
@@ -2363,6 +2367,9 @@ def _serve(
             default_pack_failures[pack_id] = exc
     if args.generation is not None:
         try:
+            # Keep the installed lock and account services intact, even on upgrade.
+            if services.environment != "qa":
+                pack_selection = {**(pack_selection or {}), "excludePartners": True}
             selected_variant, generation_specs = load_generation_packs(
                 args.generation,
                 selection=pack_selection,
@@ -2612,7 +2619,7 @@ def _serve(
                 runtime_settings.memory_budgets,
                 runtime_settings.worker_comfy_args,
             ),
-            runtime_pack_settings=with_remote_settings if partner_runs is not None else None,
+            runtime_pack_settings=with_remote_settings,
             headroom_base=runtime_settings.memory_headroom,
             remote_asset_endpoint=args.advertise_assets,
             remote_asset_token=remote_asset_token,

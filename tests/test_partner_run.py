@@ -425,6 +425,7 @@ def test_native_partner_admission_is_host_scoped_and_revocable(tmp_path: Path) -
                 create_app(
                     lambda event: engine,
                     schemas,
+                    services={"environment": "qa"},
                     node_packs={remote: manifest.name},
                     packs={manifest.name: info},
                 )

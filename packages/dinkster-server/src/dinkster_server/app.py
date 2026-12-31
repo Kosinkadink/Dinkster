@@ -407,7 +407,7 @@ from .pack_functions import PackFunctionDispatch, install_pack_functions
 from .pack_settings import PackSettingsStore
 from .pack_surfaces import FrontendModuleRead, PackRouteDispatch, install_pack_surfaces
 from .paging import decode_cursor, encode_cursor
-from .partner_runs import PartnerRunService, partner_call_plan
+from .partner_runs import PartnerRunService, check_partners, partner_call_plan, partner_disabled
 from .preflight import (
     ModelLicenseRequired,
     asset_preflight,
@@ -2598,7 +2598,9 @@ def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str,
     execution = state.engine.pin_execution()
     for type_id, schema in sorted(state.schemas.items()):
         pack_id = state.node_packs.get(type_id, CORE_PACK_ID)
-        if enabled is not None and pack_id not in enabled:
+        if (enabled is not None and pack_id not in enabled) or partner_disabled(
+            type_id, state.services
+        ):
             continue
         entry = schema_to_wire(schema, replacement_schemas=state.schemas)
         schema_rules = cast("list[dict[str, object]] | None", entry.pop("replacements", None))
@@ -3694,6 +3696,7 @@ async def handle_submit(
         else:
             preflight_graph = execution_graph
         assert execution.schemas is not None
+        check_partners(preflight_graph, state.services)
         try:
             secret_problems = await request.app[SECRETS_KEY].admission_preflight(
                 principal,

@@ -1543,16 +1543,16 @@ def _prepared_pack_specs(args: argparse.Namespace) -> Iterator[PackSpec]:
     services_name = os.environ.get("DINKSTER_SERVICES")
     for index, spec in enumerate(specs):
         if args.defaults and "dinkster-nodes-remote" in (spec.packs or {}):
+            if services_name != "qa":
+                continue
             spec = _with_remote_config(
                 spec,
                 services=resolve_services(
-                    "production" if services_name is None else services_name,
+                    services_name,
                     catalog_base=(
                         args.remote_catalog_base
                         if args.remote_catalog_base is not None
-                        else os.environ.get(
-                            "DINKSTER_REMOTE_CATALOG_BASE", "" if services_name is None else None
-                        )
+                        else os.environ.get("DINKSTER_REMOTE_CATALOG_BASE")
                     ),
                     gateway_base=(
                         args.remote_gateway_base
@@ -1631,6 +1631,18 @@ def _cmd_prepare_catalogs(args: argparse.Namespace) -> None:
     for spec in specs:
         if args.generation is not None and not spec.require_catalog:
             continue
+        # Seal an empty catalog without letting the probe inherit a live gateway.
+        if os.environ.get("DINKSTER_SERVICES") != "qa" and "dinkster-nodes-remote" in (
+            spec.packs or {}
+        ):
+            spec = replace(
+                spec,
+                env={
+                    **spec.env,
+                    "DINKSTER_REMOTE_CATALOG_BASE": "",
+                    "DINKSTER_REMOTE_GATEWAY_BASE": "",
+                },
+            )
         report = prepare_catalog(
             spec.manifest, part=spec.part, interpreter=spec.python, environment=spec.env
         )
@@ -1668,6 +1680,11 @@ def _cmd_catalog_nodes(args: argparse.Namespace) -> None:
         if not spec.require_catalog:
             continue
         manifest = load_manifest(spec.manifest, part=spec.part)
+        if (
+            manifest.node_source == "remote-gateway-catalog"
+            and os.environ.get("DINKSTER_SERVICES") != "qa"
+        ):
+            continue
         catalog = read_catalog(manifest)
         if catalog is None:
             continue

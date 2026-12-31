@@ -14,9 +14,24 @@ from dinkster_graph.model import PORTS_NODE_ID, literal_value
 from dinkster_graph.plan import output_node_targets, reachable_from
 from dinkster_schema import NodeSchema
 from dinkster_schema.formula import UNKNOWN
+from dinkster_store.http_endpoints import EndpointError
+
+from .preflight import graph_node_types
 
 if TYPE_CHECKING:
     from .queue import Job
+
+
+def partner_disabled(node_type: str, services: Mapping[str, str] | None) -> bool:
+    return node_type.startswith("dinkster.remote.") and (
+        services is None or services.get("environment") != "qa"
+    )
+
+
+def check_partners(graph: Graph, services: Mapping[str, str] | None) -> None:
+    for node_type in graph_node_types(graph):
+        if partner_disabled(node_type, services):
+            raise EndpointError(403, "partner-disabled", f"{node_type} requires QA services")
 
 
 class PartnerRunService(Protocol):
