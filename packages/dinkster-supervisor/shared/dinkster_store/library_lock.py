@@ -81,8 +81,8 @@ def engine_state(
     *,
     engine: str,
     readers: tuple[str, ...],
-) -> Generator[Path]:
-    """Select working state using the tools' code before importing any engine."""
+) -> Generator[tuple[Path, tuple[str, ...]]]:
+    """Select private state and retain only names for prior library publications."""
     library = library.resolve()
     if not root.is_absolute() or ".." in root.parts or type(snapshot) is not int or snapshot < 1:
         raise ValueError("engine state needs an absolute directory and a positive snapshot")
@@ -97,6 +97,7 @@ def engine_state(
         if marker.is_symlink() or marker.is_junction():
             raise ValueError("engine state selection must not be linked")
         selected = "working-" + uuid4().hex
+        prior: tuple[str, ...] = ()
         record: dict[str, object] = {
             "format": "dinkster.engine-state-selection/1",
             "library": str(library),
@@ -110,6 +111,13 @@ def engine_state(
             last_snapshot = record.get("lastSnapshot")
             directory = record.get("directory")
             stored_engine = record.get("engine")
+            names = record.get("resultSources", [])
+            if not isinstance(names, list) or any(
+                not isinstance(name, str) or re.fullmatch(r"working-[a-f0-9]{32}", name) is None
+                for name in cast("list[object]", names)
+            ):
+                raise ValueError("invalid managed result sources")
+            prior = tuple(cast("list[str]", names))
             if (
                 record.get("format") != "dinkster.engine-state-selection/1"
                 or not isinstance(stored_library, str)
@@ -132,6 +140,11 @@ def engine_state(
                     raise ValueError("engine state belongs to another library")
             if snapshot >= last_snapshot and stored_engine in readers:
                 selected = directory
+            else:
+                # An older reader must never open the newer working stores. The
+                # library helper can still serve their finished publications.
+                prior = (directory, *prior)
+                record["resultSources"] = list(prior)
         elif any(
             path.name not in {".engine.lock", pending.name}
             and re.fullmatch(r"\.working-[a-f0-9]{32}\.lock", path.name) is None
@@ -166,7 +179,11 @@ def engine_state(
         replace_file(pending, marker)
         working.mkdir(mode=0o700, exist_ok=True)
         selection.close()
-        yield working
+        yield working, prior
+
+
+def _publisher(environment: str, state: Path) -> str:
+    return hashlib.sha256((environment + "\n" + str(state)).encode()).hexdigest()[:32]
 
 
 def prepare_records(library: Path, state: Path) -> tuple[str, str]:
@@ -180,7 +197,7 @@ def prepare_records(library: Path, state: Path) -> tuple[str, str]:
             raise ValueError("invalid managed environment identity")
     else:
         raise ValueError("invalid managed environment identity")
-    engine = hashlib.sha256((environment + "\n" + str(state.resolve())).encode()).hexdigest()[:32]
+    engine = _publisher(environment, state.resolve())
     journal = library / "record-migration.json"
     publication: object = json.loads(read_text(journal, "utf-8")) if journal.is_file() else None
     complete = (
@@ -252,6 +269,7 @@ if __name__ == "__main__":
     # engine version, including direct engines that do not carry this lock.
     sys.modules["dinkster_store.library_lock"] = sys.modules[__name__]
     library, label, *arguments = sys.argv[1:]
+    os.environ.pop("DINKSTER_RESULT_SOURCES", None)
     compatibility = runpy.run_path(str(Path(__file__).with_name("library_compatibility.py")))
     try:
         with ExitStack() as stack:
@@ -285,7 +303,7 @@ if __name__ == "__main__":
                     forwarded = arguments[5:]
                     if any(value.split("=", 1)[0] == "--engine-state-root" for value in forwarded):
                         raise ValueError("managed engine state cannot be overridden")
-                    working = stack.enter_context(
+                    working, prior = stack.enter_context(
                         engine_state(
                             Path(arguments[1]),
                             Path(library),
@@ -294,7 +312,18 @@ if __name__ == "__main__":
                             readers=readers,
                         )
                     )
-                    prepare_records(Path(library), working)
+                    environment, publisher = prepare_records(Path(library), working)
+                    if prior:
+                        # Hash validated names under this engine root. Do not resolve
+                        # or inspect any previous working directory.
+                        root = working.parent.resolve()
+                        os.environ["DINKSTER_RESULT_SOURCES"] = json.dumps(
+                            {
+                                "library": str(Path(library).resolve()),
+                                "publisher": publisher,
+                                "sources": [_publisher(environment, root / name) for name in prior],
+                            }
+                        )
                     arguments = [*forwarded, "--engine-state-root", str(working)]
                 except (OSError, ValueError, subprocess.SubprocessError) as exc:
                     raise SystemExit(f"Cannot prepare engine state: {exc}") from exc

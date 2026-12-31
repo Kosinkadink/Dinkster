@@ -63,6 +63,17 @@ def result_roots(db: sqlite3.Connection) -> set[str]:
     return roots
 
 
+def _read_publication(records: Records, query: str, identity: tuple[str, ...]) -> object:
+    # Only a missing row on a read can cross publishers. Writes (including
+    # their checks for existing offers) always use the attached engine.
+    engine, *key = identity
+    for publisher in (engine, *records.result_sources.get(engine, ())):
+        row = records.db.execute(query, (publisher, *key)).fetchone()
+        if row is not None:
+            return json.loads(row[0])
+    return None
+
+
 def _terminal(
     records: Records, engine: str, operation: str, arguments: dict[str, object]
 ) -> dict[str, object]:
@@ -76,10 +87,8 @@ def _terminal(
     job_ref = text(arguments.get("jobRef"), "terminal result job")
     key = (engine, scope, job_ref)
     if not writing:
-        row = records.db.execute(
-            "SELECT document FROM terminal_results WHERE engine=? AND scope=? AND job_ref=?", key
-        ).fetchone()
-        return {"result": json.loads(row[0]) if row else None}
+        query = "SELECT document FROM terminal_results WHERE engine=? AND scope=? AND job_ref=?"
+        return {"result": _read_publication(records, query, key)}
     attempt, state = arguments.get("attemptId"), arguments.get("state")
     complete_artifacts = arguments.get("artifactsComplete")
     if type(attempt) is not int or attempt < 1:
@@ -215,10 +224,8 @@ def results(
         predicate += " AND cache_key=?"
         identity += (cache_key,)
     if not writing:
-        row = records.db.execute(
-            f"SELECT document FROM {table} WHERE {predicate}", identity
-        ).fetchone()
-        return {key: json.loads(row[0]) if row else None}
+        query = f"SELECT document FROM {table} WHERE {predicate}"
+        return {key: _read_publication(records, query, identity)}
     encoded = json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False)
     with records.db:
         records.db.execute("BEGIN IMMEDIATE")
