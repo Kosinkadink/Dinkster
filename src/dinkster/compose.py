@@ -2640,12 +2640,13 @@ class ServingComposer:
             return owner
 
         def check_replaceable(current: GroupIsolatedWorker) -> None:
-            if self.composition._close_task is not None or current._close_task is not None:
+            if self.composition._close_task is not None:
                 raise CompositionError(f"worker group {group_name!r} is closed")
             if self._group_owners.get(group_name) is not current:
                 raise CompositionError(f"worker group {group_name!r} was replaced")
 
         async def activate_group(current: GroupIsolatedWorker, replace_dead: bool) -> None:
+            previous_close = current._close_task
             members = [
                 record
                 for record in self._records.values()
@@ -2661,6 +2662,8 @@ class ServingComposer:
                 await target.start()
                 if replace_dead:
                     check_replaceable(current)
+                    if current._close_task is not previous_close:
+                        raise CompositionError(f"worker group {group_name!r} is closed")
                 for member in members:
                     live = target.members[member.manifest.execution_id]
                     self._validate_body_arms(member.manifest, live)
@@ -2684,13 +2687,15 @@ class ServingComposer:
             task = self._group_activations.get(current)
             # A live session can precede adoption of the shared execution domain.
             if not worker.alive or (task is not None and not task.done()):
-                if current._close_task is not None:
-                    raise CompositionError(f"worker group {group_name!r} is closed")
+                check_replaceable(current)
                 if task is None or task.done():
+                    failed_start = (
+                        task is not None and not task.cancelled() and task.exception() is not None
+                    )
+                    if current._close_task is not None and not failed_start:
+                        raise CompositionError(f"worker group {group_name!r} is closed")
                     # A finished activation means this group already started once.
                     replace_dead = task is not None
-                    if replace_dead:
-                        check_replaceable(current)
                     task = asyncio.create_task(activate_group(current, replace_dead))
                     self._group_activations[current] = task
                 await asyncio.shield(task)
