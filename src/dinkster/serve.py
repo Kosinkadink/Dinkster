@@ -175,6 +175,7 @@ from .compose import (
     order_pack_entries_by_requirements,
     resolve_manifest_path,
 )
+from .composition_error import RequiredWorkerStartupError
 from .frontend import discover_frontend_bundle, install_frontend
 from .generation_api import GenerationModel, GenerationService, add_generation_routes
 from .generation_packs import load_generation_packs
@@ -3349,7 +3350,12 @@ def _serve(
                     # like the pre-progressive startup - just after the
                     # port opened instead of before.
                     failure.append(exc)
-                    log.error("composition failed: %s", exc)
+                    log.error("composition failed: %s", exc, exc_info=True)
+                    state.fail_composition(
+                        exc.component
+                        if isinstance(exc, RequiredWorkerStartupError)
+                        else "composition"
+                    )
                     if main_task is not None:
                         main_task.cancel()
 

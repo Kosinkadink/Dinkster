@@ -1273,6 +1273,102 @@ def submit_body(graph: Graph, targets: list[str], **overrides: object) -> dict[s
     return body
 
 
+@pytest.mark.parametrize("outcome", ["published", "failure", "shutdown"])
+def test_composing_admission_requires_published_node_types(outcome: str) -> None:
+    async def scenario() -> None:
+        initial_schemas: dict[str, NodeSchema] = {}
+
+        def initial_engine(on_event: EventListener | None = None) -> Engine:
+            engine = make_engine(on_event)
+            engine.replace_schemas(tuple(set(SCHEMAS) - initial_schemas.keys()), {})
+            return engine
+
+        client = TestClient(TestServer(create_app(initial_engine, initial_schemas)))
+        await client.start_server()
+        try:
+            state = client.app[STATE_KEY]
+            state.narrate_composition(0, 1)
+            pending = asyncio.create_task(
+                client.post("/api/jobs", json=submit_body(echo_graph("asymmetric"), ["s"]))
+            )
+
+            state.announce({"test.echo": SCHEMAS["test.echo"]}, {}, {})
+            response = await client.post(
+                "/api/jobs",
+                json=submit_body(
+                    Graph({"e": GraphNode("test.echo", {"text": "published"})}),
+                    ["e"],
+                    jobId="known",
+                ),
+            )
+            assert response.status == 202
+            known = state.queue.get("c1", "known")
+            assert known is not None
+            await wait_for_state(known, "completed", "failed")
+            assert known.state == "completed"
+            assert state.composition_progress is not None
+            assert not pending.done()
+            assert (await client.get("/api/jobs/c1/j1")).status == 404
+
+            if outcome != "published":
+                if outcome == "failure":
+                    state.fail_composition("inference-worker")
+                    expected = {
+                        "error": "composition-failed",
+                        "message": (
+                            "Required startup component failed to initialize. "
+                            "Check server diagnostics."
+                        ),
+                        "component": "inference-worker",
+                    }
+                else:
+                    await client.app.shutdown()
+                    expected = {
+                        "error": "server-shutting-down",
+                        "message": "The server is shutting down.",
+                    }
+                response = await asyncio.wait_for(pending, 5)
+                assert response.status == 503
+                assert await response.json() == expected
+                assert (await client.get("/api/jobs/c1/j1")).status == 404
+                assert state.composition_progress is not None
+                # A later request cannot turn a failed startup into a new job.
+                response = await client.post(
+                    "/api/jobs", json=submit_body(echo_graph(), ["s"], jobId="later")
+                )
+                assert response.status == 503
+                assert (await client.get("/api/jobs/c1/later")).status == 404
+                return
+
+            state.announce({"test.shout": SCHEMAS["test.shout"]}, {}, {})
+            response = await asyncio.wait_for(pending, 5)
+            assert response.status == 202
+            completed = state.queue.get("c1", "j1")
+            assert completed is not None
+            await wait_for_state(completed, "completed", "failed")
+            wire = await (await client.get("/api/jobs/c1/j1")).json()
+            assert wire["state"] == "completed", wire
+            assert wire["outputs"]["s"]["out"]["value"] == "ASYMMETRIC"
+            assert state.composition_progress is not None
+            state.complete_composition()
+
+            graph = Graph({**echo_graph().nodes, "unused": GraphNode("test.unpublished", {})})
+            response = await client.post(
+                "/api/jobs", json=submit_body(graph, ["s"], jobId="invalid")
+            )
+            assert response.status == 202
+            missing = state.queue.get("c1", "invalid")
+            assert missing is not None
+            await wait_for_state(missing, "completed", "failed")
+            assert missing.state == "failed"
+            wire = await (await client.get("/api/jobs/c1/invalid")).json()
+            assert wire["error"]["diagnostics"][0]["code"] == "unknown-node-type"
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize("cold", [False, True])
 def test_node_catalog_reports_run_validation_type_acceptance(cold: bool) -> None:
     from dinkster.lazy_worker import CatalogTypeRegistry

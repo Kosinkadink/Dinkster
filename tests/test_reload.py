@@ -666,6 +666,60 @@ def test_reload_waits_for_startup_publication_or_discard(
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("failure", [False, True])
+def test_startup_requires_inference_readiness_before_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: bool
+) -> None:
+    async def scenario() -> None:
+        manifest = write_pack(tmp_path, "ready")
+        composer = ServingComposer(worker_env=worker_env(tmp_path))
+        app = create_app(composer.composition.make_engine, {})
+        state = app[STATE_KEY]
+        (key,) = state.seed_composition(["rlpack"])
+        state.narrate_composition(0, 1)
+        initializing = asyncio.Event()
+        initialized = asyncio.Event()
+
+        async def initialize(
+            _composer: ServingComposer, *, required_inference: bool = False
+        ) -> None:
+            if required_inference:
+                initializing.set()
+                await initialized.wait()
+                if failure:
+                    raise RuntimeError("inference worker failed to initialize")
+
+        async def start() -> None:
+            async with startup_generation(state, composer, {"rlpack": key}, strict=True) as staged:
+                await staged.add_pack(manifest)
+
+        monkeypatch.setattr(ServingComposer, "prewarm_worker_groups", initialize)
+        startup = asyncio.create_task(start())
+        try:
+            async with TestClient(TestServer(app)) as client:
+                await asyncio.wait_for(initializing.wait(), 5)
+                assert (await client.get("/api/health")).status == 200
+                assert (await (await client.get("/api/nodes")).json())["composing"]
+                assert not state.schemas
+                assert not startup.done()
+                initialized.set()
+                if failure:
+                    with pytest.raises(RuntimeError, match="failed to initialize"):
+                        await startup
+                    assert not state.schemas
+                    assert state.composition_progress is not None
+                else:
+                    await startup
+                    assert state.composition_progress is None
+                    assert await run_echo(state.engine) == "hi-ready"
+        finally:
+            startup.cancel()
+            await asyncio.gather(startup, return_exceptions=True)
+            await composer.close()
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize("served", ["generation", "another-generation", None])
 def test_startup_reads_an_installed_manifest_once_and_a_reload_reads_it_anew(
     tmp_path: Path, served: str | None

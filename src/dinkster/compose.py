@@ -263,7 +263,7 @@ from packaging.requirements import Requirement
 
 from dinkster.record_nodes import record_declarations, record_helpers
 
-from .composition_error import CompositionError
+from .composition_error import CompositionError, RequiredWorkerStartupError
 from .extension_assets import read_module, resolve_frontend_modules
 from .lazy_worker import CatalogTypeRegistry, LazyWorker
 from .native_policy import NativeDispatchPolicy, select_resident_producer
@@ -8199,21 +8199,36 @@ class ServingComposer:
             targets[name] = manifest_path.parent
         return targets
 
-    async def prewarm_worker_groups(self) -> None:
-        """Warm shared worker groups in the background after composition settles."""
+    async def prewarm_worker_groups(self, *, required_inference: bool = False) -> None:
+        """Warm shared groups, requiring inference readiness when publishing startup."""
         seen_groups: set[str] = set()
-        targets: list[LazyWorker] = []
+        targets: list[tuple[str, LazyWorker]] = []
+
+        async def start(group: str, worker: LazyWorker) -> None:
+            try:
+                await worker.ensure_started()
+            except Exception as exc:
+                if required_inference:
+                    raise RequiredWorkerStartupError(group) from exc
+                raise
+
         for record in tuple(self._records.values()):
+            if required_inference and not any(
+                canonical_name(requirement.name) == "dinkster-inference"
+                and (requirement.marker is None or requirement.marker.evaluate())
+                for requirement in map(Requirement, record.manifest.requires)
+            ):
+                continue
             group = record.spec.worker_group
             if group is None or group in seen_groups:
                 continue
-            if isinstance(record.worker, LazyWorker) and record.worker.cold:
+            if isinstance(record.worker, LazyWorker) and (required_inference or record.worker.cold):
                 seen_groups.add(group)
-                targets.append(record.worker)
+                targets.append((group, record.worker))
         if targets:
             await asyncio.gather(
-                *(worker.ensure_started() for worker in targets),
-                return_exceptions=True,
+                *(start(group, worker) for group, worker in targets),
+                return_exceptions=not required_inference,
             )
 
     async def close(self) -> None:
