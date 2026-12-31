@@ -932,7 +932,9 @@ def test_engine_process_lifecycle(tmp_path: Path, bound_endpoint: bool) -> None:
     run_scenario(scenario())
 
 
-def test_early_jobs_wait_only_for_their_engine(tmp_path: Path) -> None:
+def test_early_jobs_wait_only_for_their_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     script = tmp_path / "stub_engine.py"
     script.write_text(STUB_ENGINE)
     booting = tmp_path / "booting"
@@ -967,14 +969,40 @@ def test_early_jobs_wait_only_for_their_engine(tmp_path: Path) -> None:
                 assert (await client.post("/api/other")).status == 503
                 assert (await (await client.get(STATUS_PATH)).json())["state"] == "starting"
                 assert not retired.done()
-                await engine.restart()
+                spawn = asyncio.create_subprocess_exec
+                spawning, release = asyncio.Event(), asyncio.Event()
+
+                async def gated_spawn(
+                    *args: str, env: dict[str, str]
+                ) -> asyncio.subprocess.Process:
+                    spawning.set()
+                    await release.wait()
+                    if booting.exists():
+                        raise OSError("spawn failed")
+                    return await spawn(*args, env=env)
+
+                monkeypatch.setattr(asyncio, "create_subprocess_exec", gated_spawn)
+                restart = asyncio.create_task(engine.restart())
+                await spawning.wait()
                 assert (await retired).status == 503
+                failed = await submit(b"failed")
+                release.set()
+                with pytest.raises(OSError, match="spawn failed"):
+                    await restart
+                assert (await (await failed).json())["state"] == "failed"
+
+                spawning.clear()
+                release.clear()
+                restart = asyncio.create_task(engine.restart())
+                await spawning.wait()
                 cancelled = await submit(b"cancelled")
                 cancelled.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await cancelled
                 pending = await submit(b"once")
                 booting.unlink()
+                release.set()
+                await restart
                 assert (await pending).status == 202
                 await engine.close()
                 assert (tmp_path / "jobs").read_bytes() == b"once"

@@ -499,18 +499,26 @@ class EngineProcess:
         environment.pop(MANAGER_PATH_ENV, None)
         if self.manager_path is not None:
             environment[MANAGER_PATH_ENV] = str(self.manager_path)
-        self._process = await asyncio.create_subprocess_exec(
-            *command,
-            env={
-                **environment,
-                # The engine admits these only when it actually serves a frontend.
-                "DINKSTER_FRONTEND_LISTENER_ORIGINS": json.dumps(self.frontend_listener_origins),
-                SUPERVISOR_KEY_ENV: self.machine_authority.public_key,
-            },
-        )
+        # The public listener is already live during a restart.
+        self.link.startup = asyncio.Event()
+        try:
+            self._process = await asyncio.create_subprocess_exec(
+                *command,
+                env={
+                    **environment,
+                    # The engine admits these only when it actually serves a frontend.
+                    "DINKSTER_FRONTEND_LISTENER_ORIGINS": json.dumps(
+                        self.frontend_listener_origins
+                    ),
+                    SUPERVISOR_KEY_ENV: self.machine_authority.public_key,
+                },
+            )
+        except BaseException:
+            self.link.startup.set()
+            self.link.startup = None
+            raise
         self.link.pid = self._process.pid
         self.link.instance = uuid4().hex
-        self.link.startup = asyncio.Event()
         self._watch_task = asyncio.create_task(self._watch(self._process))
 
     async def _watch(self, process: asyncio.subprocess.Process) -> None:
