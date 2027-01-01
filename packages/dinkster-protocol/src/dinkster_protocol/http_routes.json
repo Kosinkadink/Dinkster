@@ -3914,6 +3914,22 @@
     {
       "listener": "engine",
       "area": "packs",
+      "name": "providers",
+      "method": "POST",
+      "path": "/api/packs/install/providers",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
       "name": "reconnect",
       "method": "POST",
       "path": "/api/packs/install/preparation/reconnect",

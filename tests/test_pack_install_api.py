@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -40,6 +41,7 @@ from dinkster_supervisor.environment_state import write_document
 from dinkster_supervisor.home import Home, OpenTarget, create_home_app
 
 import dinkster.pack_install_api as routes
+from dinkster import __version__
 from dinkster.compose import ServingComposer
 from dinkster.installer import Installer, lock_local_pack
 from dinkster.model_downloads import ModelDownloads
@@ -169,11 +171,29 @@ def test_browser_pack_space_refusal_preserves_retry_but_not_consumed_failures(
 def test_pack_install_uses_first_ingress_authority_without_replacing_agent_ownership(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from test_installer import _serve_artifacts
+
     managed_authority = MachineAuthority()
     monkeypatch.setenv(SUPERVISOR_KEY_ENV, managed_authority.public_key)
+    monkeypatch.delenv("DINKSTER_REGISTRY", raising=False)
+    monkeypatch.delenv("DINKSTER_REGISTRIES", raising=False)
     manager_path = tmp_path / "manager.json"
 
     async def scenario() -> None:
+        queries: list[tuple[str, str | None]] = []
+        current = {"packName": "new-core", "version": "1.0.0"}
+        former = {"packName": "retired", "version": "9.0.0"}
+        files = {
+            f"/v1/nodes/{node}/providers?dinksterVersion={quote(__version__)}": json.dumps(
+                {"nodeType": node, "providers": rows}
+            ).encode()
+            for node, rows in (
+                ("models.load", [current]),
+                ("models.shared", [former, current]),
+                ("models.none", []),
+                ("models.bad", [current, current]),
+            )
+        }
         composer = ServingComposer()
         composition = composer.composition
         app = create_app(
@@ -199,7 +219,9 @@ def test_pack_install_uses_first_ingress_authority_without_replacing_agent_owner
                 }
             ),
         )
-        routes.add_pack_install_routes(app, manager_path=manager_path, redactor=PathRedactor())
+        routes.add_pack_install_routes(
+            app, manager_path=manager_path, redactor=PathRedactor(), root=tmp_path
+        )
         home = Home(installations=lambda: frozenset({tmp_path}))
         home.target = OpenTarget(tmp_path, "main")
         path = "/api/packs/install/apply"
@@ -210,8 +232,12 @@ def test_pack_install_uses_first_ingress_authority_without_replacing_agent_owner
             "revision": 2,
             "scope": "every-project",
         }
+        index = _serve_artifacts(files, queries)
         try:
             async with TestServer(app) as engine:
+                (tmp_path / "registries.toml").write_text(
+                    f'[registries.official]\nendpoint="http://127.0.0.1:{index.server_port}"\ndefault=true\n'
+                )
                 link = EngineLink(state="ready", base_url=str(engine.make_url("")).rstrip("/"))
                 supervisor = create_supervisor_app(link, machine_authority=managed_authority)
                 async with TestServer(supervisor) as managed:
@@ -245,6 +271,27 @@ def test_pack_install_uses_first_ingress_authority_without_replacing_agent_owner
                         aiohttp.ClientSession(headers={"Authorization": "Bearer owner"}) as client,
                     ):
                         for base in (target, str(entry.make_url("")).rstrip("/")):
+                            lookup = base + "/api/packs/install/providers"
+                            for node in ("models.load", "models.shared"):
+                                answer = await client.post(lookup, json={"nodeType": node})
+                                assert answer.status == 200, await answer.text()
+                                expected = [{"pack": "new-core", "version": "1.0.0"}]
+                                if node == "models.shared":
+                                    expected.append({"pack": "retired", "version": "9.0.0"})
+                                assert await answer.json() == {
+                                    "nodeType": node,
+                                    "providers": expected,
+                                }
+                            empty = await client.post(lookup, json={"nodeType": "models.none"})
+                            assert (await empty.json())["providers"] == []
+                            assert (
+                                await client.post(lookup, json={"nodeType": "models.bad"})
+                            ).status == 503
+                            for payload in (
+                                {"nodeType": "models.load", "source": "https://untrusted.invalid"},
+                                {"nodeType": "../other"},
+                            ):
+                                assert (await client.post(lookup, json=payload)).status == 400
                             response = await client.post(base + path, json=apply)
                             assert response.status == 404, await response.text()
                             assert (await response.json())["error"] == "preparation-not-found"
@@ -277,11 +324,16 @@ def test_pack_install_uses_first_ingress_authority_without_replacing_agent_owner
                                     base + path, json=apply, headers=headers
                                 )
                                 assert refused.status == 403
+                                refused = await client.post(
+                                    lookup, json={"nodeType": "models.load"}, headers=headers
+                                )
+                                assert refused.status == 403
                             managed_authority.level = "locked"
                             refused = await client.post(base + path, json=apply)
                             assert refused.status == 403
                             managed_authority.level = "this-computer-only"
                         # A loopback socket to the child carries no authority itself.
+                        assert [url for url, _ in queries] == list(files) * 2
                         refused = await client.post(engine.make_url(path), json=apply)
                         assert refused.status == 403
             with monkeypatch.context() as isolated:
@@ -294,6 +346,8 @@ def test_pack_install_uses_first_ingress_authority_without_replacing_agent_owner
                 refused = await child.post(path, json=apply)
                 assert refused.status == 403
         finally:
+            index.shutdown()
+            index.server_close()
             await home.close()
             await composer.close()
 

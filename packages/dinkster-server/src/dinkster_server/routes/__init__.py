@@ -86,6 +86,7 @@ ENGINE_ROUTES: tuple[Routes, ...] = (
     pack_extensions.function_routes,
     pack_extensions.routes,
     packs.routes,
+    packs.provider_routes,
     install_routes_group,
     packs.activation_routes,
     packs.reload_routes,
