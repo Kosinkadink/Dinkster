@@ -1229,68 +1229,17 @@ via its `schemaVersion` field.
 
 ## Legacy ComfyUI packs
 
-Unported ComfyUI packs load through the compat layer
-(`dinkster-serve --comfy-root <install> --legacy-pack <dir>`), quarantined in
-one worker and attributed as `comfy.<pack>`. A legacy pack directory can
-ship (or a user can drop in) a `dinkster-pack.toml` containing only
-`[pack.presentation]` and/or `[[pack.blueprints]]` to get its own
-badge/icon and starter workflows without being a loadable Dinkster pack (a
-legacy blueprint references `comfy.<pack>.*` node types, which resolve
-only while the compat worker has the pack loaded). Compat is a migration
-on-ramp, best-effort by design (hazard H11); porting to a native pack is
-the endorsed destination.
+[ComfyUI workflow import](supported/comfyui-compatibility.md) maps supported
+nodes to installed Dinkster nodes. It does not run a custom pack's Python
+code. To bring a missing node to Dinkster, port it as a native node:
 
-## Porting a legacy pack (`dinkster-port`)
-
-`dinkster-port` turns a ComfyUI pack's declared schemas into a native pack
-skeleton - the mechanical part of a port, done for you. Both node APIs
-port: v1 `NODE_CLASS_MAPPINGS`, V3 `comfy_entrypoint`, and mixed packs
-shipping both (the legacy *runtime* loads only a mixed pack's v1 half,
-matching upstream ComfyUI's precedence, and flags the ignored V3 half;
-porting covers both):
-
-```bash
-uv run dinkster-port path/to/legacy_pack --name my-pack \
-    --comfyui-root ~/ComfyUI          # or DINKSTER_COMFYUI_ROOT
-```
-
-The legacy pack is imported in a disposable probe subprocess, never in
-the CLI's process, under the ComfyUI install's own interpreter
-(`--execution-python`, else `$DINKSTER_EXECUTION_PYTHON`, else
-`<comfy-root>/venv/bin/python` - packs import torch and friends). For
-v1 mappings the probe runs the same loader and translate.py rules the
-compat worker runs, so the generated schemas can never drift from what
-compat actually serves. For V3 packs it resolves the extension the way
-ComfyUI's own loader does (`comfy_entrypoint` -> `on_load` ->
-`get_node_list`) and converts each node's `Schema` object directly -
-authoritative schema objects, never source regex.
-
-What you get in `--out` (default `./<name>`): a `dinkster-pack.toml`, a
-nodes module with one native `Node` class per translatable source node,
-a `pyproject.toml`, a README with a porting checklist (listing each
-node's source API), and a smoke-test suite. The output is doctor-clean
-on day one. Schemas are faithful translations - recursive type
-expressions, required/default handling, `list<T>` sockets for
-IS_LIST/`is_input_list` nodes, category/display name, and `output_node`.
-V3-specific declarations carry over to their Dinkster
-equivalents: MatchType templates become type variables, Autogrow inputs
-become input groups, `is_api_node` becomes `io_bound`,
-`is_deprecated`/`is_dev_only` become deprecation metadata and hidden
-search visibility, and per-socket tooltips become doc strings. Opaque
-types are registered by the generated `register_types` only when their ids
-are prefixed by the generated pack's name. Shared types retain their ids
-and must be built-ins or listed in `uses-types`. Doctor reports unresolved
-shared types and missing codecs for owned types as warnings until the port
-lists those types and declares those codecs.
-
-What you do NOT get is behavior: every generated `execute()` raises
-`NotImplementedError` with a `TODO(port)` marker and carries the source
-function's code as a reference comment. The tool refuses false
-fidelity - v1 and V3 functions run against ComfyUI's runtime and would
-fail in ways a silent copy would hide. Work the TODO markers, delete
-the reference comments, run `dinkster-doctor` and the generated tests.
-
-`--nodes A,B` ports a subset (unknown or untranslatable requested
-names are an error, never a silent skip); nodes the translator skips
-are listed with reasons and recorded in the generated README. A
-non-empty output directory is refused without `--force`.
+1. Follow the [pack template](https://github.com/Kosinkadink/dinkster-pack-template#run-locally)
+   to rename the example, build its wheel and check the example node.
+2. Describe the node's inputs, defaults and outputs in `define_schema` and
+   implement its behavior in `execute`. See the [porting recipes](compat-porting-recipes.md)
+   for conditional outputs, list alignment and graph expansion.
+3. Register the node in the template's `NODES` list, update the node docs
+   and test representative inputs against expected outputs. Rebuild and
+   reinstall the wheel, then run `uv run --no-sync pytest -q` and
+   `uv run --no-sync dinkster-doctor .` from the pack root. Doctor checks
+   the pack contract; your tests check its behavior.

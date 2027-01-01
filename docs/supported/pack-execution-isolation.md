@@ -110,7 +110,7 @@
   a host security boundary. Each manifest directory is on its worker's import
   path regardless of the server's working directory; entry modules may live
   there or in the selected pack interpreter's installed environment. A relative
-  `--pack` or `--legacy-pack` path resolves once from the server launch directory;
+  `--pack` path resolves once from the server launch directory;
   only its absolute path reaches workers. Doctor reports the absolute path of the
   imported nodes entry and the interpreter that imported it.
 - Generic worker startup discovers optional legacy-checkpoint conversion
