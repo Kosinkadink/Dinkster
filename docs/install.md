@@ -77,6 +77,10 @@ Review a channel update with `dinkster update --plan`, then apply it with
 `dinkster restore-previous --plan` to review the previous software snapshot,
 then `dinkster restore-previous` (alias `dinkster rollback`) to restore it.
 
+Fresh installations have no previous snapshot to restore. The commands below
+for choosing an older snapshot by ID are available on `main`, but the 0.0.27
+launcher does not recognize `history` or `restore`.
+
 For an older snapshot, run `dinkster history list` and `dinkster history show ID`.
 Review `dinkster restore ID --plan`, then run `dinkster restore ID` to confirm.
 Use the same `--root PATH` throughout for a non-default installation. To bind

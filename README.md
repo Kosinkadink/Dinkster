@@ -18,9 +18,10 @@ You don't need a terminal, Python, ComfyUI or an account for this Desktop workfl
    The Stable 0.2.9 Mac ZIP is unsigned. Follow the [Mac installation steps](docs/install.md#desktop-app).
    On all platforms the preview starts in Home: review **Set up Dinkster** and choose **Set up**.
 
-Stay online while setup downloads the engine and node packs. Leave room
-for unpacking and another 2.13 GB for the example model. Open a local
-project in **Projects** and [run the example](#make-your-first-image).
+Stay online while setup downloads the engine and node packs. On Linux NVIDIA,
+Stable 0.0.27 needs about 3.4 GB of runtime downloads plus packs. Allow
+about 25 GB for setup, unpacking and caches, plus 2.13 GB for the example
+model. Open a local project in **Projects** and [run the example](#make-your-first-image).
 
 ### Choose your GPU
 
@@ -96,6 +97,7 @@ See [installation](docs/install.md) for custom locations and offline setup.
    and choose **Add folder**. Wait for the scan to finish.
 4. Choose **Run**. If **Download models** opens, review the Hugging Face
    source, size and destination before choosing **Download 1 model**.
+   The default destination is `~/Dinkster/Models/checkpoints`.
    Once it finishes, choose **Run** again if the job hasn't started.
    If no destination is available, configure a writable
    [model download folder](docs/install.md#model-folders).
@@ -136,7 +138,8 @@ separate from updating the engine and packs.
 | Update the managed runtime | `dinkster update --plan` | `dinkster update` |
 | Return to a previous snapshot, if available | `dinkster restore-previous --plan` | `dinkster restore-previous` |
 
-If setup fails, correct the reported prerequisite or download problem and
+`restore-previous` needs a previous successful snapshot. A fresh install
+has none until its first update. If setup fails, correct the problem and
 retry setup. Keep your library. Restoring software does not restore deleted
 workflows or outputs. Review any proposed substitutions before approving
 an approximate restore. See [environment recovery](docs/environments-and-updates.md).
@@ -169,3 +172,30 @@ Run the package README's focused checks in the managed snapshot.
 See [testing](docs/testing.md) for full-suite prerequisites,
 [design](DESIGN.md) for package boundaries and [hazards](docs/hazards.md)
 for invariants.
+
+## Acknowledgements
+
+Thank you to the projects and node authors whose work shaped Dinkster:
+
+- [ComfyUI](https://github.com/Comfy-Org/ComfyUI) is the basis of our
+  [inference fork](https://github.com/Kosinkadink/dinkster-inference).
+  Stable 0.0.27 uses `comfy-aimdo`, `comfy-kitchen` and `comfy-angle` on
+  Linux NVIDIA. On `main` we use [our fork](https://github.com/Kosinkadink/dinkster-aimdo)
+  of [comfy-aimdo](https://github.com/Comfy-Org/comfy-aimdo) for GPU memory management.
+- [pyisolate](https://github.com/Comfy-Org/pyisolate) informed the Linux worker
+  sandbox. [kijai's ComfyUI-MemoryVisualization](https://github.com/kijai/ComfyUI-MemoryVisualization)
+  helped define which memory details Dinkster reports.
+- Studying [RES4LYF](https://github.com/ClownsharkBatwing/RES4LYF) and other
+  custom nodes shaped the [sampler interfaces](docs/typed-execution-contracts.md).
+  [VideoHelperSuite](https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite)
+  informed [video loading and saving](docs/video-io-design.md).
+- We [package binary builds](https://github.com/Kosinkadink/dinkster-opentimelineio)
+  of [OpenTimelineIO](https://github.com/AcademySoftwareFoundation/OpenTimelineIO)
+  for Dinkster's Python runtime.
+
+Please send Dinkster issues and changes to the Dinkster repository that
+owns the feature, including for our forks.
+
+## License
+
+See the [GNU General Public License, version 3](LICENSE) in this repository.
