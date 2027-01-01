@@ -597,7 +597,7 @@ torchvision when the others move, and receives only the pins that still
 build against it.
 
 Check the [engine release manifest](https://github.com/Kosinkadink/Dinkster/releases)
-for the exact variants. Engine 0.0.27 includes CPU, NVIDIA, AMD and Intel
+for the exact variants. Current releases include CPU, NVIDIA, AMD and Intel
 builds for Windows and Linux x64, plus `win-nvidia-cu126` and `mac-arm64`
 (Apple Silicon MPS).
 The Linux NVIDIA base carries the complete CUDA closure, including toolkit,
