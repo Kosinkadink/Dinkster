@@ -36,6 +36,22 @@ makes, and these rules keep it that way as the codebase grows.
 - **Extension factories have explicit consumers.** The fast CI scanner checks
   extension contribution factories against the committed source baseline.
 
+## Replay ComfyUI node constants
+
+Run `python -B tools/replay_node_constants.py <ComfyUI checkout> <node test>`
+to compare explicit constants without importing the Dinkster test or writing
+golden files. Put the JSON annotation immediately before the assertion:
+
+```python
+# comfy-replay: {"class": "nodes.ExampleNode", "method": "execute", "inputs": {"value": 2}, "result": {"0": "value"}}
+assert result == {"value": 4}
+```
+
+Supply exact JSON inputs and a Python literal on the right of the assertion.
+`result` maps decimal source slots to output names. Omit it when the return
+value already matches the literal. The tool skips unannotated assertions
+and cannot supply pytest fixtures.
+
 ## Test deadlines
 
 `tests.async_scenarios.run_scenario(coroutine, timeout=120)` runs async test

@@ -1,5 +1,9 @@
 # Browser editor quickstart
 
+For Desktop or a pip installation, start with the [product guide](../README.md)
+and skip to [Generate a first image](#generate-a-first-image). The setup and
+launch commands below are for contributors with a full Git clone.
+
 The source run script starts the engine and browser frontend on one loopback
 origin, prepares missing or stale pack catalogs, and opens the editor. These
 source-checkout steps work on Windows x64, Linux x64, and Apple Silicon with
@@ -55,9 +59,8 @@ and captured snapshots that can be restored, see
 ./run.sh
 ```
 
-Use `.\run.ps1` on Windows. After `git pull`, run the same command: environments
-are refreshed and the frontend rebuilds when its pin changes. The private
-`.run/frontend` directory is script-managed; do not edit it.
+Use `.\run.ps1` on Windows. After `git pull`, run the same command to
+refresh the development snapshot and pick up any new frontend pin.
 
 The editor opens at `http://127.0.0.1:3639`. Its application, API, and event
 connections all use that origin. The launcher selects no packs, so an empty
@@ -76,49 +79,34 @@ For a manual source launch without the script, see
 [develop from source](install.md#develop-from-source). For managed published
 snapshots, use the environment commands rather than the source launcher.
 
-An embedded or headless core installation may omit both optional packages.
-Use a separate environment for that installation. Contributor tools and the
-source launcher use the active development snapshot, not the checkout's
-root environment.
-
-Installers that select capabilities explicitly can use the `dinkster[collab]`
-and `dinkster[supervisor]` extras. The default `dinkster` install selects both.
-
 ![The browser editor after the one-command launch](quickstart.png)
 
 ## Generate a first image
 
-Select the official `dinkster-models`, `dinkster-conditioning`,
-`dinkster-latent`, `dinkster-sampling`, and `dinkster-image` packs through
-[development setup](install.md#development-packs-from-local-folders) before
-opening this workflow. The launcher alone selects no packs.
+The workflow uses `dinkster-models`, `dinkster-conditioning`, `dinkster-latent`,
+`dinkster-sampling` and `dinkster-image`. Published setup includes these
+packs by default. For a source checkout, select them through
+[development setup](install.md#development-packs-from-local-folders) first.
+The source launcher alone selects no packs.
 
 If you already have the checkpoint, open **Storage > Add > Add a model folder**
 before running. Add your existing models root with downloads off for read-only
 access. See [model folders](install.md#model-folders) for operator permissions,
 project visibility and download settings.
 
-Save [the SD 1.5 quickstart workflow](quickstart-sd15.json), open it in the
-editor, and select **Run**. If the exact checkpoint is already in a configured
-model folder, Dinkster uses it. Otherwise the missing-assets dialog asks for
-consent to acquire `v1-5-pruned-emaonly-fp16.safetensors` from its pinned public
-Hugging Face source. Review the source, the roughly 2.13 GB size, and the
-download folder when displayed, then choose **Acquire selected and retry**.
-Nothing downloads merely from opening the workflow or starting the engine.
-
-The default shared download folder is `~/Dinkster/Models/checkpoints`
-(`%USERPROFILE%\\Dinkster\\Models\\checkpoints` on Windows), not the environment
-library. The provider filename is preserved. After verification, submission
-retries automatically. The existing consent view remains busy until acquisition
-and retry finish; it does not show byte progress. **Dismiss** closes that view,
-not the active operation.
+Wait for the checkpoint scan to finish. Save the
+[SD 1.5 quickstart workflow](quickstart-sd15.json), choose **Import workflow
+from file** in the editor and select **Run**. If the checkpoint is missing,
+review the pinned Hugging Face source, file size (about 2.13 GB) and destination
+before approving the download of `v1-5-pruned-emaonly-fp16.safetensors`.
+The default folder is `~/Dinkster/Models/checkpoints`
+(`%USERPROFILE%\Dinkster\Models\checkpoints` on Windows). Run again if needed.
 
 The run scripts select the execution interpreter automatically, including
 during pack-catalog preparation. No ComfyUI checkout or server is required.
 CPU and Apple Silicon model sampling remains subject to the
 [supported host boundaries](supported/cpu-and-apple-silicon-hosts.md).
 
-Workflow templates remain disabled by default; the linked JSON opens directly.
 To build the same graph manually on the empty canvas:
 
 1. Load the checkpoint with `Load Checkpoint`.

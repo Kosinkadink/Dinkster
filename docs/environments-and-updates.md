@@ -596,16 +596,14 @@ cu126 wheels, so that variant keeps torch 2.14.1 and the matching
 torchvision when the others move, and receives only the pins that still
 build against it.
 
-Published variants: `win-nvidia` and `linux-nvidia` (cu132),
-`win-nvidia-cu126`, `win-cpu`, `linux-cpu` and `mac-arm64` (Apple Silicon MPS).
+Check the [engine release manifest](https://github.com/Kosinkadink/Dinkster/releases)
+for the exact variants. Engine 0.0.27 includes CPU, NVIDIA, AMD and Intel
+builds for Windows and Linux x64, plus `win-nvidia-cu126` and `mac-arm64`
+(Apple Silicon MPS).
 The Linux NVIDIA base carries the complete CUDA closure, including toolkit,
 NVIDIA libraries and triton; these are base-owned, not engine release payloads.
-The CPU variants run everything, an order of magnitude slower
-than the slowest GPU; they serve users who run the engine locally with
-remote workers, and CI and development machines without a GPU. Adding a
-variant is a new row, not new machinery: a prospective `win-rocm` uses AMD's
-`stable.repo.amd.com/rocm/whl-next/` index with a per-architecture extra,
-and a prospective `win-xpu` uses torch from the `xpu` index.
+CPU variants work without a GPU but cannot run GPU-only providers.
+See [host limits](supported/cpu-and-apple-silicon-hosts.md).
 
 ### Choosing the NVIDIA variant
 

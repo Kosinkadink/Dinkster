@@ -12,8 +12,10 @@ python scripts/develop.py setup --yes
 python scripts/develop.py run -- dinkster-serve
 ```
 
-See [contributor setup](../../README.md) for prerequisites, isolated account
-storage and server options, and [testing](../../docs/testing.md) for checks.
+See [contributor setup](../../docs/install.md#develop-from-source),
+[server options](../../docs/serve-cli.md), [engine state storage](../../docs/serve-cli.md#--engine-state-root)
+and [testing](../../docs/testing.md). To install the app instead, use the
+[product guide](../../README.md).
 
 ## Reference
 

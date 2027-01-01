@@ -12,7 +12,7 @@ python scripts/develop.py setup --yes
 python scripts/develop.py run -- python -m pytest -q -n0 tests/test_collab.py tests/test_collab_durability.py
 ```
 
-See [contributor setup](../../README.md) to run the composed server and
+See [contributor setup](../../docs/install.md#develop-from-source) to run the composed server and
 [testing](../../docs/testing.md) for validation commands.
 
 ## Reference

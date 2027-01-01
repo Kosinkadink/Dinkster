@@ -11,7 +11,7 @@ python scripts/develop.py setup --yes
 python scripts/develop.py run -- python -m pytest -q -n0 tests/test_cache_share.py tests/test_cas.py tests/test_memory.py
 ```
 
-See [contributor setup](../../README.md) and [testing](../../docs/testing.md).
+See [contributor setup](../../docs/install.md#develop-from-source) and [testing](../../docs/testing.md).
 
 ## Reference and operations
 

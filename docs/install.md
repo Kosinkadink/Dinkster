@@ -3,13 +3,8 @@
 Dinkster is pre-release. Use the manifest and checksums from the same engine
 release for every installation input.
 
-To run from source without the Desktop app, follow the
-[one-command browser quickstart](quickstart.md). Install Git and Node.js
-26.15.1 or newer within 26.x with npm, clone Dinkster, and run `./run.sh` on Linux
-or Apple Silicon macOS, or `.\run.ps1` on Windows. The scripts install uv user-locally if missing;
-the selected Dinkster-Environments bundle supplies runtime Python. The scripts
-prepare execution environments, build the pinned frontend, and launch the UI
-and backend on one loopback origin. Rerun after `git pull` to update them.
+For a first installation, [choose Desktop or the CLI](../README.md#choose-how-to-install).
+Contributors can [launch from source](quickstart.md) instead.
 
 The Desktop app installs an exact backend release through the environment
 client. See the
@@ -276,16 +271,20 @@ and the [registry operating notes](registry-operations.md).
 
 ## Develop from source
 
-Run `./run.sh` on Linux/macOS or `.\run.ps1` on Windows. The launcher builds
-the pinned frontend and prepares a contributor snapshot with a live engine.
+Use a full Git clone (`git fetch --unshallow` for a shallow checkout) so
+setup can derive the development version. Run `./run.sh` on Linux/macOS or
+`.\run.ps1` on Windows. The launcher installs the pinned frontend wheel and
+prepares a contributor snapshot with a live engine.
 Contributor bootstrap and CI use standard GIL CPython 3.14.10 and require uv
 0.13.6 or newer. Only Python 3.14 is tested; older versions may still work
 where the package minimum allows them.
-For setup and tools without a frontend build:
+For setup and focused checks without opening the editor, use the commands
+below. Substitute `python3` if your shell has no `python` command. The
+[full maintainer suite](testing.md#cpu-checks) requires additional private inputs.
 
 ```sh
 uv run --no-project python scripts/develop.py setup --yes
-python scripts/develop.py run -- python -m pytest -q
+python scripts/develop.py run -- python -m pytest -q -n0 tests/test_api_v1.py
 python scripts/develop.py run -- ruff check .
 python scripts/develop.py run -- pyright
 ```
