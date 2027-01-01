@@ -84,9 +84,18 @@ class ProjectParams:
 
 
 @dataclass(frozen=True)
-class RecoveryRead:
+class RecoveryScope:
     personId: str
     projectUid: str
+
+
+@dataclass(frozen=True)
+class RecoveryList(RecoveryScope):
+    after: str | None = None
+
+
+@dataclass(frozen=True)
+class RecoveryRead(RecoveryScope):
     slot: str
 
 
@@ -95,6 +104,9 @@ class RecoveryWrite(RecoveryRead):
     bindingId: str
     expectedRevision: str | None = field(metadata={"required": True})
     draft: str | None = field(metadata={"required": True})
+
+
+RecoveryRequest = RecoveryList | RecoveryRead
 
 
 @dataclass(frozen=True)
@@ -152,7 +164,7 @@ class HomeControls:
     desktop_update: Callable[[web.Request, str, UpdateAttempt], Awaitable[web.Response]]
     mark_updating: Answer
     open_project_folder: Callable[[web.Request, str], Awaitable[web.Response]]
-    recovery: Callable[[web.Request, str, RecoveryRead], Awaitable[web.Response]]
+    recovery: Callable[[web.Request, str, RecoveryRequest], Awaitable[web.Response]]
     project_installation: Callable[
         [web.Request, str, ProjectInstallationBody | None], Awaitable[web.Response]
     ]
@@ -268,6 +280,20 @@ async def updating(request: web.Request) -> web.Response:
 )
 async def open_project_folder(request: web.Request, *, params: ProjectParams) -> web.Response:
     return await request.app[HOME_CONTROLS_KEY].open_project_folder(request, params.project)
+
+
+@routes.post(
+    "/supervisor/projects/{project}/recovery/list",
+    audience={"frontend"},
+    capability="loopback",
+    params=ProjectParams,
+    body=RecoveryList,
+    strict=True,
+)
+async def list_recovery(
+    request: web.Request, *, params: ProjectParams, body: RecoveryList
+) -> web.Response:
+    return await request.app[HOME_CONTROLS_KEY].recovery(request, params.project, body)
 
 
 @routes.post(

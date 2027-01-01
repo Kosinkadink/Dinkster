@@ -21,7 +21,7 @@ from dinkster_store.http_endpoints import EndpointError
 from dinkster_store.primitives import open_sqlite
 
 from .environment_state import dinkster_home
-from .routes.home import RecoveryRead, RecoveryWrite
+from .routes.home import RecoveryList, RecoveryRead, RecoveryRequest, RecoveryWrite
 from .security.origins import listener_origins
 from .supervisor import is_loopback
 
@@ -51,10 +51,10 @@ async def local_person(request: web.Request) -> web.Response:
     )
 
 
-def _exchange(root: Path, person: str, uid: str, body: RecoveryRead) -> web.Response:
+def _exchange(root: Path, person: str, uid: str, body: RecoveryRequest) -> web.Response:
     folder = dinkster_home() / "editor-recovery"
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    key = (os.path.normcase(str(root.resolve())), person, uid, body.slot)
+    scope = (os.path.normcase(str(root.resolve())), person, uid)
     with closing(open_sqlite(folder / "drafts.sqlite")) as db, db:
         db.execute(
             "CREATE TABLE IF NOT EXISTS drafts (library TEXT, person TEXT, uid TEXT, slot TEXT, "
@@ -64,8 +64,47 @@ def _exchange(root: Path, person: str, uid: str, body: RecoveryRead) -> web.Resp
         # Bind even the first write to this journal and scope without exposing local paths.
         db.execute("CREATE TABLE IF NOT EXISTS journal AS SELECT randomblob(16) AS seed")
         (seed,) = db.execute("SELECT seed FROM journal").fetchone()
-        namespace = (os.path.normcase(str(folder.resolve())), *key)
-        binding = hashlib.sha256(seed + json.dumps(namespace).encode()).hexdigest()
+        namespace = (os.path.normcase(str(folder.resolve())), *scope)
+
+        def binding_id(slot: str) -> str:
+            return hashlib.sha256(seed + json.dumps((*namespace, slot)).encode()).hexdigest()
+
+        if isinstance(body, RecoveryList):
+            after = None
+            if body.after is not None:
+                previous, separator, after = body.after.partition(":")
+                if not separator or len(after) > 256 or previous != binding_id(after):
+                    raise EndpointError(409, "recovery-binding-changed", "Restart draft discovery.")
+            rows = db.execute(
+                "SELECT slot,revision,draft FROM drafts WHERE library=? AND person=? AND uid=? "
+                "AND draft IS NOT NULL AND (? IS NULL OR slot>?) ORDER BY slot LIMIT 65",
+                (*scope, after, after),
+            )
+            slots: list[dict[str, str]] = []
+            cursor = None
+            size = 0
+            for slot, revision, draft in rows:
+                size += len(draft.encode())
+                # Always return one available draft, even when it alone exceeds the page budget.
+                if slots and (len(slots) == 64 or size > 8 * 1024 * 1024):
+                    last = slots[-1]
+                    cursor = f"{last['bindingId']}:{last['slot']}"
+                    break
+                slots.append(
+                    {
+                        "slot": slot,
+                        "bindingId": binding_id(slot),
+                        "revision": revision,
+                        "draft": draft,
+                    }
+                )
+            return web.json_response(
+                {"personId": person, "projectUid": uid, "slots": slots, "next": cursor},
+                headers={"Cache-Control": "no-store"},
+            )
+
+        key = (*scope, body.slot)
+        binding = binding_id(body.slot)
         if isinstance(body, RecoveryWrite):
             if body.bindingId != binding:
                 raise EndpointError(409, "recovery-binding-changed", "Draft location changed.")
@@ -126,7 +165,7 @@ async def _engine_scope(request: web.Request, url: str, project: str) -> tuple[s
 async def recovery(
     request: web.Request,
     project: str,
-    body: RecoveryRead,
+    body: RecoveryRequest,
     home: Home,
     library: HomeLibrary | None,
     installation_library: Callable[[Path], Path],
@@ -142,7 +181,9 @@ async def recovery(
         or any(len(request.headers.getall(name, [])) > 1 for name in ("Cookie", "Authorization"))
     ):
         raise EndpointError(403, "recovery-denied", "Use the local Home editor.")
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", project) or len(body.slot) > 256:
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", project) or (
+        isinstance(body, RecoveryRead) and len(body.slot) > 256
+    ):
         raise EndpointError(400, "invalid-request", "Invalid project or workspace slot.")
     target, epoch, url = home.target, home.selection_epoch, home.link.base_url
     try:

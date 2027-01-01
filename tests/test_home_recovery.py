@@ -15,6 +15,7 @@ from test_home import make_engine, wait_for
 
 from tests.async_scenarios import run_scenario
 
+LIST = "/supervisor/projects/film/recovery/list"
 READ = "/supervisor/projects/film/recovery/read"
 WRITE = "/supervisor/projects/film/recovery/write"
 
@@ -47,7 +48,8 @@ def test_shared_drafts_survive_restart_and_reject_stale_tabs(
         async with listener(home) as first, listener(home, True) as second:
             created = await first.post("/api/projects", json={"id": "film"})
             uid = (await created.json())["project"]["uid"]
-            scope = {"personId": "local", "projectUid": uid, "slot": ""}
+            project = {"personId": "local", "projectUid": uid}
+            scope = {**project, "slot": ""}
             for headers in (
                 {},
                 origin(second),
@@ -58,6 +60,7 @@ def test_shared_drafts_survive_restart_and_reject_stale_tabs(
                 {**origin(first), "Authorization": "Bearer invalid"},
             ):
                 assert (await first.post(READ, headers=headers, json=scope)).status == 403
+                assert (await first.post(LIST, headers=headers, json=project)).status == 403
             for change in ({"personId": "other"}, {"projectUid": "reused"}):
                 assert (
                     await first.post(READ, headers=origin(first), json={**scope, **change})
@@ -85,9 +88,42 @@ def test_shared_drafts_survive_restart_and_reject_stale_tabs(
             other = await second.post(
                 READ, headers=origin(second), json={**scope, "slot": "second"}
             )
-            assert (await other.json())["draft"] is None
+            second_slot = await other.json()
+            assert second_slot["draft"] is None
+            large = "x" * (8 * 1024 * 1024)
+            second_write = await second.post(
+                WRITE,
+                headers=origin(second),
+                json={
+                    **project,
+                    "slot": "second",
+                    "bindingId": second_slot["bindingId"],
+                    "expectedRevision": None,
+                    "draft": large,
+                },
+            )
+            second_revision = (await second_write.json())["revision"]
+            listed = await first.post(LIST, headers=origin(first), json=project)
+            assert listed.headers["Cache-Control"] == "no-store"
+            page = await listed.json()
+            assert [{**project, **row} for row in page["slots"]] == [winner]
+            assert page["next"] is not None
+            continuation = {**project, "after": page["next"]}
         async with listener(Home(installations=frozenset)) as reopened:
             headers = origin(reopened)
+            last = await (await reopened.post(LIST, headers=headers, json=continuation)).json()
+            assert last == {
+                **project,
+                "slots": [
+                    {
+                        "slot": "second",
+                        "bindingId": second_slot["bindingId"],
+                        "revision": second_revision,
+                        "draft": large,
+                    }
+                ],
+                "next": None,
+            }
             saved = await reopened.post(READ, headers=headers, json=scope)
             assert saved.headers["Cache-Control"] == "no-store"
             assert await saved.json() == winner
@@ -102,6 +138,7 @@ def test_shared_drafts_survive_restart_and_reject_stale_tabs(
                 WRITE, headers=headers, json={**bound, "expectedRevision": revision, "draft": None}
             )
             assert (await cleared.json())["revision"] not in (None, revision)
+            assert await (await reopened.post(LIST, headers=headers, json=project)).json() == last
             assert (
                 await reopened.post(
                     WRITE, headers=headers, json={**bound, "expectedRevision": None, "draft": "old"}
@@ -112,6 +149,10 @@ def test_shared_drafts_survive_restart_and_reject_stale_tabs(
         app = create_home_app(Home(installations=frozenset), frontend=None, library=copy)
         async with TestClient(TestServer(app)) as copied:
             headers = origin(copied)
+            assert (await copied.post(LIST, headers=headers, json=continuation)).status == 409
+            assert (await (await copied.post(LIST, headers=headers, json=project)).json())[
+                "slots"
+            ] == []
             other = await (await copied.post(READ, headers=headers, json=scope)).json()
             assert other["revision"] is None and other["bindingId"] != bound["bindingId"]
             stale = {**bound, "expectedRevision": None, "draft": "wrong library"}
@@ -167,6 +208,10 @@ def test_recovery_requires_the_open_engines_human_and_project_grant(
                 assert write.status == 200, await write.text()
                 headers["Cookie"] = "user=bob"
                 assert (await client.post(READ, headers=headers, json=scope)).status == 409
+                listed = await client.post(
+                    LIST, headers=headers, json={"personId": "bob", "projectUid": "unique"}
+                )
+                assert (await listed.json())["slots"] == []
                 other = await client.post(READ, headers=headers, json={**scope, "personId": "bob"})
                 assert (await other.json())["draft"] is None
                 headers["Cookie"] = "user=denied"

@@ -265,7 +265,7 @@ from .routes.home import (
     HomeControls,
     OpenEngineBody,
     ProjectInstallationBody,
-    RecoveryRead,
+    RecoveryRequest,
     RemoteAccessBody,
     WorkflowReader,
     development_routes,
@@ -1576,7 +1576,7 @@ async def _library_guard(request: web.Request, handler: Handler) -> web.StreamRe
         return await _route(request)
 
 
-async def _recovery(request: web.Request, project: str, body: RecoveryRead) -> web.Response:
+async def _recovery(request: web.Request, project: str, body: RecoveryRequest) -> web.Response:
     try:
         return await recovery(
             request,

@@ -1720,6 +1720,24 @@
     {
       "listener": "supervisor",
       "area": "home",
+      "name": "listRecovery",
+      "method": "POST",
+      "path": "/supervisor/projects/{project}/recovery/list",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "loopback",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
       "name": "openEngine",
       "method": "POST",
       "path": "/supervisor/engine",
