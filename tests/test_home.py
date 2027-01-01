@@ -3257,20 +3257,30 @@ def make_frontend_installation(
 
 
 def test_installations_report_their_wire_version_and_own_frontend(tmp_path: Path) -> None:
+    from test_environment_runtime import make_generation
+
     async def scenario() -> None:
         bundle = make_frontend(tmp_path / "bundle")
+        (bundle / "build.json").write_text(json.dumps({"build": "installed-build"}))
         folder = make_frontend(tmp_path / "folder")
+        (folder / "build.json").write_text(json.dumps({"build": "folder-build"}))
         same = make_frontend_installation(tmp_path / "same", wire=1, bundle=bundle)
         newer = make_frontend_installation(tmp_path / "newer", wire=2, bundle=bundle)
         developed = make_frontend_installation(
             tmp_path / "developed", wire=1, bundle=bundle, development={"frontendRoot": str(folder)}
         )
+        dev = make_frontend_installation(
+            tmp_path / "dev",
+            wire=1,
+            bundle=bundle,
+            development={"frontendDev": "http://127.0.0.1:5199"},
+        )
         bare = make_frontend_installation(tmp_path / "bare", wire=1, bundle=None)
         unset = tmp_path / "unset"
         unset.mkdir()
-        roots = frozenset({same, newer, developed, bare, unset.resolve()})
+        roots = frozenset({same, newer, developed, dev, bare, unset.resolve()})
         client = TestClient(
-            TestServer(create_home_app(Home(installations=lambda: roots), frontend=None))
+            TestServer(create_home_app(Home(installations=lambda: roots), frontend=bundle))
         )
         await client.start_server()
 
@@ -3279,13 +3289,35 @@ def test_installations_report_their_wire_version_and_own_frontend(tmp_path: Path
             return {Path(row["root"]).name: row["frontend"] for row in answer["installations"]}
 
         try:
-            assert await facts() == {
-                "same": {"wire": 1, "selected": None, "available": True},
-                "newer": {"wire": 2, "selected": None, "available": True},
-                "developed": {"wire": 1, "selected": "folder", "available": True},
+            build = (await (await client.get("/supervisor/status")).json())["frontendBuild"]
+            assert build == "installed-build"
+            initial = await facts()
+            assert initial == {
+                "same": {"wire": 1, "selected": None, "available": True, "build": build},
+                "newer": {"wire": 2, "selected": None, "available": True, "build": build},
+                "developed": {
+                    "wire": 1,
+                    "selected": "folder",
+                    "available": True,
+                    "build": "folder-build",
+                },
+                "dev": {"wire": 1, "selected": "dev", "available": True},
                 "bare": {"wire": 1, "selected": None, "available": False},
                 "unset": {"wire": None, "selected": None, "available": False},
             }
+            make_generation(same, 2)
+            (same / "builds/2/development-sources.json").write_text(
+                json.dumps({"frontendRoot": str(folder)})
+            )
+            (same / "current").write_text("2\n")
+            assert (await facts())["same"] == initial["developed"]
+            (same / "current").write_text("1\n")
+            assert (await facts())["same"] == initial["same"]
+            (folder / "build.json").write_text('{"build":"rebuilt"}')
+            assert (await facts())["developed"]["build"] == "rebuilt"
+            (folder / "build.json").unlink()
+            assert "build" not in (await facts())["developed"]
+
             # A published frontend chosen beside the engine, then a Git frontend.
             (same / "builds/1/artifact-sources.json").write_text(
                 json.dumps({"channel": {"frontend": {"version": "0.1.1.dev9"}}})

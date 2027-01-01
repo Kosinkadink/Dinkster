@@ -10,8 +10,8 @@ through ``dinkster-env start`` and proxies to the supervisor's address.
 It listens on two addresses. The main one serves the shared frontend: the
 projects page and every editor that can use it. The installation frontend
 address serves the open installation's own frontend (see ``home_frontend``),
-for an installation on another schema wire version or with a frontend of its
-own. Both answer the same routes otherwise.
+which can differ even on the same schema wire version. Both answer the same
+routes otherwise.
 
 Routing, in order:
 - ``/supervisor/*`` answers here (status, installations, open, restart, stop,
@@ -44,9 +44,9 @@ Routing, in order:
 Status wire: the supervisor's protocol 1 (see ``supervisor.py``) plus
 ``"role": "home"``, ``"installations"`` (how many the store registry lists),
 ``"projectsFolder"`` (the default parent for new projects' Files folders),
-``"frontend"`` and ``"frontendKind"`` (the shared frontend's folder or
-development server, and which of ``installed``, ``folder`` or ``dev`` it is,
-so a client can tell whether it is the one it would have served),
+``"frontend"`` and ``"frontendKind"`` (shared location and kind: ``installed``,
+``folder`` or ``dev``), ``"frontendBuild"`` (this origin's build or, without
+a manifest, its archive key),
 ``"installationFrontend"`` (the installation frontend address, while it
 listens), ``"installationFrontendWarning"`` (why that address is not one below
 the process's own port, or why there is none) and ``"open": {"root",
@@ -74,9 +74,9 @@ return 400 and changed/unverified bindings return 409
 
 ``PUT /supervisor/installations/name`` sets a registered root's nonempty name.
 ``GET /supervisor/installations`` lists each installation's current root,
-optional stable ``installationId`` and name with its
-frontend facts (``home_frontend.InstallationFrontend``): ``wire``,
-``selected`` and ``available``. ``GET /supervisor/installations/packs`` takes
+optional stable ``installationId`` and name with frontend facts: ``wire``,
+``selected``, ``available`` and ``build`` when the served bundle has a manifest.
+``GET /supervisor/installations/packs`` takes
 an absolute registered ``root`` and optional ``engine`` (default ``main``).
 It reads installed pack identity and requested ``networkOrigins`` from the
 current snapshot without starting an engine. ``available: false`` with
@@ -2038,7 +2038,7 @@ async def _installations(request: web.Request) -> web.Response:
                 {
                     "root": str(root),
                     **({"installationId": identity} if identity != str(root) else {}),
-                    "frontend": found.facts(),
+                    "frontend": await asyncio.to_thread(found.facts),
                     **({"name": name} if name else {}),
                 }
             )
