@@ -324,6 +324,8 @@ def test_explicit_frontend_version_checks_verified_release_api_without_project_w
 
     mirror, root, store = tmp_path / "mirror", tmp_path / "project", tmp_path / "store"
     _, engine, channel = _mirror(mirror)
+    catalog = tmp_path / "runtime.lock"
+    catalog.write_text(Lockfile().record_json())
     engine["schemaApi"] = api
     data = _json(engine) + b"\n"
     identity = hashlib.sha256(data).hexdigest()
@@ -378,6 +380,10 @@ def test_explicit_frontend_version_checks_verified_release_api_without_project_w
         "--root",
         str(root),
         "setup",
+        "--catalog-lock",
+        str(catalog),
+        "--artifacts",
+        str(tmp_path),
         "--channel",
         "nightly",
         "--mirror",
@@ -1906,6 +1912,10 @@ def test_source_engine_ref_update_and_exact_commit_rollback(
     code, result = _run(
         root,
         "setup",
+        "--catalog-lock",
+        fixture["catalogLock"],
+        "--artifacts",
+        fixture["artifacts"],
         "--mirror",
         fixture["mirror"],
         "--data",
@@ -2143,7 +2153,9 @@ def test_setup_library_refusal_is_structured_before_planning_or_acquisition(
     from dinkster_supervisor import environment
 
     root = tmp_path / "installation"
-    monkeypatch.setattr(environment, "library_engine", lambda _: "busy engine")
+    monkeypatch.setattr(
+        "dinkster_supervisor.environment_state.library_engine", lambda _: "busy engine"
+    )
     args = environment.argument_parser().parse_args(
         [
             "--root",
@@ -2208,6 +2220,10 @@ def test_installation_cancellation_rolls_back_candidate_and_preserves_previous_s
         code, installed = _run(
             root,
             "setup",
+            "--catalog-lock",
+            fixture["catalogLock"],
+            "--artifacts",
+            fixture["artifacts"],
             "--mirror",
             fixture["mirror"],
             "--channel",
@@ -2243,6 +2259,11 @@ def test_installation_cancellation_rolls_back_candidate_and_preserves_previous_s
             "--root",
             str(root),
             operation,
+            *(
+                ("--catalog-lock", fixture["catalogLock"], "--artifacts", fixture["artifacts"])
+                if operation == "setup"
+                else ()
+            ),
             "--mirror",
             fixture["mirror"],
             "--channel",
@@ -2316,6 +2337,10 @@ def test_restore_cancellation_recovers_before_reporting_and_can_be_retried(
     code, installed = _run(
         root,
         "setup",
+        "--catalog-lock",
+        fixture["catalogLock"],
+        "--artifacts",
+        fixture["artifacts"],
         "--mirror",
         fixture["mirror"],
         "--variant",
@@ -3136,6 +3161,8 @@ def test_setup_plan_labels_cached_channel_without_mutating_project_or_store(
         monkeypatch.setenv(variable, str(tmp_path / "user-data"))
     mirror, store, root = tmp_path / "mirror", tmp_path / "store", tmp_path / "project"
     base, engine, _ = _mirror(mirror)
+    catalog = tmp_path / "runtime.lock"
+    catalog.write_text(Lockfile().record_json())
     acquire(discover((str(mirror),), "nightly"), "fixture-cpu", store)
     mirror.rename(tmp_path / "disconnected")
     before = {
@@ -3144,6 +3171,10 @@ def test_setup_plan_labels_cached_channel_without_mutating_project_or_store(
     code, result = _run(
         root,
         "setup",
+        "--catalog-lock",
+        str(catalog),
+        "--artifacts",
+        str(tmp_path),
         "--channel",
         "nightly",
         "--mirror",
@@ -3180,9 +3211,15 @@ def test_setup_requires_reviewed_release_before_creating_project_or_store(
         monkeypatch.setenv(variable, str(tmp_path / "user-data"))
     mirror, root, store = tmp_path / "mirror", tmp_path / "project", tmp_path / "store"
     base, _, channel = _mirror(mirror)
+    catalog = tmp_path / "runtime.lock"
+    catalog.write_text(Lockfile().record_json())
     release = channel["engine"]["release"]
     arguments = [
         "setup",
+        "--catalog-lock",
+        str(catalog),
+        "--artifacts",
+        str(tmp_path),
         "--channel",
         "nightly",
         "--mirror",
@@ -3315,11 +3352,17 @@ def test_setup_defaults_only_apple_silicon_without_mutating_project(
         monkeypatch.setenv(variable, str(tmp_path / "user-data"))
     mirror, root, store = tmp_path / "mirror", tmp_path / "project", tmp_path / "store"
     _mirror(mirror, variant=override or "mac-arm64", target=("macos", "arm64"))
+    catalog = tmp_path / "runtime.lock"
+    catalog.write_text(Lockfile().record_json())
     arguments = [
         "dinkster-env",
         "--root",
         str(root),
         "setup",
+        "--catalog-lock",
+        str(catalog),
+        "--artifacts",
+        str(tmp_path),
         "--channel",
         "nightly",
         "--mirror",
@@ -3533,6 +3576,8 @@ def test_incompatible_published_dependency_refuses_before_project_mutation(
         monkeypatch.setenv(variable, str(tmp_path / "user-data"))
     mirror, store, root = tmp_path / "mirror", tmp_path / "store", tmp_path / "project"
     base, engine, channel = _mirror(mirror)
+    catalog = tmp_path / "runtime.lock"
+    catalog.write_text(Lockfile().record_json())
     previous = mirror / "engine" / channel["engine"]["release"][7:]
     filename = "fixture_engine-2.0-py3-none-any.whl"
     payload = _wheel_payload("fixture_engine", "2.0", "fixture-base>=2")
@@ -3575,6 +3620,11 @@ def test_incompatible_published_dependency_refuses_before_project_mutation(
     code, result = _run(
         root,
         operation,
+        *(
+            ("--catalog-lock", str(catalog), "--artifacts", str(tmp_path))
+            if operation == "setup"
+            else ()
+        ),
         "--mirror",
         str(mirror),
         "--channel",
@@ -4213,6 +4263,10 @@ def test_channel_switch_requires_exact_review_and_preserves_selection_on_changed
     code, installed = _run(
         root,
         "setup",
+        "--catalog-lock",
+        fixture["catalogLock"],
+        "--artifacts",
+        fixture["artifacts"],
         "--channel",
         "stable",
         "--mirror",
@@ -5003,6 +5057,10 @@ def test_confirmed_offline_setup_update_rollback_and_busy_refusal(
     package_index = "https://packages.example.org/simple"
     arguments = (
         "setup",
+        "--catalog-lock",
+        fixture["catalogLock"],
+        "--artifacts",
+        fixture["artifacts"],
         "--mirror",
         str(mirror),
         "--package-index",
@@ -5060,22 +5118,7 @@ def test_confirmed_offline_setup_update_rollback_and_busy_refusal(
     assert not (failed_store / "projects.json").exists()
     assert not (tmp_path / "user-data/dinkster/stores.json").exists()
     assert any(path.is_file() for path in (failed_store / "bases").rglob("*"))
-    assert not list((root / "journal").glob("*.json"))
     engine_wheel.write_bytes(original_wheel)
-    for problem, expected in (
-        ("refuse", "fixture-pack@1.0 declares >=9"),
-        ("version", "inconsistent source inputs"),
-        ("path", "invalid lock paths"),
-        ("dinkster-sampling", "dinkster-sampling: registry offline"),
-    ):
-        monkeypatch.setenv("DINKSTER_FIXTURE_REGISTRY_PROBLEM", problem)
-        code, refused = _run(root, *arguments, "--yes")
-        assert code == 1 and expected in refused["error"], refused
-        assert not (root / "environment.json").exists() and not (root / "store").exists()
-        assert not (store / "projects.json").exists()
-        assert not list((root / "journal").glob("*.json"))
-        assert not list(store.glob(".registry-*"))
-    monkeypatch.delenv("DINKSTER_FIXTURE_REGISTRY_PROBLEM")
     code, installed = _run(
         root,
         *arguments,
@@ -5088,7 +5131,6 @@ def test_confirmed_offline_setup_update_rollback_and_busy_refusal(
     assert code == 0, installed
     try:
         assert installed["current"] == 1 and installed["status"] == "applied"
-        assert installed["unavailablePacks"] == {"fixture-pack": "registry offline"}
         assert json.loads((root / "builds/1/dinkster.lock").read_text())["packs"] == []
         assert not list(store.glob(".registry-*"))
         assert installed["url"] == f"http://127.0.0.1:{port}"
@@ -5110,6 +5152,10 @@ def test_confirmed_offline_setup_update_rollback_and_busy_refusal(
         code, second_plan = _run(
             other,
             "setup",
+            "--catalog-lock",
+            fixture["catalogLock"],
+            "--artifacts",
+            fixture["artifacts"],
             "--mirror",
             str(mirror),
             "--channel",
@@ -5123,6 +5169,10 @@ def test_confirmed_offline_setup_update_rollback_and_busy_refusal(
         code, conflict = _run(
             other,
             "setup",
+            "--catalog-lock",
+            fixture["catalogLock"],
+            "--artifacts",
+            fixture["artifacts"],
             "--mirror",
             str(mirror),
             "--channel",

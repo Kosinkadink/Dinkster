@@ -287,15 +287,22 @@ compares the active snapshot against its constraints and reports drift.
 Repair re-syncs from the wheel store without network access.
 
 The engine release and wheel do not supply official pack archives or dependency
-locks. The target engine interpreter resolves the committed default ids and
-minimum versions against the registry, selecting the newest version compatible
-with that engine. It downloads verified BLAKE3-addressed archives and the locks
-published for those exact archives and the selected base. Standard setup requires
-Models, Conditioning, Latent, Sampling and Image for the SD1.5 quickstart. If one
-is unavailable, check the registry connection and retry setup. Other unavailable
-defaults are reported without blocking setup. Explicit catalog locks can omit
-quickstart packs. Updates re-resolve the installed official selection and refuse an
-unavailable compatible replacement before changing the active snapshot.
+locks. The supervisor resolves the target release's default ids and minimum
+versions against one selected registry, choosing the newest compatible version
+and reading the locks published for those exact archives and the selected variant.
+Ordinary `dinkster setup`, `dinkster-env setup` and Home use the same planner and
+apply implementation, including on a machine with no engine installed. Missing
+default declarations, unavailable compatible defaults and invalid dependency locks
+refuse setup before construction. Check the registry connection and retry.
+Explicit catalog locks can omit quickstart packs. Updates re-resolve the installed
+official selection and refuse an unavailable compatible replacement before
+changing the active snapshot.
+
+Setup approval binds the target release/base, registry sources, dependency locks,
+listener/GPU assignment and explicit runtime selections. Apply replans and refuses
+changed inputs before downloading pack payloads. Home keeps its reviewed port,
+progress observations and cooperative cancellation; the CLI keeps explicit
+registry/config, mirror, store, offline, inference and frontend options.
 
 Explicit paired `--catalog-lock`/`--artifacts` inputs select sources directly;
 repeated `--pack-lock` inputs select their dependency records. Source admission

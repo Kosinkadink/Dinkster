@@ -41,6 +41,13 @@ def inputs_changed(root: Path, before: str, after: str = "HEAD") -> bool:
         or name.startswith(
             (
                 "packages/dinkster-supervisor/",
+                "packages/dinkster-registry/",
+                "packages/dinkster-workers/",
+                "packages/dinkster-schema/",
+                "packages/dinkster-protocol/",
+                "packages/dinkster-memory/",
+                "packages/dinkster-caches/",
+                "packages/dinkster-inference-wire/",
                 "packages/dinkster-library/",
                 "packages/dinkster-values/",
                 "packages/dinkster-assets/",

@@ -335,6 +335,11 @@ def build(output: Path, variant: str, port: int) -> dict:
     for name in ("nightly", "stable"):
         (channels / f"{name}.json").write_bytes(channel_json(dict(selected, channel=name), name))
     root, store = output / "project", output / "store"
+    # Runtime-only fixtures use the explicit source-lock setup contract.
+    catalog = output / "catalog.lock"
+    catalog.write_bytes(canonical_json({"packs": []}))
+    artifacts = output / "artifacts"
+    artifacts.mkdir()
     client = (
         "from dinkster_supervisor import environment, environment_channel_signatures; "
         f"environment_channel_signatures.CHANNEL_KEYS = {KEYS!r}; "
@@ -345,6 +350,8 @@ def build(output: Path, variant: str, port: int) -> dict:
         "mirror": str(mirror),
         "root": str(root),
         "store": str(store),
+        "catalogLock": str(catalog),
+        "artifacts": str(artifacts),
         "variant": variant,
         "channel": "nightly",
         "channelKeys": {key_id: public.hex() for key_id, public in KEYS.items()},
@@ -356,6 +363,10 @@ def build(output: Path, variant: str, port: int) -> dict:
             "setup": command
             + [
                 "setup",
+                "--catalog-lock",
+                str(catalog),
+                "--artifacts",
+                str(artifacts),
                 "--mirror",
                 str(mirror),
                 "--channel",

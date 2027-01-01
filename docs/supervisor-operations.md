@@ -4,6 +4,29 @@ Use the [installation guide](install.md) for a published environment and the
 [environment guide](environments-and-updates.md) for layout and update concepts.
 The environment CLI's `--help` and its subcommand help are the option reference.
 
+## Home and CLI installation coverage
+
+Published first setup shares its planner and apply implementation across Home,
+`dinkster setup` and `dinkster-env setup`. Explicit source locks, adoption, custom
+bases and source builds retain their separate CLI inputs and use the same
+generation builder. Update, restore, check/repair, cleanup, move, development
+builds, software history, project selection and additive pack reviews already have
+environment CLI adapters.
+
+The remaining Home installation operations without equivalent CLI commands are:
+
+| Home operation | CLI coverage gap |
+| --- | --- |
+| List Home's known installations and their frontend facts | `dinkster-installs list` reads the separate station configuration. |
+| Rename a registered installation | `installation --name` also requires a current-pointer association; there is no standalone rename. |
+| Review and remove managed installation software | `dinkster-installs remove` only unregisters a station entry and keeps its root. |
+| Count/list projects using an installation | `project-get`, `project-check` and `project-select` operate on one project; no installation usage query exists. |
+| Inspect installed pack network grants and persist sandbox policy | `doctor --sandbox` reads readiness and `start --sandbox-packs` sets a launch requirement; no saved sandbox switch or per-pack address editor exists. |
+| Open an installation folder in the system file browser | `dinkster --root ROOT` opens the installation in Home, but has no folder-opening command. |
+
+Home's retained job IDs and cancellation routes are process-owned HTTP adapters.
+CLI operations expose progress files and sibling cancellation markers instead.
+
 ## Ports and station configuration
 
 Dinkster uses public port 3639 and station management port 3649 by default.

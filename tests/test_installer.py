@@ -1911,6 +1911,7 @@ def test_registry_download_retries_only_transport(
 ) -> None:
     import ssl
     import urllib.error
+    import urllib.request
     from collections import Counter
 
     from dinkster_registry import artifact_digest
@@ -1961,7 +1962,7 @@ def test_registry_download_retries_only_transport(
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
     if outcome in ("handshake", "certificate"):
-        original = installer_module.urllib.request.urlopen
+        original = urllib.request.urlopen
         interrupted = False
 
         def handshake(request, *args, **kwargs):
@@ -1976,7 +1977,7 @@ def test_registry_download_retries_only_transport(
                 raise urllib.error.URLError(error)
             return original(request, *args, **kwargs)
 
-        monkeypatch.setattr(installer_module.urllib.request, "urlopen", handshake)
+        monkeypatch.setattr(urllib.request, "urlopen", handshake)
     try:
         fetch = http_registry_fetcher(f"http://127.0.0.1:{server.server_port}", timeout=1)
         if outcome in ("timeout", "disconnect", "handshake"):
