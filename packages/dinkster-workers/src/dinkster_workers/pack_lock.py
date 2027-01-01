@@ -396,7 +396,10 @@ def plan_pack(
         ):
             continue
         name = canonicalize_name(requirement.name)
-        version = versions.get(name, generation.versions.get(name))
+        # An archived inference wheel cannot replace a missing engine runtime.
+        version = generation.versions.get(name)
+        if version is None and name != "dinkster-inference":
+            version = versions.get(name)
         if (
             version is None
             or not requirement.specifier.contains(version, prereleases=True)

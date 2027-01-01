@@ -122,6 +122,7 @@ from dinkster_schema.reporting import PROGRESS_EVENT, use_private_output
 from dinkster_values import (
     IMAGE_TYPE,
     MASK_TYPE,
+    MODEL_TYPE,
     TRANSPORT_NETWORK_COMPACT,
     InvalidRenditionRequest,
     RenditionUnavailable,
@@ -1056,7 +1057,12 @@ async def serve_many(
         from dinkster_inference_wire.process import initialize_inference_process
 
         initialize_inference_process()
-        if any(manifest.name == "dinkster-core" for manifest, *_ in loaded):
+        if any(
+            output.type.runtime_type_id() == MODEL_TYPE
+            for _, pack_load, *_ in loaded
+            for schema in pack_load[0].schemas.values()
+            for output in schema.outputs
+        ):
             importlib.import_module("dinkster_inference.sd")
 
     registries = [item[1][1] for item in loaded]

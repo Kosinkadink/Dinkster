@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import importlib.util
+import importlib
 import json
 import sys
 from pathlib import Path
@@ -51,19 +51,11 @@ ARGS = parser.parse_args()
 PACKS = ARGS.nodes_root / "packages"
 
 
-def load(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-image = load("loop_image", PACKS / "dinkster-nodes-image/src/dinkster_image/ported/image_core.py")
-size = load(
-    "loop_size", PACKS / "dinkster-nodes-image/src/dinkster_image/ported/image_dimensions.py"
-)
-math = load("loop_math", PACKS / "dinkster-nodes-utilities/src/dinkster_utilities/math.py")
+for package in ("dinkster-pack-helpers", "dinkster-nodes-media", "dinkster-nodes-utilities"):
+    sys.path.insert(0, str(PACKS / package / "src"))
+image = importlib.import_module("dinkster_media.image.ported.image_core")
+size = importlib.import_module("dinkster_media.image.size")
+math = importlib.import_module("dinkster_utilities.math")
 INT = TypeExpr.concrete(CORE_INT)
 IMAGE = TypeExpr.concrete(IMAGE_TYPE)
 
@@ -90,8 +82,8 @@ class SeedProbe(Node):
 
 NODES = (
     image.EmptyImage,
-    image.ImageScaleBy,
-    size.GetImageSize,
+    size.Resize,
+    size.ImageInfo,
     math.ComfyMathExpression,
     SeedProbe,
 )
@@ -132,10 +124,11 @@ def image_graph(factor, *, times=None, until=None, limit=None, wired=False):
     body = Graph(
         nodes={
             "resize": GraphNode(
-                "dinkster.image.image_scale_by",
-                {"image": port("image"), "upscale_method": "nearest-exact", "scale_by": factor},
+                "dinkster.image.resize",
+                {"input": port("image"), "method": "nearest-exact", "to.scale": factor},
+                slot_variants={"to": "scale"},
             ),
-            "size": GraphNode("dinkster.image.get_image_size", {"image": Link("resize", "IMAGE")}),
+            "size": GraphNode("dinkster.image.info", {"image": Link("resize", "output")}),
         }
     )
     if until is not None:
@@ -154,7 +147,7 @@ def image_graph(factor, *, times=None, until=None, limit=None, wired=False):
         count_port="times" if times is not None else None,
         until_source=Link("stop", "BOOL") if until is not None else None,
         outputs={
-            "image": RegionOutput(Link("resize", "IMAGE"), "state"),
+            "image": RegionOutput(Link("resize", "output"), "state"),
             "widths": RegionOutput(Link("size", "width")),
             "width": RegionOutput(Link("size", "width"), "last"),
         },
@@ -236,9 +229,9 @@ async def main():
                 async with client.get(f"{origin}/api/jobs/by-ref/{ref}/events?after=0") as response:
                     events = (await response.json())["events"]
                 finished = [e["detail"] for e in events if e["type"] == "region_finished"]
-                assert finished == [{"iterations": len(expected), "stoppedAtLimit": at_limit}], (
-                    finished
-                )
+                assert len(finished) == 1, finished
+                assert finished[0]["iterations"] == len(expected), finished
+                assert finished[0]["stoppedAtLimit"] is at_limit, finished
                 print(
                     json.dumps({"case": name, "job": job, "regionFinished": finished}), flush=True
                 )

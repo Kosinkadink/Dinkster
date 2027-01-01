@@ -5066,8 +5066,7 @@ def test_confirmed_offline_setup_update_rollback_and_busy_refusal(
         ("refuse", "fixture-pack@1.0 declares >=9"),
         ("version", "inconsistent source inputs"),
         ("path", "invalid lock paths"),
-        ("dinkster-core", "dinkster-core: registry offline"),
-        ("dinkster-media", "dinkster-media: registry offline"),
+        ("required-provider", "required-provider: registry offline"),
     ):
         monkeypatch.setenv("DINKSTER_FIXTURE_REGISTRY_PROBLEM", problem)
         code, refused = _run(root, *arguments, "--yes")

@@ -21,7 +21,6 @@ from dinkster_supervisor.environment_generations import (
     build_generation,
     prepare_engine_interpreter,
     prepare_registry_inputs,
-    validate_installed_sampling,
 )
 from dinkster_supervisor.environment_state import (
     EnvironmentError,
@@ -34,19 +33,6 @@ from tests.account_model_settings import save_model_settings
 from tests.fixtures.environments.build import channel_json, read_channel
 
 pytestmark = pytest.mark.usefixtures("signed_channels")
-
-
-def test_core_requires_the_sampling_api_even_at_its_first_version(tmp_path: Path) -> None:
-    sources = {"packs": [{"pack": "dinkster-core", "publisher": "dinkster", "version": "0.0.1"}]}
-    inventory = tmp_path / "installed-wheels.json"
-    for version in (None, "0.1.21", "0.1.22"):
-        wheels = [{"filename": f"dinkster_inference-{version}-py3-none-any.whl"}] if version else []
-        inventory.write_text(json.dumps({"wheels": wheels}))
-        if version == "0.1.22":
-            validate_installed_sampling(tmp_path, sources)
-        else:
-            with pytest.raises(EnvironmentError, match="dinkster-core .* incompatible"):
-                validate_installed_sampling(tmp_path, sources)
 
 
 def _wheel(
@@ -546,13 +532,24 @@ def test_development_inference_override_runs_selected_library_but_ordinary_insta
     if mode == "git":
         from dinkster_supervisor.environment_history import history, prepare_entry, publish_entry
         from dinkster_supervisor.environment_restore import restore_entry
-        from dinkster_supervisor.environment_state import Journal
+        from dinkster_supervisor.environment_state import Journal, write_document
+        from test_environment_runtime import free_port
 
         assert acquisition is not None and server is not None and commit is not None
         root = tmp_path / "recovery-project"
         build_generation(root=root, number=1, store=store, **inputs)
         (root / "store").write_text(str(store))
-        (root / "environment.json").write_text(json.dumps({"format": "dinkster.project/1"}))
+        write_document(
+            root / "environment.json",
+            {
+                "format": "dinkster.project/1",
+                "channel": "nightly",
+                "variant": variant,
+                "mirrors": [],
+                "packageIndex": None,
+                "port": free_port(),
+            },
+        )
         set_current(root, 1)
         first = prepare_entry(root, root / "builds/1", operation="1", reason="setup")
         publish_entry(root, first)
@@ -570,6 +567,8 @@ def test_development_inference_override_runs_selected_library_but_ordinary_insta
         finally:
             (server["root"] / "unavailable.git").rename(server["root"] / "source.git")
         assert restored["exact"] is True
+        plan = restored["restorePlan"]
+        assert isinstance(plan, dict) and plan["nextUpdateChannel"] == "nightly"
         rebuilt = root / "builds" / str(restored["current"])
         assert (
             subprocess.check_output(
