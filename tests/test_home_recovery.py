@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 
@@ -62,13 +63,16 @@ def test_shared_drafts_survive_restart_and_reject_stale_tabs(
                     await first.post(READ, headers=origin(first), json={**scope, **change})
                 ).status == 409
             initial = await first.post(READ, headers=origin(first), json=scope)
-            assert await initial.json() == {**scope, "revision": None, "draft": None}
+            empty = await initial.json()
+            assert empty["bindingId"]
+            bound = {**scope, "bindingId": empty["bindingId"]}
+            assert empty == {**bound, "revision": None, "draft": None}
             responses = await asyncio.gather(
                 *(
                     client.post(
                         WRITE,
                         headers=origin(client),
-                        json={**scope, "expectedRevision": None, "draft": value},
+                        json={**bound, "expectedRevision": None, "draft": value},
                     )
                     for client, value in ((first, "left"), (second, "right"))
                 )
@@ -77,6 +81,7 @@ def test_shared_drafts_survive_restart_and_reject_stale_tabs(
             winner = await next(r for r in responses if r.status == 200).json()
             assert winner["draft"] == ("left" if responses[0].status == 200 else "right")
             assert winner["revision"]
+            assert winner["bindingId"] == bound["bindingId"]
             other = await second.post(
                 READ, headers=origin(second), json={**scope, "slot": "second"}
             )
@@ -86,7 +91,7 @@ def test_shared_drafts_survive_restart_and_reject_stale_tabs(
             saved = await reopened.post(READ, headers=headers, json=scope)
             assert saved.headers["Cache-Control"] == "no-store"
             assert await saved.json() == winner
-            update = {**scope, "expectedRevision": winner["revision"]}
+            update = {**bound, "expectedRevision": winner["revision"]}
             assert (await reopened.post(WRITE, headers=headers, json=update)).status == 400
             changed = await reopened.post(WRITE, headers=headers, json={**update, "draft": "newer"})
             revision = (await changed.json())["revision"]
@@ -94,14 +99,24 @@ def test_shared_drafts_survive_restart_and_reject_stale_tabs(
                 await reopened.post(WRITE, headers=headers, json={**update, "draft": None})
             ).status == 409
             cleared = await reopened.post(
-                WRITE, headers=headers, json={**scope, "expectedRevision": revision, "draft": None}
+                WRITE, headers=headers, json={**bound, "expectedRevision": revision, "draft": None}
             )
             assert (await cleared.json())["revision"] not in (None, revision)
             assert (
                 await reopened.post(
-                    WRITE, headers=headers, json={**scope, "expectedRevision": None, "draft": "old"}
+                    WRITE, headers=headers, json={**bound, "expectedRevision": None, "draft": "old"}
                 )
             ).status == 409
+
+        copy = shutil.copytree(library, tmp_path / "copy")
+        app = create_home_app(Home(installations=frozenset), frontend=None, library=copy)
+        async with TestClient(TestServer(app)) as copied:
+            headers = origin(copied)
+            other = await (await copied.post(READ, headers=headers, json=scope)).json()
+            assert other["revision"] is None and other["bindingId"] != bound["bindingId"]
+            stale = {**bound, "expectedRevision": None, "draft": "wrong library"}
+            assert (await copied.post(WRITE, headers=headers, json=stale)).status == 409
+            assert await (await copied.post(READ, headers=headers, json=scope)).json() == other
 
     run_scenario(scenario())
 
@@ -138,10 +153,16 @@ def test_recovery_requires_the_open_engines_human_and_project_grant(
                 await wait_for(client, lambda status: status["state"] == "ready")
                 scope = {"personId": "alice", "projectUid": "unique", "slot": ""}
                 headers = {**origin(client), "Cookie": "user=alice"}
+                initial = await (await client.post(READ, headers=headers, json=scope)).json()
                 write = await client.post(
                     WRITE,
                     headers=headers,
-                    json={**scope, "expectedRevision": None, "draft": "private"},
+                    json={
+                        **scope,
+                        "bindingId": initial["bindingId"],
+                        "expectedRevision": None,
+                        "draft": "private",
+                    },
                 )
                 assert write.status == 200, await write.text()
                 headers["Cookie"] = "user=bob"

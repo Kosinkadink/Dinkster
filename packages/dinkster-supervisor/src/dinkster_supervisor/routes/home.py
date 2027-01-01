@@ -92,6 +92,7 @@ class RecoveryRead:
 
 @dataclass(frozen=True)
 class RecoveryWrite(RecoveryRead):
+    bindingId: str
     expectedRevision: str | None = field(metadata={"required": True})
     draft: str | None = field(metadata={"required": True})
 

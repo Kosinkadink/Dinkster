@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import os
 import re
 import sqlite3
@@ -58,7 +60,15 @@ def _exchange(root: Path, person: str, uid: str, body: RecoveryRead) -> web.Resp
             "CREATE TABLE IF NOT EXISTS drafts (library TEXT, person TEXT, uid TEXT, slot TEXT, "
             "revision TEXT NOT NULL, draft TEXT, PRIMARY KEY(library, person, uid, slot))"
         )
+        # A copied project can have the same UID and no draft on either side.
+        # Bind even the first write to this journal and scope without exposing local paths.
+        db.execute("CREATE TABLE IF NOT EXISTS journal AS SELECT randomblob(16) AS seed")
+        (seed,) = db.execute("SELECT seed FROM journal").fetchone()
+        namespace = (os.path.normcase(str(folder.resolve())), *key)
+        binding = hashlib.sha256(seed + json.dumps(namespace).encode()).hexdigest()
         if isinstance(body, RecoveryWrite):
+            if body.bindingId != binding:
+                raise EndpointError(409, "recovery-binding-changed", "Draft location changed.")
             db.execute("BEGIN IMMEDIATE")
         row = db.execute(
             "SELECT revision, draft FROM drafts WHERE library=? AND person=? AND uid=? AND slot=?",
@@ -78,6 +88,7 @@ def _exchange(root: Path, person: str, uid: str, body: RecoveryRead) -> web.Resp
             "personId": person,
             "projectUid": uid,
             "slot": body.slot,
+            "bindingId": binding,
             "revision": revision,
             "draft": draft,
         },
