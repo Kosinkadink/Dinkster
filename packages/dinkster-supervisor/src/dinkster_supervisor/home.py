@@ -45,17 +45,14 @@ Status wire: the supervisor's protocol 1 (see ``supervisor.py``) plus
 ``"role": "home"``, ``"installations"`` (how many the store registry lists),
 ``"projectsFolder"`` (the default parent for new projects' Files folders),
 ``"frontend"`` and ``"frontendKind"`` (shared location and kind: ``installed``,
-``folder`` or ``dev``), ``"frontendBuild"`` (this origin's build or, without
-a manifest, its archive key),
-``"installationFrontend"`` (the installation frontend address, while it
-listens), ``"installationFrontendWarning"`` (why that address is not one below
-the process's own port, or why there is none) and ``"open": {"root",
-"engine", "installationId"?, "name"?}`` while an installation is open.
-Optional ``installationId`` identifies a registered installation across retained release roots;
-``root`` remains the actual engine root. Top-level ``state`` is the open
-engine's, ``stopped`` when none is open or the open engine was stopped on
-purpose. Restart with nothing open opens the default installation, or refuses
-with a ``message`` saying why.
+``folder`` or ``dev``), ``"frontendBuild"`` (build or archive key),
+``"installationFrontend"`` (installation origin), ``"sharedFrontend"``
+(return origin, only on the installation listener with a shared UI) and
+``"installationFrontendWarning"`` (why the default port is unavailable).
+``"open": {"root", "engine", "installationId"?, "name"?}`` identifies the
+open engine. ``installationId`` spans retained roots. ``state`` is the engine
+state or ``stopped`` when none is open. Restart then opens the default or
+refuses with a ``message``.
 
 ``homeId`` changes with each Home incarnation. An explicit ``?project=<id>``
 adds ``execution`` with the verified project revision, host namespace,
@@ -1321,6 +1318,7 @@ class Frontends:
     shared: FrontendSource | None
     installation_url: str = ""
     installation_warning: str = ""
+    shared_url: str = ""
     _archived: set[tuple[str, str]] = field(default_factory=_empty_archived, init=False, repr=False)
     _touched: dict[str, float] = field(default_factory=_empty_touched, init=False, repr=False)
 
@@ -1876,6 +1874,8 @@ async def _status(request: web.Request, project: str | None) -> dict[str, object
     if frontends.shared is not None:
         status["frontend"] = frontends.shared.location
         status["frontendKind"] = frontends.shared.kind
+        if request.app[INSTALLATION_KEY] and frontends.shared_url:
+            status["sharedFrontend"] = frontends.shared_url
     if frontends.installation_url:
         status["installationFrontend"] = frontends.installation_url
     if frontends.installation_warning:
@@ -3254,7 +3254,6 @@ def main(argv: Sequence[str] | None = None) -> None:
         main_runner, installation_runner = runners
         record = dinkster_home() / "home.json"
         upload_guard = FileLock(dinkster_home() / ".upload-proof.lock", timeout=0)
-        connect = "127.0.0.1" if args.host in {"", "0.0.0.0", "::"} else args.host
 
         async def record_listeners() -> None:
             target = home.target
@@ -3279,7 +3278,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             write_document(
                 record,
                 {
-                    "url": f"http://{connect}:{main_runner.addresses[0][1]}",
+                    "url": frontends.shared_url,
                     "pid": os.getpid(),
                     "uploadOrigins": list(origins),
                     "uploadInstallation": str(target.root.resolve()) if target else None,
@@ -3288,7 +3287,8 @@ def main(argv: Sequence[str] | None = None) -> None:
 
         try:
             await web.TCPSite(main_runner, args.host, args.port).start()
-            log.info("serving on http://%s:%d", args.host, args.port)
+            frontends.shared_url = listener_origins((args.host,), main_runner.addresses[0][1])[0]
+            log.info("serving on %s", frontends.shared_url)
             skipped: list[str] = []
             for port in candidates:
                 if port in assigned:
@@ -3300,7 +3300,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                     skipped.append(f"{port} did not bind: {error.strerror or error}")
                     continue
                 bound = cast("tuple[str, int]", installation_runner.addresses[0])[1]
-                frontends.installation_url = f"http://{connect}:{bound}"
+                frontends.installation_url = listener_origins((args.host,), bound)[0]
                 log.info("installation frontends on %s", frontends.installation_url)
                 break
             if skipped:

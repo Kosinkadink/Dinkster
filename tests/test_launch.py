@@ -1190,8 +1190,11 @@ def test_dinkster_opens_the_installation_behind_the_always_on_process(
         printed = capsys.readouterr()
         assert opened == [url] and url in printed.out
         assert status()["state"] == "stopped" and "open" not in status()
+        assert "sharedFrontend" not in status()
         address = status()["installationFrontend"]
         assert address != f"http://127.0.0.1:{engine_port}"
+        with urlopen(address + "/supervisor/status", timeout=5) as response:
+            assert json.load(response)["sharedFrontend"] == url
         warning = status()["installationFrontendWarning"]
         assert f"{engine_port} is the engine port of {root.resolve()}" in warning
         assert address in warning
