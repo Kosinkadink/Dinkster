@@ -7,7 +7,7 @@ Dinkster's location-agnostic graph scheduler and synchronous pack-testing helper
 This is a workspace library, not a standalone service. From the repository root:
 
 ```sh
-python scripts/develop.py setup --yes
+python scripts/develop.py setup --variant linux-nvidia --yes
 python scripts/develop.py run -- python -m pytest -q -n0 tests/test_engine.py tests/test_parallel.py tests/test_reporting.py
 ```
 
