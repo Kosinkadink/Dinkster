@@ -1555,7 +1555,10 @@ def test_retained_inference_checks_source_wheels_against_selected_peers(
     assert (generation / shared).read_bytes() == (previous / shared).read_bytes()
 
 
-def test_public_inference_admission_records_members_and_node_refusals(tmp_path: Path) -> None:
+@pytest.mark.parametrize("verified_writer", [False, True])
+def test_public_inference_admission_records_members_and_node_refusals(
+    tmp_path: Path, verified_writer: bool
+) -> None:
     from dinkster_registry import LockedPack, Lockfile, build_artifact
     from dinkster_workers.doctor import prepare_catalog
 
@@ -1644,7 +1647,9 @@ NODES = [Touch, Plain]
                 identity,
                 "dinkster" if name in first_party else "example",
                 (module,),
-                "registry:https://registry.dinkster.org",
+                "registry:https://other.example"
+                if name == "mounted" and not verified_writer
+                else "registry:https://registry.dinkster.org",
             )
         )
         artifacts[name] = archive
@@ -1693,18 +1698,23 @@ NODES = [Touch, Plain]
     )
     assert result.returncode == 0, result.stderr
     record = json.loads((generation / "inference-process.json").read_text())
-    assert set(record["members"]) == {"owner", "compatible"}
-    assert "Shared inference members: owner, compatible" in result.stdout
-    # The compatible third-party resident must not inherit even the verified
-    # first-party writer's mounts. Both writers can join without sandboxing.
-    assert record["unsandboxedMembers"] == ["mounted", "writable"]
-    assert "Shared inference members without pack sandboxing: mounted, writable" in result.stdout
+    if verified_writer:
+        assert set(record["members"]) == {"owner", "mounted"}
+        assert not record.get("unsandboxedMembers")
+        assert "writable folders" in record["refusals"]["compatible"]["reason"]
+    else:
+        assert set(record["members"]) == {"owner", "compatible"}
+        assert "Shared inference members: owner, compatible" in result.stdout
+        assert record["unsandboxedMembers"] == ["mounted", "writable"]
+        assert (
+            "Shared inference members without pack sandboxing: mounted, writable" in result.stdout
+        )
     shared_lock = PackLock.read(generation / "inference/shared-inference/pack-lock.json")
     assert "mounted-extra" in {package.name for package in shared_lock.packages}
     for name, expected in (
-        ("conflicting", "dinkster-aimdo"),
+        ("conflicting", "writable folders" if verified_writer else "dinkster-aimdo"),
         ("network", "pack.sandbox.network"),
-        ("writable", "pack.sandbox.writable-mounts"),
+        ("writable", "writable folders" if verified_writer else "pack.sandbox.writable-mounts"),
         ("optout", "per-pack inference switch"),
     ):
         refusal = record["refusals"][name]
@@ -1729,7 +1739,7 @@ NODES = [Touch, Plain]
             assert spec.node_unavailability == {
                 name.replace("-", "_") + ".touch": record["refusals"][name]["reason"]
             }
-        elif name == "compatible":
+        elif name in record["members"]:
             assert spec.worker_group is not None
         elif name in ("plain", "mounted"):
             assert spec.worker_group is None
@@ -1737,7 +1747,7 @@ NODES = [Touch, Plain]
     _, unsandboxed = load_generation_packs(generation, sandbox_packs=False)
     for spec in unsandboxed:
         name = Path(spec.manifest).parent.name
-        if name in ("owner", "compatible", "writable", "mounted"):
+        if name in (*record["members"], *record.get("unsandboxedMembers", [])):
             assert spec.worker_group is not None
             assert not spec.node_unavailability
         else:

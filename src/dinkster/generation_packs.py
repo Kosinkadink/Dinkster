@@ -1066,20 +1066,15 @@ def _group_first_party_packs(
                 specs[names[name]] = replace(specs[names[name]], node_unavailability={})
                 indices_list.append(names[name])
         return _group_members(specs, tuple(indices_list), python)
-    # Even unsandboxed-only candidates contribute wheels to this interpreter.
-    # Keep the previous placement for mixed environments rather than lending
-    # third-party code the group's writable mounts.
-    for spec in specs:
-        if not spec.shared_write_manifests or spec.manifest in spec.shared_write_manifests:
-            continue
-        manifest = load_manifest(spec.manifest, part=spec.part)
-        if (
-            _inference_candidate(spec, manifest, resident_nodes)
-            and shared_process_refusal(spec, manifest, sandbox_packs=False, isolated=excluded)
-            is None
-        ):
-            specs = [replace(row, shared_write_manifests=frozenset()) for row in specs]
-            break
+    # Decide before considering peers, independent of lock order. Even a peer
+    # admitted only without sandboxing would install wheels in this interpreter.
+    if sandbox_packs and any(
+        (manifest := load_manifest(spec.manifest, part=spec.part)).sandbox.writable_mounts
+        and _inference_candidate(spec, manifest, resident_nodes)
+        and shared_process_refusal(spec, manifest, sandbox_packs=True, isolated=excluded) is None
+        for spec in specs
+    ):
+        specs = [replace(spec, shared_write_required=True) for spec in specs]
     # A shared worker must use one real, already-provisioned environment,
     # not a PYTHONPATH overlay of incompatible private site-packages.
     candidates = [
