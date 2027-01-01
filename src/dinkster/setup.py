@@ -7,11 +7,16 @@ from pathlib import Path
 
 from dinkster_assets import MountDef, dump_mounts, load_mounts, load_output_mount
 from dinkster_library import LibraryClient
+from dinkster_store import default_project as default_project
 from dinkster_store.primitives import replace_file
-from dinkster_supervisor.environment_setup import default_project as default_project
-from dinkster_supervisor.environment_setup import main as main
 
 from .project_folders import ProjectFolders
+
+
+def main(argv: list[str] | None = None) -> int:
+    from dinkster_supervisor.environment_setup import main as setup_main
+
+    return setup_main(argv)
 
 
 def ensure_default_mounts(library_root: Path, library: LibraryClient | None = None) -> None:

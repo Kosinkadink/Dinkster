@@ -22,6 +22,11 @@ _INDEX = ".objects.json"
 _JOURNAL = ".objects.pending.json"
 
 
+def default_project() -> Path:
+    home = Path(os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")).expanduser()
+    return home / "project"
+
+
 def pack_label(name: str, version: str) -> str:
     """Label a pack's first local acquisition; the index preserves it on reuse."""
     return readable_label(

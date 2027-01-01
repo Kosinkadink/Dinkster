@@ -17,12 +17,8 @@ from platform import machine
 from typing import cast
 
 from dinkster_registry import InstallError
+from dinkster_store import default_project
 from dinkster_workers.provision import ProvisionError
-
-
-def default_project() -> Path:
-    home = Path(os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")).expanduser()
-    return home / "project"
 
 
 def setup_preflight(root: Path, *, cancelled: bool = False) -> dict[str, object]:
