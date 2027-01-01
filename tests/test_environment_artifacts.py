@@ -1390,6 +1390,38 @@ def test_channel_builder_round_trips_both_channels_without_changing_publisher_in
         assert dict(nightly, channel="stable") == stable
 
 
+def test_nightly_successor_of_squashed_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts import publish_environment_channel as publisher
+
+    release = "sha256:675c3a6c5380c01f343da3f1299e18f38ee002983ded3de122a023265321b3f0"
+    published = "1c0bc07c9e7bfc8e6c44843b6c702de18077e9f1"
+    landed = "fa62c750b20ca34a3da16e03cb247e23d0a1f5b5"
+    tree = "e7f89f8f71f4e24039edafedd048162ca60aa6e9"
+    candidate = "c" * 40
+    trees = {published: tree, landed: tree}
+
+    def response(request, **kwargs):
+        key = request.full_url.rsplit("/", 1)[1]
+        if key in trees:
+            if not trees[key]:
+                raise OSError("commit unavailable")
+            return io.BytesIO(_json({"sha": key, "tree": {"sha": trees[key]}}))
+        status = ordering if key == f"{landed}...{candidate}" else "diverged"
+        return io.BytesIO(_json({"status": status}))
+
+    monkeypatch.setattr(publisher, "urlopen", response)
+    for ordering in ("behind", "diverged", "identical", "ahead"):
+        assert publisher.nightly_order(release, published, candidate, "test") == ordering
+    assert publisher.nightly_order(release, "b" * 40, candidate, "test") == "diverged"
+    assert publisher.nightly_order("sha256:" + "a" * 64, published, candidate, "test") == "diverged"
+    trees[landed] = "a" * 40
+    with pytest.raises(ValueError, match="reviewed tree"):
+        publisher.nightly_order(release, published, candidate, "test")
+    trees[landed] = ""
+    with pytest.raises(OSError, match="commit unavailable"):
+        publisher.nightly_order(release, published, candidate, "test")
+
+
 @pytest.mark.parametrize("event", ["push", "workflow_dispatch"])
 @pytest.mark.parametrize(
     "previous_day",
