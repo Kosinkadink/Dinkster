@@ -410,6 +410,34 @@ def recover_engine_mirrors(report_path: Path) -> None:
             print(f"Recovered original engine mirror: {release.name}")
 
 
+def nightly_order(release: str, published: str, candidate: str, token: str) -> str:
+    def github(path: str) -> dict:
+        request = Request(
+            f"https://api.github.com/repos/Kosinkadink/Dinkster/{path}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        with urlopen(request, timeout=120) as response:
+            return json.load(response)
+
+    status = github(f"compare/{published}...{candidate}")["status"]
+    # The published grouped engine was squash-merged. Only its identical landed
+    # tree can stand in for the release commit when checking successor ancestry.
+    if (
+        status == "diverged"
+        and release == "sha256:675c3a6c5380c01f343da3f1299e18f38ee002983ded3de122a023265321b3f0"
+        and published == "1c0bc07c9e7bfc8e6c44843b6c702de18077e9f1"
+    ):
+        landed = "fa62c750b20ca34a3da16e03cb247e23d0a1f5b5"
+        for commit in (published, landed):
+            record = github(f"git/commits/{commit}")
+            if record["sha"] != commit or record["tree"]["sha"] != (
+                "e7f89f8f71f4e24039edafedd048162ca60aa6e9"
+            ):
+                raise ValueError("Nightly release and landed trees must match the reviewed tree")
+        return github(f"compare/{landed}...{candidate}")["status"]
+    return status
+
+
 def publish(
     release: Path,
     bases: list[Path],
@@ -578,14 +606,10 @@ def publish(
                     published.engine_release,
                     None,
                 )
-                published_commit = manifest["commit"]
-                request = Request(
-                    "https://api.github.com/repos/Kosinkadink/Dinkster/compare/"
-                    f"{published_commit}...{engine['commit']}",
-                    headers={"Authorization": f"Bearer {github_token}"},
+                published_commit = cast("str", manifest["commit"])
+                status = nightly_order(
+                    published.engine_release, published_commit, engine["commit"], github_token
                 )
-                with urlopen(request, timeout=120) as response:
-                    status = json.load(response)["status"]
                 if (
                     status == "diverged"
                     and feature_nightly

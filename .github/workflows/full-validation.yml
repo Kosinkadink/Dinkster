@@ -210,7 +210,7 @@ jobs:
           persist-credentials: false
       - name: Export the checkout's source default pack catalog
         if: matrix.os == 'linux' && matrix.run_checks
-        run: python scripts/develop.py run -- python scripts/export_default_catalog.py "$RUNNER_TEMP/default-catalog.json" --pack-sources .run/catalog-packs
+        run: python scripts/develop.py run -- python -m scripts.export_default_catalog "$RUNNER_TEMP/default-catalog.json" --pack-sources .run/catalog-packs
         env:
           GITHUB_TOKEN: ${{ github.token }}
       - uses: actions/checkout@v5

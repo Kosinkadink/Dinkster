@@ -93,6 +93,10 @@ class PackSpec:
     """Host-only H2 process group name, absent for a solo worker."""
     group_manifests: tuple[Path, ...] = ()
     """All manifests in worker_group, supplied by generation topology."""
+    shared_write_manifests: frozenset[Path] = frozenset()
+    """Verified local manifests allowed to share the host's writable mounts."""
+    shared_write_required: bool = False
+    """An eligible writer needs this environment, including its installed wheels."""
     group_parts: tuple[str | None, ...] = ()
     """Execution selector per group manifest; omitted selects all main entries."""
     in_process: bool = False
@@ -159,9 +163,9 @@ def shared_process_refusal(
 
     This is the only statement of the hosting rule. A shared process has one
     set of authorities, so a pack whose launch needs a different process
-    placement or a wider grant than its neighbors stays out. Writable mounts
-    are a sandbox grant: without pack sandboxing no process is confined, and
-    the request no longer distinguishes the pack.
+    placement or a wider grant than its neighbors stays out. A writable
+    sandbox requires host verification of every member, not just the pack
+    whose spec happens to launch the worker.
     """
     if manifest.name in isolated:
         return "kept isolated by the per-pack inference switch"
@@ -171,6 +175,18 @@ def shared_process_refusal(
         return "requests asset-vault write authority"
     if manifest.sandbox.network:
         return "requests pack.sandbox.network"
-    if sandbox_packs and manifest.sandbox.writable_mounts:
+    if spec.shared_write_required and manifest.path not in spec.shared_write_manifests:
+        return (
+            "resident operations would share writable folders with verified first-party packs; "
+            "other operations run in an isolated worker"
+        )
+    if (
+        sandbox_packs
+        and manifest.sandbox.writable_mounts
+        and (
+            manifest.path not in spec.shared_write_manifests
+            or not spec.shared_write_manifests.issuperset(spec.group_manifests)
+        )
+    ):
         return "requests pack.sandbox.writable-mounts"
     return None

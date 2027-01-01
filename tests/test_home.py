@@ -3257,20 +3257,30 @@ def make_frontend_installation(
 
 
 def test_installations_report_their_wire_version_and_own_frontend(tmp_path: Path) -> None:
+    from test_environment_runtime import make_generation
+
     async def scenario() -> None:
         bundle = make_frontend(tmp_path / "bundle")
+        (bundle / "build.json").write_text(json.dumps({"build": "installed-build"}))
         folder = make_frontend(tmp_path / "folder")
+        (folder / "build.json").write_text(json.dumps({"build": "folder-build"}))
         same = make_frontend_installation(tmp_path / "same", wire=1, bundle=bundle)
         newer = make_frontend_installation(tmp_path / "newer", wire=2, bundle=bundle)
         developed = make_frontend_installation(
             tmp_path / "developed", wire=1, bundle=bundle, development={"frontendRoot": str(folder)}
         )
+        dev = make_frontend_installation(
+            tmp_path / "dev",
+            wire=1,
+            bundle=bundle,
+            development={"frontendDev": "http://127.0.0.1:5199"},
+        )
         bare = make_frontend_installation(tmp_path / "bare", wire=1, bundle=None)
         unset = tmp_path / "unset"
         unset.mkdir()
-        roots = frozenset({same, newer, developed, bare, unset.resolve()})
+        roots = frozenset({same, newer, developed, dev, bare, unset.resolve()})
         client = TestClient(
-            TestServer(create_home_app(Home(installations=lambda: roots), frontend=None))
+            TestServer(create_home_app(Home(installations=lambda: roots), frontend=bundle))
         )
         await client.start_server()
 
@@ -3279,13 +3289,35 @@ def test_installations_report_their_wire_version_and_own_frontend(tmp_path: Path
             return {Path(row["root"]).name: row["frontend"] for row in answer["installations"]}
 
         try:
-            assert await facts() == {
-                "same": {"wire": 1, "selected": None, "available": True},
-                "newer": {"wire": 2, "selected": None, "available": True},
-                "developed": {"wire": 1, "selected": "folder", "available": True},
+            build = (await (await client.get("/supervisor/status")).json())["frontendBuild"]
+            assert build == "installed-build"
+            initial = await facts()
+            assert initial == {
+                "same": {"wire": 1, "selected": None, "available": True, "build": build},
+                "newer": {"wire": 2, "selected": None, "available": True, "build": build},
+                "developed": {
+                    "wire": 1,
+                    "selected": "folder",
+                    "available": True,
+                    "build": "folder-build",
+                },
+                "dev": {"wire": 1, "selected": "dev", "available": True},
                 "bare": {"wire": 1, "selected": None, "available": False},
                 "unset": {"wire": None, "selected": None, "available": False},
             }
+            make_generation(same, 2)
+            (same / "builds/2/development-sources.json").write_text(
+                json.dumps({"frontendRoot": str(folder)})
+            )
+            (same / "current").write_text("2\n")
+            assert (await facts())["same"] == initial["developed"]
+            (same / "current").write_text("1\n")
+            assert (await facts())["same"] == initial["same"]
+            (folder / "build.json").write_text('{"build":"rebuilt"}')
+            assert (await facts())["developed"]["build"] == "rebuilt"
+            (folder / "build.json").unlink()
+            assert "build" not in (await facts())["developed"]
+
             # A published frontend chosen beside the engine, then a Git frontend.
             (same / "builds/1/artifact-sources.json").write_text(
                 json.dumps({"channel": {"frontend": {"version": "0.1.1.dev9"}}})
@@ -3302,12 +3334,18 @@ def test_installations_report_their_wire_version_and_own_frontend(tmp_path: Path
 
 
 def test_installation_packs_read_stopped_snapshot_requests(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
     from dinkster_registry import LockedPack, Lockfile
+    from dinkster_supervisor import installation_cli
     from test_environment_runtime import make_generation
 
+    from dinkster.cli import main
+
     root = tmp_path / "installed"
+    monkeypatch.setattr(
+        installation_cli, "known_installations", lambda: frozenset({root.resolve()})
+    )
     make_generation(root, fake_serve=False)
     generation = root / "builds/1"
     names = ("declared", "offline", "missing")
@@ -3455,6 +3493,15 @@ def test_installation_packs_read_stopped_snapshot_requests(
             assert (await (await client.get(sandbox, params=query)).json())["sandboxPacks"] is True
             persisted = await (await client.get(internet, params=pack_query)).json()
             assert persisted["internetAddresses"] == packs["declared"]["internetAddresses"]
+            args = ["installation", "internet", "--root", str(root), "declared"]
+            capsys.readouterr()
+            assert main(args) == 0
+            assert json.loads(capsys.readouterr().out) == persisted
+            assert main([*args, "--deny", "https://api.example.test"]) == 0
+            updated = await (await client.get(internet, params=pack_query)).json()
+            assert updated["internetAddresses"] == persisted["internetAddresses"][1:]
+            assert main(["installation", "sandbox", "--root", str(root), "--set", "off"]) == 0
+            assert (await (await client.get(sandbox, params=query)).json())["sandboxPacks"] is False
             (generation / "dinkster.lock").unlink()
             unavailable = await (await client.get(endpoint, params={"root": str(root)})).json()
             assert unavailable["available"] is False and unavailable["packs"] is None
@@ -4062,17 +4109,32 @@ def test_installation_frontend_address_serves_the_open_installations_own_fronten
         own = TestClient(TestServer(create_home_app(home, frontend=frontends, installation=True)))
         await main.start_server()
         await own.start_server()
+        frontends.shared_url = str(main.make_url("/")).rstrip("/")
         try:
             assert (await own.get("/")).status == 503
             status = await (await own.get("/supervisor/status")).json()
             assert status["installationFrontend"] == "http://127.0.0.1:1"
             assert status["frontend"] == str(shared) and status["frontendKind"] == "folder"
+            assert status["sharedFrontend"] == frontends.shared_url
+            assert "sharedFrontendBuild" not in status
 
+            manifest = shared / "build.json"
+            manifest.write_text('{"build":"shared-a"}')
+            (folder / "build.json").write_text('{"build":"own-b"}')
             await main.post("/supervisor/engine", json={"root": str(developed)})
             await wait_for(main, lambda s: s["state"] == "ready")
             assert "<title>folder</title>" in await (await own.get("/")).text()
             assert "<title>shared</title>" in await (await main.get("/")).text()
             assert await (await own.get("/api/nodes")).json() == {"engine": "engine"}
+            status = await (await own.get("/supervisor/status")).json()
+            assert status["frontendBuild"] == "own-b"
+            assert status["sharedFrontendBuild"] == "shared-a"
+            assert "sharedFrontendBuild" not in await (await main.get("/supervisor/status")).json()
+            manifest.write_text('{"build":"shared-updated"}')
+            updated = await (await own.get("/supervisor/status")).json()
+            assert updated["sharedFrontendBuild"] == "shared-updated"
+            manifest.write_text('{"build":"development"}')
+            assert "sharedFrontendBuild" not in await (await own.get("/supervisor/status")).json()
 
             await main.post("/supervisor/engine", json={"root": str(newer)})
             await wait_for(main, lambda s: s["open"]["root"] == str(newer))

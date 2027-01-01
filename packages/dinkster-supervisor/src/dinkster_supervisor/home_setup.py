@@ -8,7 +8,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import socket
 import sqlite3
 import sys
@@ -30,13 +29,13 @@ from .environment_hardware import (
 )
 from .environment_progress import PreparationCancelled
 from .environment_removal import default_setup_root, removal_facts, remove_installation
+from .environment_setup import setup_preflight
 from .environment_state import (
     Journal,
     content_digest,
     dinkster_home,
     library_engine,
     read_document,
-    retryable_setup_root,
     shared_library,
 )
 from .environment_stores import select_store
@@ -189,23 +188,8 @@ def setup_facts(
         return facts
     if not root.is_absolute():
         raise SetupRefused("invalid-root", "Choose an absolute installation folder.")
-    parent = root
-    while not parent.exists():
-        parent = parent.parent
-    free = shutil.disk_usage(parent).free
-    refusal = library_refusal()
-    if (
-        root.is_symlink()
-        or root.is_junction()
-        or (root.exists() and not root.is_dir())
-        or (
-            root.is_dir()
-            and not cancelled
-            and any(root.iterdir())
-            and not retryable_setup_root(root)
-        )
-    ):
-        refusal = {"code": "invalid-root", "message": "Choose a new or empty installation folder."}
+    preflight = setup_preflight(root, cancelled=cancelled)
+    refusal = cast("dict[str, str] | None", preflight["refusal"])
     facts: dict[str, object] = {
         "root": str(root.resolve()),
         "channel": channel,
@@ -221,7 +205,7 @@ def setup_facts(
         "downloadBytes": None,
         "runtimeDownloadBytes": None,
         "downloadEstimate": None,
-        "freeBytes": free,
+        "freeBytes": preflight["freeBytes"],
         "refusal": refusal,
     }
     if refusal is not None and refusal["code"] != "library-held":
@@ -369,6 +353,7 @@ class SetupJobs:
         name: str | None = None,
         *,
         preview: bool = False,
+        port: int | None = None,
     ) -> dict[str, object]:
         from .environment_stores import display_name
 
@@ -393,6 +378,8 @@ class SetupJobs:
             facts = await asyncio.to_thread(setup_facts, root, channel, variant, cancelled=True)
         else:
             facts = await asyncio.to_thread(setup_facts, root, channel, variant)
+        if port is not None:
+            facts["port"] = port
         if preview and facts["engineRelease"] is not None:
             # A preview can only resume this read. It is never a startable plan.
             token = uuid4().hex
@@ -422,6 +409,13 @@ class SetupJobs:
     ) -> dict[str, object]:
         pack_identity = None
         if facts["engineRelease"] is not None:
+            if "port" not in facts:
+                if (context := installation_context(root)) is not None:
+                    facts["port"] = await asyncio.to_thread(context.call, root, "port")
+                else:
+                    with socket.socket() as listener:
+                        listener.bind(("127.0.0.1", 0))
+                        facts["port"] = listener.getsockname()[1]
             try:
                 result = await self._plan_command(
                     root,
@@ -435,6 +429,14 @@ class SetupJobs:
                     "--base-id",
                     cast("str", facts["baseId"]),
                     "--estimate-packs",
+                    "--port",
+                    str(facts["port"]),
+                    *(("--name", name) if name is not None else ()),
+                    *(
+                        argument
+                        for gpu in cast("list[str]", facts["gpus"])
+                        for argument in ("--gpu", gpu)
+                    ),
                 )
             except (OSError, ValueError):
                 if facts["refusal"] is None:
@@ -442,6 +444,18 @@ class SetupJobs:
                 result = {}
             facts["runtimeDownloadBytes"] = result.get("runtimeDownloadBytes")
             facts["downloadEstimate"] = result.get("downloadEstimate")
+            for key in (
+                "approval",
+                "sources",
+                "dependencyLocks",
+                "skippedPackVersions",
+                "engineVersion",
+                "engineApiVersion",
+                "runtimeInputs",
+                "store",
+            ):
+                if key in result:
+                    facts[key] = result[key]
             pack_identity = cast("str | None", result.get("packEstimateIdentity"))
             if (
                 facts["refusal"] is None
@@ -655,6 +669,7 @@ class SetupJobs:
                     cast("str", previous["channel"]),
                     cast("str | None", previous["variant"]),
                     cast("str | None", previous.get("name")),
+                    port=cast("int | None", previous.get("port")),
                 )
             if self._closed:
                 raise SetupRefused("setup-stopping", "The process is shutting down.")
@@ -943,14 +958,8 @@ class SetupJobs:
                             for argument in ("--select", choice)
                         ),
                     ]
-                elif context is not None:
-                    port = cast("int", await asyncio.to_thread(context.call, root, "port"))
-                    assignments = ["--port", str(port)]
                 else:
-                    with socket.socket() as listener:
-                        listener.bind(("127.0.0.1", 0))
-                        port = listener.getsockname()[1]
-                    assignments = ["--port", str(port)]
+                    assignments = ["--port", str(plan["port"])]
                 arguments = [
                     operation,
                     "--channel",

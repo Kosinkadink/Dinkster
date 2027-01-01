@@ -1088,7 +1088,10 @@ assert not Path({str(library / "records.sqlite")!r}).exists()
 
         run_scenario(scenario())
 
-    def test_explicit_group_cannot_lend_mount_access(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("verified", [0, 1, 2])
+    def test_shared_mount_requires_every_member_verified(
+        self, tmp_path: Path, verified: int
+    ) -> None:
         from dinkster.compose import PackSpec, ServingComposer
 
         mount = tmp_path / "mount"
@@ -1126,12 +1129,17 @@ assert not Path({str(library / "records.sqlite")!r}).exists()
             try:
                 for manifest in manifests:
                     await composer.add_pack(
-                        PackSpec(manifest, worker_group="mixed", group_manifests=tuple(manifests))
+                        PackSpec(
+                            manifest,
+                            worker_group="mixed",
+                            group_manifests=tuple(manifests),
+                            shared_write_manifests=frozenset(manifests[2 - verified :]),
+                        )
                     )
                 nodes = {name: GraphNode(name + ".probe", {}) for name in ("reader", "writer")}
                 engine = composer.composition.make_engine(lambda _event: None)
                 result = await engine.run(Graph(nodes=nodes), list(nodes))
-                assert result.outputs["reader"]["access"].resolve() == "False"
+                assert result.outputs["reader"]["access"].resolve() == str(verified == 2)
                 assert result.outputs["writer"]["access"].resolve() == "True"
             finally:
                 await composer.close()

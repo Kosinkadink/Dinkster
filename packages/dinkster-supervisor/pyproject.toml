@@ -1,6 +1,6 @@
 [project]
 name = "dinkster-supervisor"
-version = "0.0.26"
+version = "0.0.29"
 description = "Dinkster supervisor: layer-0 process that owns the public port, spawns engine hosts, and proxies to them"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -41,6 +41,13 @@ packages = ["src/dinkster_supervisor", "shared/dinkster_store", "shared/dinkster
 
 [tool.hatch.build.targets.wheel.force-include]
 "src/dinkster_supervisor/security" = "dinkster_security"
+"../dinkster-registry/src/dinkster_registry" = "dinkster_registry"
+"../dinkster-workers/src/dinkster_workers" = "dinkster_workers"
+"../dinkster-schema/src/dinkster_schema" = "dinkster_schema"
+"../dinkster-protocol/src/dinkster_protocol" = "dinkster_protocol"
+"../dinkster-memory/src/dinkster_memory" = "dinkster_memory"
+"../dinkster-caches/src/dinkster_caches" = "dinkster_caches"
+"../dinkster-inference-wire/src/dinkster_inference_wire" = "dinkster_inference_wire"
 "../dinkster-library/src/dinkster_library" = "dinkster_library"
 "../dinkster-values/src/dinkster_values" = "dinkster_values"
 "../dinkster-assets/src/dinkster_assets" = "dinkster_assets"

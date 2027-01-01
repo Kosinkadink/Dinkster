@@ -8,7 +8,7 @@ execution engine and job queue.
 From the repository root:
 
 ```sh
-python scripts/develop.py setup --yes
+python scripts/develop.py setup --variant linux-nvidia --yes
 python scripts/develop.py run -- python -m pytest -q -n0 tests/test_collab.py tests/test_collab_durability.py
 ```
 

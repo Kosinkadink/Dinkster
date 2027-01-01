@@ -8,8 +8,8 @@ composition interfaces. The umbrella package supplies `dinkster-serve`.
 From the repository root:
 
 ```sh
-python scripts/develop.py setup --yes
-python scripts/develop.py run -- dinkster-serve
+python scripts/develop.py setup --variant linux-nvidia --yes
+python scripts/develop.py start --gpu 0 --yes
 ```
 
 See [contributor setup](../../docs/install.md#develop-from-source),

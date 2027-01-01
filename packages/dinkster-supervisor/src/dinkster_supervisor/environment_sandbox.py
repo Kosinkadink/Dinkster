@@ -104,6 +104,33 @@ def change_internet_address(
         return internet_addresses(pack, requested, settings)
 
 
+def pack_internet(
+    root: Path, engine: str, pack: str, address: str | None, allow: bool
+) -> dict[str, object]:
+    from .environment_runtime import installation_pack_metadata
+
+    metadata = installation_pack_metadata(root, engine)
+    if not metadata["available"]:
+        return metadata
+    rows = cast("list[dict[str, object]]", metadata["packs"])
+    row = next((row for row in rows if row["pack"] == pack), None)
+    if row is None:
+        raise LookupError("This installation has no such pack.")
+    if row["internetAddresses"] is None:
+        raise RuntimeError("The pack's internet addresses are unknown.")
+    addresses = row["internetAddresses"]
+    if address is not None:
+        addresses = change_internet_address(
+            root,
+            pack,
+            address,
+            cast("list[str]", row["networkOrigins"]),
+            str(metadata["snapshot"]),
+            allow=allow,
+        )
+    return {"root": str(root), "engine": engine, "pack": pack, "internetAddresses": addresses}
+
+
 def sandbox_command_arguments(packs: list[dict[str, object]]) -> list[str]:
     """Only the managed engine launcher translates saved policy into authority."""
     arguments = ["--sandbox-packs"]

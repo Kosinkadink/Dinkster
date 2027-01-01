@@ -7,7 +7,7 @@ Process-usable system-memory measurements and memory governance for Dinkster.
 This is a workspace library, not a standalone service. From the repository root:
 
 ```sh
-python scripts/develop.py setup --yes
+python scripts/develop.py setup --variant linux-nvidia --yes
 python scripts/develop.py run -- python -m pytest -q -n0 tests/test_system_memory.py tests/test_memory.py tests/test_leases.py
 ```
 

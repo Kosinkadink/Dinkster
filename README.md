@@ -1,42 +1,42 @@
 # Dinkster
 
-Build image, video and audio workflows on your computer. Connect nodes in
-the editor, run the graph locally and save it to use again. For example,
-the [first image](#make-your-first-image) workflow turns a text prompt into
-a 512 x 512 PNG. Change the prompt and run it again to compare results.
-
-Dinkster is pre-release software. **Stable** is the regular release channel.
-This repository's `main` branch can be ahead of [published engines](https://github.com/Kosinkadink/Dinkster/releases).
-Check [supported models, training and ComfyUI compatibility](SUPPORTED.md)
-before bringing over an existing workflow. The example needs neither a
-ComfyUI installation nor a Dinkster account.
+Build and run image, video and audio workflows on your GPU. Start with
+[Dinkster Desktop](https://github.com/Kosinkadink/Dinkster-Desktop#install-and-open-desktop)
+and [make a 512 x 512 PNG](#make-your-first-image) with Stable Diffusion 1.5.
+You don't need a terminal, Python, ComfyUI or an account for this Desktop workflow.
 
 ## Choose how to install
 
-- **Desktop** gives you an app window and guided setup without a terminal
-  or a separate Python installation. Follow the [Desktop download and setup guide](https://github.com/Kosinkadink/Dinkster-Desktop#install-and-open-desktop)
-  for your release. Stable 0.2.9 starts in **Projects > Manage a local installation**;
-  the 0.2.10-rc.4 preview starts in Home. On Mac, use the CLI or a
-  [signed and notarized build](docs/install.md#desktop-app). The 0.2.9 ZIP is unsigned.
-- **CLI** opens the editor in your browser and lets you
-  [run saved workflows from a terminal](docs/install.md#install-from-pip).
-  Use the commands below. You do not need Desktop, Git or Node.js.
+- **Windows or Linux:** download [Desktop Stable 0.2.9](https://github.com/Kosinkadink/Dinkster-Desktop/releases/tag/desktop-v0.2.9).
+   Verify the SHA256, then run `Setup.exe` or mark the AppImage executable and open it.
+   In **Projects > Manage a local installation**, enter a name and full installation
+   path. Enter `0` for the first card in **Assigned NVIDIA devices**.
+   Choose **Inspect hardware and variants**, select your GPU build below,
+   then **Review environment plan > Confirm and apply**.
+- **Mac:** use the [CLI](#install-and-start-with-the-cli) or opt into the
+   [signed Desktop 0.2.10-rc.4 preview](https://github.com/Kosinkadink/Dinkster-Desktop/releases/tag/desktop-v0.2.10-rc.4).
+   The Stable 0.2.9 Mac ZIP is unsigned. Follow the [Mac installation steps](docs/install.md#desktop-app).
+   On all platforms the preview starts in Home: review **Set up Dinkster** and choose **Set up**.
 
-Both paths download an engine and packs (collections of nodes). Stay online
-for setup. Review the download sizes, leave space for unpacking and budget
-separately for models. The example checkpoint takes another 2.13 GB.
+Stay online while setup downloads the engine, GPU runtime and node packs.
+Add `--plan` to a [CLI setup command](#install-and-start-with-the-cli) to see
+the missing runtime bytes and an upper bound on pack downloads without
+installing. On Linux NVIDIA, allow about 25 GB for downloads, unpacking and
+caches, plus 2.13 GB for the example model. Open a local project in
+**Projects** and [run the example](#make-your-first-image).
 
-| Computer | CPU or Apple Silicon | GPU variants in engine 0.0.27 |
+### Choose your GPU
+
+| Computer | Graphics and driver | Variant |
 | --- | --- | --- |
-| Windows x64 | `win-cpu` | `win-nvidia`, `win-nvidia-cu126`, `win-amd`, `win-intel` |
-| Linux x86-64 | `linux-cpu` | `linux-nvidia`, `linux-amd`, `linux-intel` |
-| macOS 14+ on Apple Silicon | `mac-arm64` (MPS) | No CUDA or Intel Mac support |
+| Windows x64 | NVIDIA CUDA 13.2, driver 580+, Turing or newer | `win-nvidia` |
+| Linux x86-64 | NVIDIA CUDA 13.2, driver 580+, Turing or newer | `linux-nvidia` |
+| Windows x64, older GPU or driver | NVIDIA CUDA 12.6, driver 525+, compute capability 5.0 to below 10.0 | `win-nvidia-cu126` |
+| Apple Silicon, macOS 14+ | Metal (MPS) | `mac-arm64` |
 
-Choose a variant that matches your device and driver. A published build
-does not mean every model runs on that device. Check the
-[NVIDIA driver requirements](docs/environments-and-updates.md#choosing-the-nvidia-variant)
-and [CPU and Mac limits](docs/supported/cpu-and-apple-silicon-hosts.md).
-If unsure on Windows or Linux, start with CPU. Sampling will be slower.
+Use CUDA 13.2 for RTX 50 series. The older Windows build cannot run on
+those cards. Check [NVIDIA compatibility](docs/environments-and-updates.md#choosing-the-nvidia-variant)
+or the [release manifest](https://github.com/Kosinkadink/Dinkster/releases) for other builds, including AMD and Intel.
 
 ## Install and start with the CLI
 
@@ -57,16 +57,24 @@ py -m venv .venv
 .\.venv\Scripts\Activate.ps1
 ```
 
-Replace `linux-cpu` with your variant above. Setup uses `uv` to install
-the managed runtime separately from the launcher. Review the Stable plan
-and confirm it before starting Dinkster.
+Install the launcher and `uv` in that environment. No Desktop, Git or Node.js required.
 
 ```sh
 python -m pip install dinkster uv
-dinkster setup --variant linux-cpu
-dinkster
 ```
 
+Run **one** setup command. On NVIDIA, `nvidia-smi` shows the GPU index
+and driver. Replace `0` with your card's index if different. The variant
+selects the CUDA build; `--gpu` assigns the card to the engine.
+
+| Platform | Command |
+| --- | --- |
+| Windows NVIDIA | `dinkster setup --variant win-nvidia --gpu 0` |
+| Linux NVIDIA | `dinkster setup --variant linux-nvidia --gpu 0` |
+| Windows NVIDIA, CUDA 12.6 | `dinkster setup --variant win-nvidia-cu126 --gpu 0` |
+| Apple Silicon | `dinkster setup --variant mac-arm64` |
+
+Review and confirm the Stable plan. Run `dinkster` to open the browser editor.
 Open the local address printed in the terminal if the browser doesn't open.
 The page can appear before the engine is ready. Wait for the nodes to load.
 Next time, reactivate the same environment and run `dinkster` again.
@@ -74,27 +82,34 @@ See [installation](docs/install.md) for custom locations and offline setup.
 
 ## Make your first image
 
-1. Open a local project. Save [quickstart-sd15.json](docs/quickstart-sd15.json)
-   with GitHub's **Download raw file** button. In the editor, choose
-   **Import workflow from file** and select the JSON.
+1. In **Projects**, select **Default** and choose **Open**. If the editor
+   shows **Select run target** instead of **Run**, click it. Under **Runs on**,
+   choose **Remember here**, select your local installation (`project` for
+   the default CLI setup), then choose **Open** again.
+2. Save [quickstart-sd15.json](docs/quickstart-sd15.json) with GitHub's
+   **Download raw file** button. In **Search Dinkster** (`Ctrl+K`), search for
+   `Import workflow`. Under **Commands**, choose **Import workflow from file**
+   and select the JSON.
    The graph loads Stable Diffusion 1.5, encodes two prompts, samples an
    empty latent for 20 steps, decodes it and passes it to **Save Image**.
-2. Already have `v1-5-pruned-emaonly-fp16.safetensors`? Choose
-   **Storage > Add > Add a model folder**, select your existing models root
-   and leave downloads off for read-only access. Check **Used by** for your
-   project and choose **Add folder**. Wait for `checkpoints` to finish
-   scanning before running, or an existing file may still appear missing.
-3. Choose **Run**. If the exact file is missing, review the Hugging Face
-   source, size and destination before approving the model download.
+3. Already have `v1-5-pruned-emaonly-fp16.safetensors`? Choose
+   **Storage > Add > Add a model folder** and select the folder containing
+   the file. If asked what the files are, choose **Checkpoints**. Leave
+   downloads off for read-only access, check **Used by** for your project
+   and choose **Add folder**. Wait for the scan to finish.
+4. Choose **Run**. If **Download models** opens, review the Hugging Face
+   source, size and destination before choosing **Download 1 model**.
+   The default destination is `~/Dinkster/Models/checkpoints`.
    Once it finishes, choose **Run** again if the job hasn't started.
    If no destination is available, configure a writable
    [model download folder](docs/install.md#model-folders).
-4. Look for the preview and an image with the `sd15` prefix in your output
-   folder (normally `~/.dinkster/library/output` for the CLI). Choose **Save**
-   to keep the workflow too. Reopen it and edit the positive prompt,
+5. In **Runs > Finished**, click a thumbnail to see the image. Look for
+   `sd15_00001.png` in your output folder (normally `~/.dinkster/library/output`
+   for the CLI). Save the workflow too (`Ctrl+S`). Edit the positive prompt,
    `a cinematic landscape, detailed lighting`, to try a different scene.
 
-If the checkpoint is still missing, use **Browse** in **Load Checkpoint**.
+If Dinkster offers to download a file you have, close the prompt and click
+**1 model missing > Details** to check which filename the workflow expects.
 If nodes are missing, check the installed packs against the
 [workflow walkthrough](docs/quickstart.md#generate-a-first-image).
 
@@ -110,16 +125,23 @@ dinkster workflow run quickstart-sd15.json --engine http://127.0.0.1:3639 --proj
 
 ## Update or recover
 
-Save your work and let jobs finish first. Desktop app updates are separate
-from engine and pack changes. Use the controls for your [Desktop version](https://github.com/Kosinkadink/Dinkster-Desktop#readme).
-With the CLI, reactivate your environment and review each plan before applying it:
+Save your work and let jobs finish first. Updating the Desktop app is
+separate from updating the engine and packs.
+
+- Desktop 0.2.9: in **Projects > Manage a local installation**, select your
+  saved project. Set **Operation** to **Update / change variant**, then
+  **Review environment plan > Confirm and apply**. For the app itself, use
+  **Desktop updates > Check for updates**.
+- Desktop RC4: open **Updates**, review changes and restart when prompted.
+- CLI: reactivate your environment and review the plan before applying it.
 
 | Task | Preview | Apply |
 | --- | --- | --- |
 | Update the managed runtime | `dinkster update --plan` | `dinkster update` |
 | Return to a previous snapshot, if available | `dinkster restore-previous --plan` | `dinkster restore-previous` |
 
-If setup fails, correct the reported prerequisite or download problem and
+`restore-previous` needs a previous successful snapshot. A fresh install
+has none until its first update. If setup fails, correct the problem and
 retry setup. Keep your library. Restoring software does not restore deleted
 workflows or outputs. Review any proposed substitutions before approving
 an approximate restore. See [environment recovery](docs/environments-and-updates.md).
@@ -127,6 +149,8 @@ To update the launcher itself, [stop Dinkster, upgrade with pip and restart](doc
 
 ## Explore the project
 
+Dinkster is pre-release software. `main` can be ahead of Stable. Check
+[model, training and ComfyUI support](SUPPORTED.md) before importing a workflow.
 This repository contains the engine, CLI and [process supervisor](packages/dinkster-supervisor/README.md).
 You can use the installed app without cloning its companion repositories:
 
@@ -140,14 +164,41 @@ For hosting, start with [authentication](docs/auth.md), [server options](docs/se
 ## Run from source
 
 For contributors, use a full Git clone (`git fetch --unshallow` if needed).
-Follow the [source quickstart](docs/quickstart.md) to launch with `./run.sh`
-or `.\run.ps1`. The development editor starts **without packs**. Select
+Follow [contributor setup](docs/install.md#develop-from-source) to choose
+your GPU build. The development editor starts **without packs**. Select
 [local pack sources](docs/install.md#development-packs-from-local-folders)
 before trying the example. For a new pack, see [pack authoring](docs/pack-authoring.md)
 and the [pack template](https://github.com/Kosinkadink/dinkster-pack-template).
 
-For package work, follow [contributor setup](docs/install.md#develop-from-source)
-and run the package README's focused checks in the managed snapshot.
-See [testing](docs/testing.md#cpu-checks) for full-suite prerequisites,
+Run the package README's focused checks in the managed snapshot.
+See [testing](docs/testing.md) for full-suite prerequisites,
 [design](DESIGN.md) for package boundaries and [hazards](docs/hazards.md)
 for invariants.
+
+## Acknowledgements
+
+Thank you to the projects and node authors whose work shaped Dinkster:
+
+- [ComfyUI](https://github.com/Comfy-Org/ComfyUI) is the basis of our
+  [inference fork](https://github.com/Kosinkadink/dinkster-inference).
+  Dinkster installs Comfy Org's `comfy-kitchen` and `comfy-angle` as published
+  and uses [our fork](https://github.com/Kosinkadink/dinkster-aimdo)
+  of [comfy-aimdo](https://github.com/Comfy-Org/comfy-aimdo) for GPU memory management.
+  Each [release manifest](https://github.com/Kosinkadink/Dinkster/releases) lists the exact versions.
+- [pyisolate](https://github.com/Comfy-Org/pyisolate) informed the Linux worker
+  sandbox. [kijai's ComfyUI-MemoryVisualization](https://github.com/kijai/ComfyUI-MemoryVisualization)
+  helped define which memory details Dinkster reports.
+- Studying [RES4LYF](https://github.com/ClownsharkBatwing/RES4LYF) and other
+  custom nodes shaped the [sampler interfaces](docs/typed-execution-contracts.md).
+  [VideoHelperSuite](https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite)
+  informed [video loading and saving](docs/video-io-design.md).
+- We [package binary builds](https://github.com/Kosinkadink/dinkster-opentimelineio)
+  of [OpenTimelineIO](https://github.com/AcademySoftwareFoundation/OpenTimelineIO)
+  for Dinkster's Python runtime.
+
+Please send Dinkster issues and changes to the Dinkster repository that
+owns the feature, including for our forks.
+
+## License
+
+See the [GNU General Public License, version 3](LICENSE) in this repository.

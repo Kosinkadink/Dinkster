@@ -41,6 +41,7 @@ if args.command == "prepare-registry-sources":
                 "catalogLock": str(args.catalog_lock),
                 "artifacts": str(args.artifacts),
                 "packs": [],
+                "requiredPacks": [problem] if problem == "required-provider" else [],
                 "unavailable": {}
                 if args.installed_lock
                 else {problem or "fixture-pack": "registry offline"},

@@ -4,7 +4,7 @@ publisher = "dinkster"
 namespaces = ["lora-hooks-fixture"]
 
 [pack.dependencies]
-dinkster-models = ">=0.0.1,<1"
+dinkster-core = ">=0.0.1,<1"
 
 [pack.entry]
 nodes = "lora_hooks_fixture:LORA_HOOK_FIXTURES"

@@ -10,11 +10,11 @@ request or raises ``EndpointError``.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from aiohttp import web
-from dinkster_store.http_endpoints import EndpointError, Routes
+from dinkster_store.http_endpoints import WORKFLOW_BODY_LIMIT, EndpointError, Routes
 
 from ..home_enrollment import EnrollmentBody, HomeEnrollment
 
@@ -84,6 +84,32 @@ class ProjectParams:
 
 
 @dataclass(frozen=True)
+class RecoveryScope:
+    personId: str
+    projectUid: str
+
+
+@dataclass(frozen=True)
+class RecoveryList(RecoveryScope):
+    after: str | None = None
+
+
+@dataclass(frozen=True)
+class RecoveryRead(RecoveryScope):
+    slot: str
+
+
+@dataclass(frozen=True)
+class RecoveryWrite(RecoveryRead):
+    bindingId: str
+    expectedRevision: str | None = field(metadata={"required": True})
+    draft: str | None = field(metadata={"required": True})
+
+
+RecoveryRequest = RecoveryList | RecoveryRead
+
+
+@dataclass(frozen=True)
 class ProjectInstallationBody:
     root: str
     revision: int
@@ -138,6 +164,7 @@ class HomeControls:
     desktop_update: Callable[[web.Request, str, UpdateAttempt], Awaitable[web.Response]]
     mark_updating: Answer
     open_project_folder: Callable[[web.Request, str], Awaitable[web.Response]]
+    recovery: Callable[[web.Request, str, RecoveryRequest], Awaitable[web.Response]]
     project_installation: Callable[
         [web.Request, str, ProjectInstallationBody | None], Awaitable[web.Response]
     ]
@@ -253,6 +280,49 @@ async def updating(request: web.Request) -> web.Response:
 )
 async def open_project_folder(request: web.Request, *, params: ProjectParams) -> web.Response:
     return await request.app[HOME_CONTROLS_KEY].open_project_folder(request, params.project)
+
+
+@routes.post(
+    "/supervisor/projects/{project}/recovery/list",
+    audience={"frontend"},
+    capability="loopback",
+    params=ProjectParams,
+    body=RecoveryList,
+    strict=True,
+)
+async def list_recovery(
+    request: web.Request, *, params: ProjectParams, body: RecoveryList
+) -> web.Response:
+    return await request.app[HOME_CONTROLS_KEY].recovery(request, params.project, body)
+
+
+@routes.post(
+    "/supervisor/projects/{project}/recovery/read",
+    audience={"frontend"},
+    capability="loopback",
+    params=ProjectParams,
+    body=RecoveryRead,
+    strict=True,
+)
+async def read_recovery(
+    request: web.Request, *, params: ProjectParams, body: RecoveryRead
+) -> web.Response:
+    return await request.app[HOME_CONTROLS_KEY].recovery(request, params.project, body)
+
+
+@routes.post(
+    "/supervisor/projects/{project}/recovery/write",
+    audience={"frontend"},
+    capability="loopback",
+    params=ProjectParams,
+    body=RecoveryWrite,
+    body_limit=WORKFLOW_BODY_LIMIT,
+    strict=True,
+)
+async def write_recovery(
+    request: web.Request, *, params: ProjectParams, body: RecoveryWrite
+) -> web.Response:
+    return await request.app[HOME_CONTROLS_KEY].recovery(request, params.project, body)
 
 
 @routes.get(

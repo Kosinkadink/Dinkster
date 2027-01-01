@@ -1,15 +1,15 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
-    "(python_full_version >= '3.15' and implementation_name == 'cpython' and platform_machine == 'x86_64' and sys_platform == 'linux') or (python_full_version >= '3.15' and implementation_name == 'cpython' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version >= '3.14' and implementation_name != 'cpython' and sys_platform == 'linux') or (python_full_version >= '3.14' and implementation_name != 'cpython' and sys_platform == 'win32') or (python_full_version >= '3.14' and platform_machine != 'x86_64' and sys_platform == 'linux') or (python_full_version >= '3.14' and platform_machine != 'AMD64' and sys_platform == 'win32') or (python_full_version >= '3.14' and sys_platform != 'linux' and sys_platform != 'win32')",
+    "python_full_version >= '3.15' or python_full_version == '3.14.*' and (implementation_name != 'cpython' or (platform_machine != 'AMD64' and platform_machine != 'x86_64') or (platform_machine == 'AMD64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32'))",
     "python_full_version == '3.14.*' and implementation_name == 'cpython' and platform_machine == 'x86_64' and sys_platform == 'linux'",
     "python_full_version == '3.14.*' and implementation_name == 'cpython' and platform_machine == 'AMD64' and sys_platform == 'win32'",
     "python_full_version < '3.14' and platform_machine == 'x86_64' and platform_python_implementation == 'CPython' and sys_platform == 'linux'",
     "python_full_version < '3.14' and platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux'",
     "python_full_version < '3.14' and platform_machine == 'AMD64' and platform_python_implementation == 'CPython' and sys_platform == 'win32'",
     "python_full_version < '3.14' and platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin'",
-    "(python_full_version < '3.14' and platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine == 'aarch64' and platform_python_implementation != 'CPython' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine == 'x86_64' and platform_python_implementation != 'CPython' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine != 'arm64' and sys_platform == 'darwin') or (python_full_version < '3.14' and platform_machine != 'AMD64' and sys_platform == 'win32') or (python_full_version < '3.14' and platform_python_implementation != 'CPython' and sys_platform == 'darwin') or (python_full_version < '3.14' and platform_python_implementation != 'CPython' and sys_platform == 'win32') or (python_full_version < '3.14' and sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32')",
+    "python_full_version < '3.14' and ((platform_machine != 'AMD64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and platform_machine != 'x86_64') or (platform_machine == 'AMD64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'darwin') or (platform_machine == 'AMD64' and sys_platform == 'linux') or (platform_machine == 'arm64' and sys_platform == 'linux') or (platform_machine == 'aarch64' and sys_platform == 'win32') or (platform_machine == 'arm64' and sys_platform == 'win32') or (platform_machine == 'x86_64' and sys_platform == 'win32') or platform_python_implementation != 'CPython' or (sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32'))",
 ]
 
 [manifest]
@@ -789,7 +789,7 @@ nvtx = [
 
 [[package]]
 name = "dinkster"
-version = "0.0.27"
+version = "0.0.28"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
@@ -894,7 +894,7 @@ angle = [
 ]
 dev = [
     { name = "boto3", specifier = ">=1.40,<2" },
-    { name = "dinkster-frontend", specifier = "==0.1.3" },
+    { name = "dinkster-frontend", specifier = "==0.1.4" },
     { name = "dinkster-inference" },
     { name = "dinkster-opentimelineio", specifier = "==0.19.0" },
     { name = "dinkster-supervisor", editable = "packages/dinkster-supervisor" },
@@ -912,7 +912,7 @@ dev = [
     { name = "typing-extensions" },
 ]
 engine-base = [
-    { name = "dinkster-workflow", specifier = "==0.1.3" },
+    { name = "dinkster-workflow", specifier = "==0.1.4" },
     { name = "numpy", specifier = "==2.5.1" },
     { name = "opencv-contrib-python-headless", specifier = "==5.0.0.93" },
 ]
@@ -935,7 +935,7 @@ wheels = [
 
 [[package]]
 name = "dinkster-api"
-version = "0.0.27"
+version = "0.0.28"
 source = { editable = "packages/dinkster-api" }
 dependencies = [
     { name = "aiohttp" },
@@ -974,7 +974,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-assets"
-version = "0.0.27"
+version = "0.0.28"
 source = { editable = "packages/dinkster-assets" }
 dependencies = [
     { name = "alembic" },
@@ -997,7 +997,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-caches"
-version = "0.0.27"
+version = "0.0.28"
 source = { editable = "packages/dinkster-caches" }
 dependencies = [
     { name = "dinkster-assets" },
@@ -1016,7 +1016,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-collab"
-version = "0.0.27"
+version = "0.0.28"
 source = { editable = "packages/dinkster-collab" }
 dependencies = [
     { name = "aiohttp" },
@@ -1027,7 +1027,7 @@ requires-dist = [{ name = "aiohttp", specifier = ">=3.10" }]
 
 [[package]]
 name = "dinkster-engine"
-version = "0.0.27"
+version = "0.0.28"
 source = { editable = "packages/dinkster-engine" }
 dependencies = [
     { name = "dinkster-api" },
@@ -1038,15 +1038,15 @@ requires-dist = [{ name = "dinkster-api", editable = "packages/dinkster-api" }]
 
 [[package]]
 name = "dinkster-frontend"
-version = "0.1.3"
+version = "0.1.4"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/87/f8/03981e78d91e51a99d08a59e4ed04b23e2a5f99b088183ec8bf4c67863e8/dinkster_frontend-0.1.3-py3-none-any.whl", hash = "sha256:4a29196b8faed6818720e3f519d7565129ad2fff4d8f76bf3b27886396c546d3", size = 11918710, upload-time = "2026-12-28T21:31:33.049Z" },
+    { url = "https://files.pythonhosted.org/packages/fc/3d/9aefbc04b576d70c7075b1e631030c1e12b713dd5babc4345804339e3bbb/dinkster_frontend-0.1.4-py3-none-any.whl", hash = "sha256:50614a47ad721aca942fd184782b1732799158ea312e715164ea159c51d5a009", size = 11960793 },
 ]
 
 [[package]]
 name = "dinkster-graph"
-version = "0.0.27"
+version = "0.0.28"
 source = { editable = "packages/dinkster-graph" }
 dependencies = [
     { name = "dinkster-schema" },
@@ -1061,7 +1061,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-image-document"
-version = "0.0.27"
+version = "0.0.28"
 source = { editable = "packages/dinkster-image-document" }
 dependencies = [
     { name = "dinkster-assets" },
@@ -1111,7 +1111,7 @@ wheels = [
 
 [[package]]
 name = "dinkster-inference-wire"
-version = "0.0.27"
+version = "0.0.28"
 source = { editable = "packages/dinkster-inference-wire" }
 dependencies = [
     { name = "aiohttp" },
@@ -1132,7 +1132,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-library"
-version = "0.0.27"
+version = "0.0.28"
 source = { editable = "packages/dinkster-library" }
 dependencies = [
     { name = "blake3" },
@@ -1149,7 +1149,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-memory"
-version = "0.0.27"
+version = "0.0.28"
 source = { editable = "packages/dinkster-memory" }
 dependencies = [
     { name = "dinkster-values" },
@@ -1164,7 +1164,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-nodes-dev"
-version = "0.0.27"
+version = "0.0.28"
 source = { editable = "packages/dinkster-nodes-dev" }
 dependencies = [
     { name = "dinkster-api" },
@@ -1201,7 +1201,7 @@ wheels = [
 
 [[package]]
 name = "dinkster-protocol"
-version = "0.0.27"
+version = "0.0.28"
 source = { editable = "packages/dinkster-protocol" }
 dependencies = [
     { name = "dinkster-schema" },
@@ -1216,7 +1216,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-registry"
-version = "0.0.27"
+version = "0.0.28"
 source = { editable = "packages/dinkster-registry" }
 dependencies = [
     { name = "blake3" },
@@ -1235,7 +1235,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-schema"
-version = "0.0.27"
+version = "0.0.28"
 source = { editable = "packages/dinkster-schema" }
 dependencies = [
     { name = "dinkster-values" },
@@ -1250,7 +1250,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-server"
-version = "0.0.27"
+version = "0.0.28"
 source = { editable = "packages/dinkster-server" }
 dependencies = [
     { name = "aiohttp" },
@@ -1295,7 +1295,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-supervisor"
-version = "0.0.26"
+version = "0.0.29"
 source = { editable = "packages/dinkster-supervisor" }
 dependencies = [
     { name = "aiohttp" },
@@ -1359,12 +1359,12 @@ wheels = [
 
 [[package]]
 name = "dinkster-values"
-version = "0.0.27"
+version = "0.0.28"
 source = { editable = "packages/dinkster-values" }
 
 [[package]]
 name = "dinkster-video-runtime"
-version = "0.0.27"
+version = "0.0.28"
 source = { editable = "packages/dinkster-video-runtime" }
 dependencies = [
     { name = "av" },
@@ -1391,7 +1391,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-workers"
-version = "0.0.27"
+version = "0.0.28"
 source = { editable = "packages/dinkster-workers" }
 dependencies = [
     { name = "dinkster-assets" },
@@ -1420,12 +1420,12 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-workflow"
-version = "0.1.3"
+version = "0.1.4"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/79/86/eafa9a9fbb939f5be51d428007cabc37422ea4fb840f4cd935f64951a739/dinkster_workflow-0.1.3-py3-none-macosx_13_0_arm64.whl", hash = "sha256:5a50a22c7e070989cfa21431fb2a03beaee262fae02b7bdbde1afce5015f0384", size = 44678811, upload-time = "2026-12-28T21:30:01.453Z" },
-    { url = "https://files.pythonhosted.org/packages/9e/85/7d276b51ee9d8caddb2bc1ed9812c95ada35adaee4f306b738be5586a741/dinkster_workflow-0.1.3-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:2644178137333a04554b0b4930c348848c3ff4528dabb2f1db3f4aac6ec81fdc", size = 49142899, upload-time = "2026-12-28T21:30:05.783Z" },
-    { url = "https://files.pythonhosted.org/packages/cf/6c/34283bfcd7139f2858f3bb64ae63ad251062d4c0fcd1a6a1e220b94c696d/dinkster_workflow-0.1.3-py3-none-win_amd64.whl", hash = "sha256:bd2dbb6734ee924a7802cd0c98bd7ff7f4710ddfd89088474656133492fabb01", size = 39663456, upload-time = "2026-12-28T21:30:09.572Z" },
+    { url = "https://files.pythonhosted.org/packages/78/ea/78efaf95e34e956db69d292e3a4485080564d361392b5a3782ea3ed7f4ad/dinkster_workflow-0.1.4-py3-none-macosx_13_0_arm64.whl", hash = "sha256:e095b7e80f8eca042b69b1794f403221f9fb684dbdc2cca71740a2aa2a2e348a", size = 44683829 },
+    { url = "https://files.pythonhosted.org/packages/39/e7/57d7f701dd55393fb2f0ea4aa2642d59d81bf56841be14f5e0885eaf2d8e/dinkster_workflow-0.1.4-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:644f302c01abcd7a86597a6afd2ba583654ac67ff7b4cbc27b3c71e50ebd9be1", size = 49149171 },
+    { url = "https://files.pythonhosted.org/packages/11/59/82f1cff835e7a82d28edc1d1cb2f01476fceac004572dc7f109bf974e949/dinkster_workflow-0.1.4-py3-none-win_amd64.whl", hash = "sha256:94ca3b48e891633e0b0fc2880663d8182233dd2094d71e4a79dcb1cac72e3fa4", size = 39668451 },
 ]
 
 [[package]]

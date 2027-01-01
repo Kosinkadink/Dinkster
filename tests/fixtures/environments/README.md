@@ -15,7 +15,7 @@ inside their test-only Python entry point. Production clients reject these
 fixture signatures.
 `--port <1..65535>` selects the initial engine port; the default finds an
 available loopback port (not reserved after building). `--variant <name>`
-overrides `win-cpu` on Windows or `linux-cpu` on Linux. Build on the target
+overrides the platform's fixture label. Build on the target
 platform: the interpreter is copied from the running Python installation,
 without its site-packages, not cross-compiled or downloaded.
 

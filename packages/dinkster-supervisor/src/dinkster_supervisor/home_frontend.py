@@ -10,8 +10,8 @@ origin so an older frontend's browser storage stays apart from the shared
 one's.
 
 The page decides which one opens a project from each installation's facts:
-the schema wire version its engine speaks, and whether it selected a
-frontend of its own.
+the served build, the schema wire version its engine speaks, and whether
+it selected a frontend of its own.
 """
 
 from __future__ import annotations
@@ -94,7 +94,14 @@ class InstallationFrontend:
     """What the installation frontend address serves for it; None when it has no frontend."""
 
     def facts(self) -> dict[str, object]:
-        return {"wire": self.wire, "selected": self.selected, "available": self.source is not None}
+        facts: dict[str, object] = {
+            "wire": self.wire,
+            "selected": self.selected,
+            "available": self.source is not None,
+        }
+        if (build := frontend_build_identity(self.source, manifest_only=True)) is not None:
+            facts["build"] = build
+        return facts
 
 
 _probed: dict[Path, dict[str, object]] = {}
@@ -170,7 +177,7 @@ def installation_frontend(root: Path, engine: str = "main") -> InstallationFront
 
 FRONTEND_ARCHIVE_MAX_AGE_SECONDS = 24 * 60 * 60
 _BUILD_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
-_build_identities: dict[Path, tuple[int, str]] = {}
+_build_identities: dict[Path, tuple[tuple[int, int, int] | None, int, str]] = {}
 
 
 def _valid_build_id(value: object) -> bool:
@@ -181,8 +188,10 @@ def _valid_build_id(value: object) -> bool:
     )
 
 
-def frontend_build_identity(source: FrontendSource | None) -> str | None:
-    """The build identity of a served frontend folder; None for a development server."""
+def frontend_build_identity(
+    source: FrontendSource | None, *, manifest_only: bool = False
+) -> str | None:
+    """Only the build manifest identifies the running JS. Index hashes are archive keys."""
     if source is None or source.kind == "dev":
         return None
     try:
@@ -191,24 +200,32 @@ def frontend_build_identity(source: FrontendSource | None) -> str | None:
         mtime_ns = index.stat().st_mtime_ns
     except OSError:
         return None
-    cached = _build_identities.get(folder)
-    if cached is not None and cached[0] == mtime_ns:
-        return cached[1]
-    identity: str | None = None
     build_manifest = folder / "build.json"
-    if build_manifest.is_file():
+    try:
+        info = build_manifest.stat()
+        stamp = (info.st_ino, info.st_mtime_ns, info.st_size)
+    except OSError:
+        stamp = None
+    cached = _build_identities.get(folder)
+    if cached is not None and cached[:2] == (stamp, mtime_ns):
+        return cached[2] if stamp is not None or not manifest_only else None
+    identity: str | None = None
+    if stamp is not None:
         with contextlib.suppress(OSError, ValueError):
             parsed: object = json.loads(read_text(build_manifest, encoding="utf-8"))
             if isinstance(parsed, dict):
                 raw_build = cast("dict[str, object]", parsed).get("build")
-                if _valid_build_id(raw_build):
+                if _valid_build_id(raw_build) and raw_build != "development":
                     identity = cast("str", raw_build)
     if identity is None:
+        if manifest_only:
+            return None
+        stamp = None
         try:
             identity = hashlib.sha256(read_bytes(index)).hexdigest()[:16]
         except OSError:
             return None
-    _build_identities[folder] = (mtime_ns, identity)
+    _build_identities[folder] = (stamp, mtime_ns, identity)
     return identity
 
 

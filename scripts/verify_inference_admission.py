@@ -1,6 +1,6 @@
 """Check inference-admission fixtures through a managed server's public HTTP API.
 
-Install dinkster-models plus tests/fixtures/inference-admission/{inspector,refused,
+Install dinkster-core plus tests/fixtures/inference-admission/{inspector,refused,
 versionconflict} with the public develop command first. The checkpoint directory
 must contain v1-5-pruned-emaonly-fp16.safetensors. No sampling parity is measured.
 """
@@ -27,7 +27,7 @@ def main():
     current = (root / "current").read_text().strip()
     generation = root / "builds" / current
     record = json.loads((generation / "inference-process.json").read_text())
-    assert set(record["members"]) == {"dinkster-models", "inspector"}, record
+    assert set(record["members"]) == {"dinkster-core", "inspector"}, record
     reasons = {name: item["reason"] for name, item in record["refusals"].items()}
     assert "pack.sandbox.network" in reasons["refused"]
     assert all(text in reasons["versionconflict"] for text in ("humanize", "4.12.3", "4.13.0"))

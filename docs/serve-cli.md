@@ -211,60 +211,24 @@ and later run `dinkster-pack --root /path/to/install-root apply plan.json`.
 `DINKSTER_INSTALL_ROOT` can replace `--root`; pass that root to `dinkster-serve` or
 set the same environment variable when serving.
 
-### --comfy-root
+### ComfyUI workflow import
 
-Syntax: `--comfy-root PATH`.
-
-Default: `$DINKSTER_COMFYUI_ROOT` (empty if unset).
-
-ComfyUI install directory. Adds the translated core surface as the
-`comfy` pack, served on that install's interpreter. Also derives
-conventional `comfy-input` and `comfy-output` mounts unless the operator
-already configured those ids. With `--library-root`, it also probes
-ComfyUI's initialized `folder_paths` table and derives one read-only mount
-per ordered root of every approved model-file category. Those mounts use
-collision-safe `comfy-model-<category>-<index>` ids and semantic
-`model/...` metadata; their real host paths stay off the API surface.
-
-Without this option, the provider uses native implementations.
-The executable catalog is served at `/api/nodes`; compiled native graphs
-are submitted through `/api/jobs`. ComfyUI workflows are imported by the
-frontend, not translated by a separate HTTP submission endpoint. Legacy
-quarantine still requires this option.
+The frontend imports [supported ComfyUI workflows](supported/comfyui-compatibility.md)
+using installed native nodes. The server does not load a ComfyUI checkout or
+unmodified custom nodes. See [porting a pack](pack-authoring.md#legacy-comfyui-packs).
 
 ### --execution-python
 
 Syntax: `--execution-python PATH`.
 
-Default: `$DINKSTER_EXECUTION_PYTHON`, then `<comfy-root>/venv/bin/python`,
-then the serving process's interpreter.
-
-Interpreter for native or compat execution. The resolution chain is: CLI value,
-then the `DINKSTER_EXECUTION_PYTHON` environment variable, then the install's
-own venv when `--comfy-root` is set, then the current Python.
-
-The earlier names `--comfy-python` and `DINKSTER_COMFYUI_PYTHON` are retired
-with no aliases: `dinkster-serve`, `dinkster-port` and composition refuse them
-with a message pointing at this flag and variable.
-
-When `--comfy-root` is set, this is also the interpreter used to import the
-compatibility layer. Composition checks the imports named by the install's
-`requirements.txt` before starting any compatibility worker. A failure names
-the first unavailable module, the selected interpreter, and the resolution
-step that selected it.
+Selects the interpreter for first-party pack execution. If omitted, the server
+uses `$DINKSTER_EXECUTION_PYTHON`, then its own interpreter.
 
 ### CPU and Apple Silicon workers
 
 Workers select from their own PyTorch capabilities: CUDA/ROCm, XPU, MPS,
 then CPU. A GPU-less worker automatically enables ComfyUI's CPU memory
 policy before importing its nodes. The server interpreter remains torch-free.
-
-To force CPU execution, including on a GPU-equipped machine:
-
-```sh
-DINKSTER_ACCELERATOR=cpu python -m dinkster.serve --comfy-root /path/to/ComfyUI \
-  --execution-python /path/to/ComfyUI/.venv/bin/python
-```
 
 On Apple Silicon, install native arm64 PyTorch in the worker environment.
 MPS is selected automatically when available; `DINKSTER_ACCELERATOR=mps`
@@ -273,8 +237,8 @@ Contributor setup with `python scripts/develop.py setup --yes` selects
 `mac-arm64` on Apple Silicon and creates an isolated development snapshot.
 Use `python scripts/develop.py run -- COMMAND` for its tools and interpreter.
 
-`DINKSTER_ACCELERATOR` applies to the process and its children, including native
-inference and compatibility workers. Set it on each remote worker service or
+`DINKSTER_ACCELERATOR` applies to the process and its children, including
+inference workers. Set it on each remote worker service or
 cloud worker independently; the engine's hardware does not select a remote
 worker's device. Device selection does not change shared-memory or network
 value transport. Restart workers to change the selection. Raw `--cpu` remains
@@ -286,7 +250,7 @@ Syntax: `--comfy-arg=ARG` (repeatable), or bare `--comfy-arg` to clear.
 
 Default: the persisted `worker-comfy-args` setting, else no arguments.
 
-Adds one ComfyUI startup argument to every compat worker. Use the equals
+Adds one inference startup argument for pack workers. Use the equals
 form when the argument begins with `--`, and repeat the option for values:
 
 ```
@@ -301,16 +265,6 @@ rejects server-owned and memory/aimdo-owned flags listed in
 [settings-api.md](settings-api.md). The installed inference parser validates
 all forwarded arguments when the worker starts. Configure model locations
 in Dinkster rather than forwarding ComfyUI application options.
-
-### --legacy-pack
-
-Syntax: `--legacy-pack PATH` (repeatable).
-
-Default: none.
-
-Unmodified ComfyUI custom node pack (directory or single `.py`). Loads
-in the legacy quarantine worker and attributes as `comfy.<pack>`.
-Requires `--comfy-root` (or `$DINKSTER_COMFYUI_ROOT`).
 
 ### --strict-packs
 
@@ -493,7 +447,7 @@ powers of 1024). Example:
 ```
 
 Budgeted devices gate worker reservations through the memory governor and cap
-classic or AIMDO model residency in compat workers. Governor admission changes
+classic or AIMDO model residency in inference workers. Governor admission changes
 live; residency receives the current budget when a worker starts or reloads.
 `GET /memory/status` shows both values and whether a worker restart is pending.
 Unbudgeted devices admit and place freely. Each CLI entry overrides the

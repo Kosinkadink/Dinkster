@@ -33,6 +33,14 @@ from typing import Any, cast
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from dinkster_registry import Lockfile, artifact_digest
+from dinkster_registry_plan.compatibility import target_markers
+from dinkster_registry_plan.registry import (
+    NamedRegistry,
+    RegistryConfig,
+    StaticPackIndex,
+    read_registry_pack_locks,
+    resolve_release,
+)
 from dinkster_store.primitives import atomic_write, lock_file, read_bytes
 from dinkster_supervisor.environment_artifacts import (
     artifact_rows,
@@ -62,7 +70,6 @@ from dinkster_supervisor.environment_frontend import (
     verify_compiler_wheel,
     verify_frontend_wheel,
 )
-from dinkster_supervisor.environment_pack_metadata import REGISTRY, target_markers
 from dinkster_supervisor.environment_state import Channel, relative_file
 from dinkster_supervisor.environment_tools import tools_reference, validate_tools_manifest
 from dinkster_supervisor.security.signatures import canonical, sign_envelope, verify_envelope
@@ -71,13 +78,6 @@ from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name, parse_wheel_filename
 from packaging.version import Version
 
-from dinkster.registries import (
-    NamedRegistry,
-    RegistryConfig,
-    StaticPackIndex,
-    read_registry_pack_locks,
-    resolve_release,
-)
 from scripts.publish_environment_channel import validate_channel_tools
 
 PLATFORMS = {"linux-x86_64", "windows-x86_64", "macos-arm64"}
@@ -150,7 +150,7 @@ def _validate_registry(
         raise ValueError("pack selection requires exact Registry activation snapshots")
     proof = group["activation"]
     registry = NamedRegistry("", proof["registry"])
-    if registry.endpoint != REGISTRY:
+    if registry.endpoint != "https://registry.dinkster.org":
         raise ValueError("activation proof requires the approved official Registry identity")
     pack = group["name"].removeprefix("pack:")
     archive = objects[group["archive"]]

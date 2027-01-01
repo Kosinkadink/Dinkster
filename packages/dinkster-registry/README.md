@@ -8,7 +8,7 @@ registry client. The registry service is a separate project.
 From the repository root, use the contributor runtime:
 
 ```sh
-python scripts/develop.py setup --yes
+python scripts/develop.py setup --variant linux-nvidia --yes
 python scripts/develop.py run -- python -m pytest -q -n0 tests/test_artifact.py tests/test_install.py tests/test_installer.py
 ```
 
