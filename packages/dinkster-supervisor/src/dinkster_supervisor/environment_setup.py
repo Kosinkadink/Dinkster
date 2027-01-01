@@ -114,7 +114,7 @@ def plan_setup(args: argparse.Namespace) -> dict[str, object]:
     base = catalog.bases[variant]
     from .environment_hardware import setup_gpus
 
-    gpus = list(args.gpu) if args.gpu else setup_gpus(base, variant)
+    gpus = setup_gpus(base, variant, tuple(args.gpu))
     if getattr(args, "engine_release", None) not in (None, catalog.channel.engine_release) or (
         getattr(args, "base_id", None) not in (None, base_id)
     ):

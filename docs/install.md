@@ -46,12 +46,14 @@ See [saved file formats, targets and permissions](supported/server-api-and-execu
 
 On Windows, use `win-nvidia` or `win-nvidia-cu126`. On Apple Silicon, use
 `mac-arm64` without `--gpu`. Accelerator setup assigns compatible cards using
-Home's hardware checks. Automatic NVIDIA selection respects `CUDA_VISIBLE_DEVICES` and
+Home's hardware checks. NVIDIA selection respects `CUDA_VISIBLE_DEVICES` and
 `NVIDIA_VISIBLE_DEVICES`, including an empty visibility grant. If no usable
 card supports the requested NVIDIA build, setup refuses rather than silently
 running on CPU. To limit the engine to specific cards, pass `--gpu INDEX`
 or `--gpu GPU-UUID`, repeating the option for several cards. Setup records the
 selection; plain launch, `serve`, restart and updates keep that assignment.
+Explicit selections must support the build and stay within host visibility.
+Starting a saved NVIDIA assignment refuses if the host no longer grants its cards.
 CPU and Apple Silicon setup leave omitted GPU assignments empty.
 Setup prints the engine, Python/base,
 default packs, exact source and dependency-lock identities, installation paths,

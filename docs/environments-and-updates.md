@@ -634,10 +634,12 @@ PCI display-card facts distinguish no NVIDIA card from unknown driver facts.
 A failed check remains unknown rather than selecting CPU. Selection checks
 each card's driver and compute capability against the published manifests,
 prefers the newest compatible NVIDIA build and assigns its supported cards.
-Automatic selection respects NVIDIA and CUDA visibility restrictions by index
+Selection respects NVIDIA and CUDA visibility restrictions by index
 or GPU UUID. An empty restriction never grants all cards. CLI setup checks
 the requested accelerator variant and refuses when it has no usable card.
-Explicit setup `--gpu` choices remain explicit assignments. Subsequent starts
+Explicit setup `--gpu` choices must support the build and stay within host
+visibility. Runtime starts recheck NVIDIA assignments against the host's current
+visibility restrictions before launching. Subsequent starts
 without `--gpu` and updates preserve saved assignments, including empty ones;
 only first setup resolves an omitted assignment from hardware.
 Explicit catalog `--gpu` selections require every assigned card to support

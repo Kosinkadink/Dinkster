@@ -902,8 +902,8 @@ def install_generation(args: argparse.Namespace, result: dict[str, object]) -> i
         else:
             base_id = catalog.channel.base_for(variant)
             base = catalog.bases[variant]
-        if args.operation == "setup" and not args.gpu and custom is None and selection is None:
-            args.gpu = setup_gpus(base, variant)
+        if args.operation == "setup" and custom is None and selection is None:
+            args.gpu = setup_gpus(base, variant, tuple(args.gpu))
         parts = cast("list[dict[str, object]]", cast("dict[str, object]", base["archive"])["parts"])
         artifacts = cast("list[dict[str, object]]", catalog.engine["artifacts"])
         size = sum(cast("int", row["size"]) for row in (*parts, *artifacts))
@@ -2211,7 +2211,7 @@ def _runtime(args: argparse.Namespace, result: dict[str, object]) -> int:
     gpus = tuple(args.gpu) if args.operation == "start" else ()
     if args.operation == "start" and not args.gpu and binding is not None:
         gpus = tuple(cast("list[str]", binding["gpus"]))
-    validate_assignment(current, args.engine, port, gpus)
+    validate_assignment(current, args.engine, port, gpus, root=root)
     plan = [f"{args.operation} engine {args.engine} in snapshot {current}"]
     if args.operation == "start":
         if args.selected_packs:

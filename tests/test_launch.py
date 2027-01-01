@@ -422,6 +422,10 @@ def test_setup_plan_uses_target_defaults_and_bound_locks_without_acquiring_paylo
                             assert home_setup.setup_facts(root, "nightly", "fixture-cpu")[
                                 "gpus"
                             ] == ["1"]
+                            assert cli_main([*arguments, "--gpu", "0"]) == 1
+                            assert "not supported" in capsys.readouterr().err
+                            assert cli_main([*arguments, "--gpu", "GPU-1abc"]) == 0
+                            assert json.loads(capsys.readouterr().out)["gpus"] == ["GPU-1abc"]
                         monkeypatch.delenv("CUDA_VISIBLE_DEVICES")
                         monkeypatch.setenv("NVIDIA_VISIBLE_DEVICES", "GPU-1abc")
                         assert cli_main(arguments) == 0
@@ -442,6 +446,8 @@ def test_setup_plan_uses_target_defaults_and_bound_locks_without_acquiring_paylo
                         monkeypatch.setattr(hardware, "detect_graphics_cards", lambda: cards)
                         monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
                         assert cli_main(arguments) == 1
+                        assert "not supported" in capsys.readouterr().err
+                        assert cli_main([*arguments, "--gpu", "0"]) == 1
                         assert "not supported" in capsys.readouterr().err
                     if mode == "json":
                         intact = dict(files)
