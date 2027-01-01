@@ -31,7 +31,7 @@ from dinkster_store.machine_authority import (
     require_software_authority,
 )
 
-from .registries import parse_registry_spec
+from .registries import parse_install_selection
 
 
 def add_pack_install_routes(
@@ -81,11 +81,12 @@ def add_pack_install_routes(
         selections: list[str] = []
         for item in body.packs:
             pack, version = item.pack, item.version
-            if parse_registry_spec(f"{pack}@{version}") != (pack, version):
+            selection = f"{pack}@{version if version is not None else 'compatible'}"
+            if parse_install_selection(selection) != (pack, version):
                 raise EndpointError(
-                    400, "invalid-request", "pack must be canonical and version exact"
+                    400, "invalid-request", "pack must be canonical and version exact or null"
                 )
-            selections.append(f"{pack}@{version}")
+            selections.append(selection)
         if len({selection.partition("@")[0] for selection in selections}) != len(selections):
             raise EndpointError(400, "invalid-request", "pack selections must be unique")
         async with session(request) as continuation:

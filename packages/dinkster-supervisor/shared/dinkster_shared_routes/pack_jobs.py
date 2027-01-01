@@ -34,7 +34,7 @@ READBACK_PATHS = frozenset(
 @dataclass(frozen=True)
 class PackSelection:
     pack: str
-    version: str
+    version: str | None
 
 
 @dataclass(frozen=True)
@@ -46,7 +46,7 @@ class PrepareBody:
 
     def __post_init__(self) -> None:
         if not 1 <= len(self.packs) <= 64:
-            raise ValueError("packs must contain 1 to 64 exact selections")
+            raise ValueError("packs must contain 1 to 64 selections")
         if not self.project or self.revision < 1:
             raise ValueError("Supply an explicit project and its observed revision")
         if self.scope not in {"every-project", "only-project"}:
@@ -277,7 +277,7 @@ class PackJobRequest:
                 or self.confirmation is not None
                 or self.scope is None
             ):
-                raise ValueError("Supply exact packs and an observed project revision.")
+                raise ValueError("Supply pack selections and an observed project revision.")
         elif (
             not self.preparation
             or self.project is not None

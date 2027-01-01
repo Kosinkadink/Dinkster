@@ -2739,7 +2739,7 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
                 "--root", type=Path, default=argparse.SUPPRESS, help="managed environment root"
             )
     packs_plan = commands.add_parser("packs-plan", help="retain exact additive software inputs")
-    packs_plan.add_argument("packs", nargs="+", metavar="PACK@VERSION")
+    packs_plan.add_argument("packs", nargs="+", metavar="PACK@VERSION|PACK@compatible")
     packs_plan.add_argument("--output", type=Path, required=True)
     packs_plan.add_argument("--project", help="authoritative library project ID")
     packs_plan.add_argument("--revision", type=int, help="observed library project revision")

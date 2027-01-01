@@ -303,8 +303,13 @@
   `python -m dinkster.serve --generation /absolute/environment/builds/N --allow-pack-install`
   or the inherited `DINKSTER_ALLOW_PACK_INSTALL=1` setting. Without opt-in the
   routes do not exist. Home must open the native managed installation to bind
-  its private installation manager. Prepare requires exact pack versions, an
-  explicit project, its observed revision and the chosen scope. It retains a review
+  its private installation manager. Prepare requires an explicit project, its
+  observed revision and the chosen scope. Send an exact version for an explicit
+  selection or `version: null` for a missing workflow pack. The latter refuses
+  to replace an installed pack. It resolves a runtime-compatible release from the
+  configured registry and shows the exact selection for confirmation. Check the
+  workflow again after installation: a runtime lock cannot prove that a node or
+  sampler is available. Prepare retains a review
   for 15 minutes. For only this project, Home chooses a unique sibling of the source
   installation under the same parent, retaining its wheel store and library. The
   browser supplies no destination or new filesystem grant. Review and cancellation
@@ -727,7 +732,8 @@
   software review in a new host-owned disposable directory outside the
   project and shared store. It reports source/dependency locks, retained engine,
   base and placement, wheel downloads and isolation size without a snapshot
-  journal or activation. Exact selections can add or replace published packs
+  journal or activation. Use `PACK@compatible` to review a missing pack against
+  this engine, base and variant. Exact selections can add or replace published packs
   from any configured registry, not just first-party packs. Replacements use
   recorded registry provenance unless an explicit registry is selected; unrelated
   packs retain their source identities and dependency locks.
