@@ -61,8 +61,13 @@ def frontend_reference(value: object) -> dict[str, object]:
     return row
 
 
-def resolve_frontend(version: str) -> dict[str, object]:
+def resolve_frontend(version: str, *, engine: dict[str, object] | None = None) -> dict[str, object]:
     """Select a published wheel and read its API declaration from verified bytes."""
+    embedded = select_frontend(engine) if engine is not None else None
+    if embedded and str(embedded["url"]).startswith(STAGING_ROOT + "/"):
+        if version != embedded["version"]:
+            raise EnvironmentError("select the complete matching development release")
+        return embedded
     if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:\.dev[0-9]+)?", version) is None:
         raise EnvironmentError("frontend version must be an exact published release version")
     document = json.loads(

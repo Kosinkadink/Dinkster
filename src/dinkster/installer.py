@@ -29,21 +29,14 @@ under a running server folds into the pack hot-reload work.
 from __future__ import annotations
 
 import hashlib
-import http.client
 import json
-import logging
 import os
 import platform
 import shutil
-import ssl
 import subprocess
 import sys
 import tempfile
-import time
 import tomllib
-import urllib.error
-import urllib.parse
-import urllib.request
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -61,6 +54,14 @@ from dinkster_registry import (
     plan,
 )
 from dinkster_registry.artifact import MANIFEST_FILENAME, build_artifact, unpack_artifact
+from dinkster_registry_plan.transport import DEFAULT_REGISTRY_TIMEOUT as DEFAULT_REGISTRY_TIMEOUT
+from dinkster_registry_plan.transport import RegistryFetcher as RegistryFetcher
+from dinkster_registry_plan.transport import (
+    http_registry_fetcher as http_registry_fetcher,
+)
+from dinkster_registry_plan.transport import (
+    read_registry_response as read_registry_response,
+)
 from dinkster_schema import canonical_claim, canonical_name
 from dinkster_security.documents import Release as SecurityRelease
 from dinkster_security.host import SecurityHost
@@ -92,7 +93,6 @@ from .storelock import StoreLockTimeout, hold_lock
 
 if TYPE_CHECKING:
     from .compose import PackSpec
-    from .registries import StaticPackIndex
 
 LOCAL_PUBLISHER = "local"
 """Publisher id for unpublished packs installed from local directories.
@@ -152,15 +152,6 @@ PinHasher = Callable[[Sequence[str]], "tuple[str, ...]"]
 (``name==version --hash=<algo>:<digest> ...``). A network operation
 against the package index; injectable so snapshot tests never reach it."""
 
-RegistryFetcher = Callable[[LockedPack], bytes]
-"""(entry) -> the artifact archive bytes the entry pins, from a registry.
-The fetcher only moves bytes; ``acquire`` verifies them against the
-entry's recorded digest before anything is admitted to the store, so a
-lying or stale registry can never substitute different bytes. Injectable
-so tests need no network; :func:`http_registry_fetcher` is the real one."""
-
-DEFAULT_REGISTRY_TIMEOUT = 60.0
-
 
 def _is_registry_source(source: str) -> bool:
     """Whether a lockfile source names a registry release (the bare
@@ -175,101 +166,6 @@ def require_development_sources(target: Lockfile) -> None:
             "registry.managed-generation-required: published packs require reviewed "
             "base/variant locks and managed snapshot plan/apply: " + ", ".join(published)
         )
-
-
-def read_registry_response(
-    request: urllib.request.Request, *, timeout: float, limit: int | None = None
-) -> tuple[bytes, str]:
-    """Retry interrupted GETs, leaving HTTP and payload validation to the caller."""
-    logger = logging.getLogger(__name__)
-    host = urllib.parse.urlsplit(request.full_url).hostname
-    attempt = 1
-    while True:
-        logger.info("Registry GET %s attempt %d/3", host, attempt)
-        try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
-                payload = response.read(limit)
-                warning = response.headers.get("Warning", "")
-        except urllib.error.HTTPError:
-            raise
-        except (
-            OSError,
-            urllib.error.URLError,
-            http.client.IncompleteRead,
-        ) as exc:
-            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
-            if not isinstance(
-                reason, (TimeoutError, ConnectionError, ssl.SSLEOFError, http.client.IncompleteRead)
-            ):
-                raise
-            logger.warning(
-                "Registry GET %s attempt %d/3 interrupted (%s); %s",
-                host,
-                attempt,
-                type(reason).__name__,
-                "retrying" if attempt < 3 else "exhausted",
-            )
-            if attempt == 3:
-                raise
-            time.sleep(attempt)
-            attempt += 1
-        else:
-            if attempt > 1:
-                logger.warning("Registry GET %s attempt %d/3 completed", host, attempt)
-            return payload, warning
-
-
-def http_registry_fetcher(
-    endpoint: str,
-    *,
-    token: str = "",
-    timeout: float = DEFAULT_REGISTRY_TIMEOUT,
-    index: StaticPackIndex | None = None,
-) -> RegistryFetcher:
-    """Acquire a hash-pinned wheel using only the registry's static prefix."""
-    from .registries import (
-        NamedRegistry,
-        StaticPackIndex,
-        static_pack_release,
-        static_release_wheel,
-    )
-
-    base = endpoint.rstrip("/")
-    if not base.startswith(("http://", "https://")):
-        raise InstallError(f"registry endpoint {endpoint!r} must be an http(s) URL")
-    index = index or StaticPackIndex()
-
-    def fetch(entry: LockedPack) -> bytes:
-        headers = {"User-Agent": "dinkster-pack"}
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        try:
-            registry = NamedRegistry("", base)
-            fields = static_pack_release(
-                registry, entry.pack, entry.version, timeout=timeout, token=token, index=index
-            )
-            wheel, digest = static_release_wheel(registry, fields)
-            if digest != entry.artifact_digest:
-                raise ValueError("wheel.digest-mismatch: index differs from locked release")
-            request = urllib.request.Request(wheel.url, headers=headers)
-            data, _ = read_registry_response(request, timeout=timeout, limit=wheel.size + 1)
-            if len(data) != wheel.size or hashlib.sha256(data).hexdigest() != wheel.sha256:
-                raise ValueError("wheel.hash-mismatch: bytes differ from published size or sha256")
-            if artifact_digest(data) != entry.artifact_digest:
-                raise ValueError("wheel.digest-mismatch: bytes differ from locked release")
-            return data
-        except (
-            OSError,
-            urllib.error.URLError,
-            http.client.IncompleteRead,
-            ValueError,
-            InstallError,
-        ) as exc:
-            raise InstallError(
-                f"registry download of {entry.pack}@{entry.version} from {base} failed: {exc}"
-            ) from exc
-
-    return fetch
 
 
 def _digest_hex(digest: str) -> str:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import re
+import os
 import shutil
 import subprocess
 import sys
@@ -21,8 +21,10 @@ from time import monotonic
 from typing import Any, cast
 from uuid import UUID
 
+from dinkster_registry import InstallError
 from dinkster_store import object_path, pack_archive_path
 from dinkster_store.primitives import open_read, read_bytes, read_text
+from dinkster_workers.provision import ProvisionError
 
 from .environment_adoption import dependency_comparison, standalone_inputs
 from .environment_artifacts import (
@@ -500,7 +502,7 @@ def _recover_pending(root: Path, *, locked_store: Path | None = None) -> None:
                 recover_activation(root, path)
 
 
-def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
+def install_generation(args: argparse.Namespace, result: dict[str, object]) -> int:
     root = Path(args.root).resolve()
     offline = getattr(args, "offline", False)
     if offline and (args.from_scratch or args.catalog_lock is None or not args.pack_lock):
@@ -639,11 +641,9 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
         if previous_root is not None
         else ()
     )
-    for choice in getattr(args, "inference_pack", ()):
-        match = re.fullmatch(r"([a-z0-9][a-z0-9_-]*)=(auto|isolated)", choice)
-        if match is None:
-            raise EnvironmentError("--inference-pack requires PACK=auto or PACK=isolated")
-        pack, placement = match.groups()
+    from .environment_inference import inference_placements
+
+    for pack, placement in inference_placements(getattr(args, "inference_pack", ())).items():
         if placement == "isolated":
             isolated_inference.add(pack)
         else:
@@ -844,16 +844,9 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
     else:
         assert catalog is not None
         if frontend_version:
-            from .environment_downloads import STAGING_ROOT
             from .environment_frontend import resolve_frontend, select_frontend
 
-            embedded = select_frontend(catalog.engine)
-            if embedded and str(embedded["url"]).startswith(STAGING_ROOT + "/"):
-                if frontend_version != embedded["version"]:
-                    raise EnvironmentError("select the complete matching development release")
-                selected_frontend = embedded
-            else:
-                selected_frontend = resolve_frontend(frontend_version)
+            selected_frontend = resolve_frontend(frontend_version, engine=catalog.engine)
             approval = (
                 "sha256:"
                 + hashlib.sha256(json.dumps(selected_frontend, sort_keys=True).encode()).hexdigest()
@@ -922,29 +915,6 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
             missing_bytes = sum(cast("int", row["size"]) for row in inputs if not row["cached"])
             result["runtimeInputs"] = inputs
             result["runtimeDownloadBytes"] = missing_bytes
-            if args.operation == "setup" and (args.estimate_packs or args.pack_estimate_identity):
-                from .environment_pack_metadata import default_pack_bound
-
-                bound = None
-                try:
-                    if args.offline:
-                        raise ValueError("Default pack estimates require online metadata")
-                    bound = default_pack_bound(catalog, variant, store, inference=inference)
-                except (OSError, ValueError, KeyError, TypeError) as exc:
-                    result["packEstimateError"] = str(exc)
-                expected = args.pack_estimate_identity
-                if expected and (bound is None or bound["identity"] != expected):
-                    result["errorCode"] = "plan-changed"
-                    raise EnvironmentError("Default pack metadata changed; review a new setup plan")
-                if bound is not None:
-                    result["packEstimateIdentity"] = bound["identity"]
-                    result["downloadEstimate"] = {
-                        "kind": "upper-bound",
-                        "bytes": missing_bytes + cast("int", bound["bytes"]),
-                        "reason": "Runtime and default-pack download upper bound. Includes all "
-                        "locked wheel alternatives before interpreter selection, including "
-                        "packages the runtime may already supply. Not expanded installation size.",
-                    }
             plan.append(f"runtime cache: {missing_bytes} bytes missing; pack payloads are separate")
             plan.extend(
                 f"runtime input {row['path']}: sha256:{row['sha256']} "
@@ -1435,7 +1405,10 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
                             else acquire_pack_locks(catalog, variant, store)
                         )
                     stage_pack_sources(
-                        scratch, catalog_lock=catalog_lock, artifacts=source_artifacts
+                        scratch,
+                        catalog_lock=catalog_lock,
+                        artifacts=source_artifacts,
+                        require_defaults=getattr(args, "require_defaults", False),
                     )
             revalidate()
             target = next_generation(root)
@@ -2581,7 +2554,7 @@ def _source_operation(args: argparse.Namespace, result: dict[str, object]) -> in
         ]
     )
     with acquired_source_engine(selected) as acquired:
-        return _install(acquired, result)
+        return install_generation(acquired, result)
 
 
 def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
@@ -2774,6 +2747,10 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     doctor.add_argument("--progress", type=Path, help="atomically publish check observations")
     setup = commands.add_parser("setup", help="build and activate a first offline snapshot")
     setup.add_argument("--offline", action="store_true", help="use cached published inputs only")
+    setup.add_argument("--registry", default=os.environ.get("DINKSTER_REGISTRY", ""))
+    setup.add_argument(
+        "--registries", type=Path, default=os.environ.get("DINKSTER_REGISTRIES") or None
+    )
     setup.add_argument(
         "--estimate-packs", action="store_true", help="read default pack payload metadata"
     )
@@ -3202,7 +3179,27 @@ def _run(args: argparse.Namespace) -> int:
 
                     preparation_progress(f"planning-{args.operation}")
                     with acquired_source_engine(args) as selected:
-                        code = _install(selected, result)
+                        if (
+                            args.operation == "setup"
+                            and not args.from_scratch
+                            and args.catalog_lock is None
+                            and args.artifacts is None
+                            and not args.pack_lock
+                            and args.adopt_from is None
+                            and args.variants is None
+                            and args.engine_source is None
+                        ):
+                            from .environment_setup import apply_setup, plan_setup
+
+                            proposal = plan_setup(selected)
+                            result.update(proposal, status="planned")
+                            code = (
+                                apply_setup(selected, proposal, result)
+                                if _confirmed(selected, cast("list[str]", proposal["plan"]))
+                                else 0
+                            )
+                        else:
+                            code = install_generation(selected, result)
                 elif args.operation in {"restore", "restore-previous", "rollback"}:
                     preparation_progress(f"planning-{args.operation}")
                     code = (
@@ -3227,7 +3224,7 @@ def _run(args: argparse.Namespace) -> int:
 
                     preparation_progress("planning-develop")
                     with acquired_development_sources(args) as selected:
-                        code = _install(selected, result)
+                        code = install_generation(selected, result)
                 elif args.operation == "packs-apply":
                     result.update(
                         apply_pack_install(args.root, args.input, args.approval, scope=args.scope)
@@ -3324,7 +3321,14 @@ def _run(args: argparse.Namespace) -> int:
             admission = applied_root / "builds" / str(result["current"]) / "inference-process.json"
             if admission.is_file():
                 result["inferenceAdmission"] = read_document(admission)
-    except (OSError, ValueError, RuntimeError, PreparationCancelled) as exc:
+    except (
+        OSError,
+        ValueError,
+        RuntimeError,
+        InstallError,
+        ProvisionError,
+        PreparationCancelled,
+    ) as exc:
         from dinkster_library import LibraryError
 
         if isinstance(exc, RuntimeError) and not isinstance(exc, LibraryError):
@@ -3334,10 +3338,13 @@ def _run(args: argparse.Namespace) -> int:
             status="cancelled" if isinstance(exc, PreparationCancelled) else "error",
             error=str(exc),
         )
+        if getattr(args, "pack_estimate_identity", None):
+            result["errorCode"] = "plan-changed"
         if isinstance(exc, MoveRefused):
             result["errorCode"] = exc.code
         if isinstance(exc, EnvironmentError) and exc.reason is not None:
             result["reason"] = exc.reason
+            result.setdefault("errorCode", exc.reason.get("code"))
     if args.operation == "security" and args.security_action in {"fix-one", "fix-all"}:
         try:
             result["current"] = read_current(args.root)

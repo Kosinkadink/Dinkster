@@ -1,4 +1,4 @@
-"""Registry review shipped with the supervisor, executed by the engine interpreter."""
+"""Supervisor registry review using target release and interpreter facts."""
 
 from __future__ import annotations
 
@@ -13,7 +13,8 @@ from dinkster_store.primitives import read_bytes, read_text
 from packaging.markers import default_environment
 from packaging.utils import parse_wheel_filename
 
-from dinkster.registries import (
+from dinkster_registry_plan.compatibility import target_markers
+from dinkster_registry_plan.registry import (
     DEFAULT_REGISTRIES_FILENAME,
     RegistryConfig,
     StaticPackIndex,
@@ -78,12 +79,7 @@ def _cmd_plan_registry_sources(args: argparse.Namespace) -> None:
         if base_path.is_file():
             try:
                 base = validate_manifest(read_bytes(base_path), args.base_id, args.variant)
-                python = cast("str", base["python"])
-                markers.update(
-                    python_full_version=python,
-                    python_version=".".join(python.split(".")[:2]),
-                    implementation_version=python,
-                )
+                markers.update(target_markers(base))
             except (OSError, ValueError) as exc:
                 raise InstallError(f"target interpreter metadata refused: {exc}") from exc
     skipped: list[str] = []

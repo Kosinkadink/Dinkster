@@ -554,7 +554,31 @@ def validate_installed_sampling(generation: Path, sources: dict[str, object]) ->
     validate_sampling(sources, inference)
 
 
-def stage_pack_sources(generation: Path, *, catalog_lock: Path, artifacts: Path) -> tuple[str, ...]:
+def validate_required_packs(
+    sources: dict[str, object], required: object, unavailable: dict[str, str]
+) -> None:
+    if not isinstance(required, list) or not all(
+        isinstance(name, str) for name in cast("list[object]", required)
+    ):
+        raise EnvironmentError("target registry preparation returned invalid required packs")
+    admitted = cast("list[dict[str, str]]", sources["packs"])
+    missing = set(cast("list[str]", required)) - {
+        row["pack"] for row in admitted if row["publisher"] == "dinkster"
+    }
+    if missing:
+        details = "; ".join(
+            f"{name}: {unavailable.get(name, 'not selected').removeprefix(name + ': ')}"
+            for name in sorted(missing)
+        )
+        raise EnvironmentError(
+            f"Standard setup requires compatible quickstart packs: {details}. "
+            "Check the registry connection and retry setup."
+        )
+
+
+def stage_pack_sources(
+    generation: Path, *, catalog_lock: Path, artifacts: Path, require_defaults: bool = False
+) -> tuple[str, ...]:
     """Run source admission in the unsealed target, never in the supervisor interpreter."""
     if not all(path.is_absolute() for path in (generation, catalog_lock, artifacts)):
         raise EnvironmentError("source staging requires absolute snapshot, lock and cache paths")
@@ -599,6 +623,28 @@ def stage_pack_sources(generation: Path, *, catalog_lock: Path, artifacts: Path)
         raise EnvironmentError(f"pack source staging refused: {details}")
     if not (generation / "dinkster.lock").is_file():
         raise EnvironmentError("pack source staging did not write the installed source lock")
+    if require_defaults:
+        from dinkster_registry_plan.registry import default_pack_selection
+
+        declaration = subprocess.run(
+            [
+                str(interpreter(generation)),
+                "-I",
+                "-B",
+                "-c",
+                "import importlib.resources; "
+                "print(importlib.resources.files('dinkster')"
+                ".joinpath('default-packs.toml').read_text())",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if declaration.returncode:
+            raise EnvironmentError(
+                "target default pack declaration refused: " + declaration.stderr.strip()
+            )
+        _, required = default_pack_selection(declaration.stdout)
+        validate_required_packs(read_document(generation / "dinkster.lock"), required, {})
     if "dinkster-sampling" in names:
         validate_installed_sampling(generation, read_document(generation / "dinkster.lock"))
     return tuple(cast("list[str]", names))
@@ -879,24 +925,8 @@ def prepare_registry_inputs(
             )
         selected_sources = read_document(catalog)
         admitted = cast("list[dict[str, str]]", selected_sources["packs"])
-        required = sources.get("requiredPacks", [])
-        if not isinstance(required, list) or not all(
-            isinstance(name, str) for name in cast("list[object]", required)
-        ):
-            raise EnvironmentError("target registry preparation returned invalid required packs")
         unavailable = cast("dict[str, str]", unavailable)
-        missing = set(cast("list[str]", required)) - {
-            row["pack"] for row in admitted if row["publisher"] == "dinkster"
-        }
-        if missing:
-            details = "; ".join(
-                f"{name}: {unavailable.get(name, 'not selected').removeprefix(name + ': ')}"
-                for name in sorted(missing)
-            )
-            raise EnvironmentError(
-                f"Standard setup requires compatible quickstart packs: {details}. "
-                "Check the registry connection and retry setup."
-            )
+        validate_required_packs(selected_sources, sources.get("requiredPacks", []), unavailable)
         validate_installed_sampling(scratch / "engine", selected_sources)
         if reviewed is not None:
             # Claims are derived from the digest-checked wheel during admission.

@@ -256,7 +256,7 @@ def validate_base_requirements(
         implementation_version=str(python),
     )
     if packages is not None:
-        from .environment_pack_metadata import target_markers
+        from dinkster_registry_plan.compatibility import target_markers
 
         environment.update(target_markers(base))
     extras = {name: {""} for name in requirements}

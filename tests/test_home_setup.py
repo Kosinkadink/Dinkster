@@ -480,6 +480,10 @@ environment_move.preparation_progress = progress
         installed = await home_setup.environment_command(
             root,
             "setup",
+            "--catalog-lock",
+            fixture["catalogLock"],
+            "--artifacts",
+            fixture["artifacts"],
             "--variant",
             "fixture-cpu",
             "--data",
@@ -1507,6 +1511,10 @@ environment_state.preparation_progress = progress
         installed = await home_setup.environment_command(
             root,
             "setup",
+            "--catalog-lock",
+            fixture["catalogLock"],
+            "--artifacts",
+            fixture["artifacts"],
             "--channel",
             "nightly",
             "--variant",
@@ -1685,6 +1693,10 @@ observed.preparation_progress = progress
         installed = await home_setup.environment_command(
             root,
             "setup",
+            "--catalog-lock",
+            fixture["catalogLock"],
+            "--artifacts",
+            fixture["artifacts"],
             "--channel",
             "nightly",
             "--variant",
@@ -2208,6 +2220,15 @@ environment.preparation_progress = progress
 """
                 )
             arguments = environment_script(arguments, script + "environment.main()")
+            # This fixture isolates runtime transactions from default-pack planning.
+            if "setup" in arguments:
+                arguments = (
+                    *arguments,
+                    "--catalog-lock",
+                    fixture["catalogLock"],
+                    "--artifacts",
+                    fixture["artifacts"],
+                )
         return await launch(executable, *arguments, **kwargs)
 
     monkeypatch.setattr(home_setup.asyncio, "create_subprocess_exec", signed_process)
@@ -2465,6 +2486,9 @@ def test_held_library_preserves_read_only_facts_and_refuses_start_without_acquis
         home_setup, "detect_graphics_cards", lambda: None if unavailable == "hardware" else []
     )
     monkeypatch.setattr(home_setup, "library_engine", lambda _: "other installation/main")
+    monkeypatch.setattr(
+        "dinkster_supervisor.environment_state.library_engine", lambda _: "other installation/main"
+    )
 
     def no_build(*args: object, **kwargs: object) -> None:
         raise ValueError("metadata unavailable")

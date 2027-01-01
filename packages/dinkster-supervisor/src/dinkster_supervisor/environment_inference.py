@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -18,6 +19,17 @@ from .environment_state import EnvironmentError
 from .git_sources import fetched_git_source
 
 INFERENCE_REPOSITORY = "https://github.com/Kosinkadink/dinkster-inference.git"
+
+
+def inference_placements(choices: Sequence[str]) -> dict[str, str]:
+    placements: dict[str, str] = {}
+    for choice in choices:
+        match = re.fullmatch(r"([a-z0-9][a-z0-9_-]*)=(auto|isolated)", choice)
+        if match is None:
+            raise EnvironmentError("--inference-pack requires PACK=auto or PACK=isolated")
+        pack, placement = match.groups()
+        placements[pack] = placement
+    return placements
 
 
 def locked_inference(request: str, engine: dict[str, Any], variant: str) -> dict[str, Any]:

@@ -711,7 +711,10 @@ def test_tools_archive_runs_from_relocated_path_without_host_tools(
             "-I",
             "-c",
             "import importlib.util; assert importlib.util.find_spec('torch') is None; "
-            "assert importlib.util.find_spec('dinkster') is None",
+            "assert importlib.util.find_spec('dinkster') is None; "
+            "assert importlib.util.find_spec('dinkster_api') is None; "
+            "from dinkster_supervisor.environment_setup import plan_setup; "
+            "from dinkster_registry_plan.registry import plan_registry_sources",
         ],
         env=environment,
         cwd=tmp_path,

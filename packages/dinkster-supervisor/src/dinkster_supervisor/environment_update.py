@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+import sys
 import tempfile
 from copy import deepcopy
 from pathlib import Path
@@ -22,7 +23,6 @@ from .environment_state import (
     EnvironmentError,
     Generation,
     content_digest,
-    interpreter,
     read_current,
     read_document,
     update_selection_identity,
@@ -62,7 +62,7 @@ def review_registry(
         write_document(scratch / selected.name, installed)
         result = subprocess.run(
             [
-                str(interpreter(source)),
+                sys.executable,
                 "-I",
                 "-B",
                 str(dinkster_registry_plan.COMMAND),

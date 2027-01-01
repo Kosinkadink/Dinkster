@@ -60,6 +60,7 @@ def test_library_initialization_creates_default_mounts(tmp_path: Path) -> None:
         "newer-variant-inference",
         "missing-locks",
         "no-defaults",
+        "empty-defaults",
         "offline",
         "offline-metadata",
         "offline-registry",
@@ -104,7 +105,7 @@ def test_setup_plan_uses_target_defaults_and_bound_locks_without_acquiring_paylo
             _artifact("dinkster_inference-0.1.2-py3-none-any.whl", b"inference")
         )
     if mode != "no-defaults":
-        engine["defaultPacks"] = defaults
+        engine["defaultPacks"] = {} if mode == "empty-defaults" else defaults
     previous = mirror / "engine" / channel["engine"]["release"][7:]
     payload = _json(engine)
     release = hashlib.sha256(payload).hexdigest()
@@ -274,9 +275,13 @@ def test_setup_plan_uses_target_defaults_and_bound_locks_without_acquiring_paylo
         elif mode == "offline-registry":
             assert code == 1
             assert "example-pack" in captured.err and "other-pack" in captured.err
-        elif mode == "no-defaults":
+        elif mode in {"no-defaults", "empty-defaults"}:
             assert code == 1
-            assert "target engine has no default pack declaration" in captured.err
+            assert (
+                "no location supplied an intact expected artifact manifest"
+                if mode == "empty-defaults"
+                else "target engine has no default pack declaration"
+            ) in captured.err
             assert requests == []
         elif mode == "missing-locks":
             assert code == 1
@@ -328,9 +333,8 @@ def test_setup_plan_uses_target_defaults_and_bound_locks_without_acquiring_paylo
                     "cached-pack",
                     "locked-alternatives",
                 }:
-                    from dinkster_supervisor import environment, environment_pack_metadata
+                    from dinkster_supervisor import environment
 
-                    monkeypatch.setattr(environment_pack_metadata, "REGISTRY", endpoint)
                     query = [
                         "--root",
                         str(root),
@@ -343,12 +347,15 @@ def test_setup_plan_uses_target_defaults_and_bound_locks_without_acquiring_paylo
                         "nightly",
                         "--variant",
                         "fixture-cpu",
+                        "--registries",
+                        str(registry_file),
                         "--estimate-packs",
                         "--plan",
                         "--json",
                     ]
                     assert environment.run(environment.argument_parser().parse_args(query)) == 0
                     bounded = json.loads(capsys.readouterr().out)
+                    assert {key: bounded[key] for key in result} == result
                     assert bounded["downloadEstimate"]["kind"] == "upper-bound"
                     expected_pack_bytes = {
                         "cached-pack": 10,
@@ -396,13 +403,12 @@ def test_setup_plan_uses_target_defaults_and_bound_locks_without_acquiring_paylo
                             files[path] = _json(document)
                             assert (
                                 environment.run(environment.argument_parser().parse_args(query))
-                                == 0
+                                == 1
                             )
                             invalid = json.loads(capsys.readouterr().out)
-                            assert invalid.get("downloadEstimate") is None, malformed
-                            assert (
-                                invalid["runtimeDownloadBytes"] == bounded["runtimeDownloadBytes"]
-                            )
+                            assert invalid["status"] == "error", malformed
+                            assert cli_main(arguments) == 1
+                            assert invalid["error"] in capsys.readouterr().err
                         files.clear()
                         files.update(intact)
                         for path in list(files):
@@ -414,11 +420,11 @@ def test_setup_plan_uses_target_defaults_and_bound_locks_without_acquiring_paylo
                         assert changed["errorCode"] == "plan-changed"
                         assert (
                             environment.run(environment.argument_parser().parse_args(query[:-2]))
-                            == 0
+                            == 1
                         )
                         unavailable = json.loads(capsys.readouterr().out)
                         assert unavailable.get("downloadEstimate") is None
-                        assert unavailable["packEstimateError"]
+                        assert unavailable["error"]
         assert all(path.endswith(".json") for path, _ in requests)
         if mode.startswith("offline"):
             assert requests == []
@@ -572,7 +578,22 @@ def test_managed_source_registry_plan_uses_target_distribution_versions(tmp_path
 
 @pytest.mark.parametrize(
     "mode",
-    ["online", "offline", "offline-archive", "offline-missing", "offline-corrupt", "offline-lock"],
+    [
+        "online",
+        "supervisor",
+        "home",
+        "home-cancel",
+        "home-changed-lock",
+        "required-missing",
+        "required-publisher",
+        "home-required-missing",
+        "home-required-publisher",
+        "offline",
+        "offline-archive",
+        "offline-missing",
+        "offline-corrupt",
+        "offline-lock",
+    ],
 )
 def test_setup_yes_builds_the_approved_registry_sources_with_the_supervisor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd, mode: str
@@ -620,13 +641,24 @@ def test_setup_yes_builds_the_approved_registry_sources_with_the_supervisor(
     def wheel(*args, **kwargs):
         if kwargs.get("engine"):
             kwargs["pack_tools"] = True
-        return original_wheel(*args, **kwargs)
+        path = original_wheel(*args, **kwargs)
+        if kwargs.get("engine"):
+            import zipfile
+
+            required = "missing-nodes" if mode.endswith("required-missing") else "demo-nodes"
+            declaration = f'required = ["{required}"]\n[packs]\ndemo-nodes = "1.2.3"\n' + (
+                'missing-nodes = "1.0.0"\n' if required == "missing-nodes" else ""
+            )
+            with zipfile.ZipFile(path, "a") as archive:
+                archive.writestr("dinkster/default-packs.toml", declaration)
+        return path
 
     monkeypatch.setattr(publisher, "standalone_tree", standalone)
     monkeypatch.setattr(publisher, "canonical_json", canonical_json)
     monkeypatch.setattr(publisher, "wheel", wheel)
     for variable in ("XDG_DATA_HOME", "LOCALAPPDATA", "DINKSTER_HOME"):
         monkeypatch.setenv(variable, str(tmp_path / "user-data"))
+    monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", str(tmp_path / "library"))
     port = free_port()
     fixture = publisher.build(tmp_path / "release", "fixture-cpu", port)
     mirror, root, store = (Path(fixture[key]) for key in ("mirror", "root", "store"))
@@ -646,13 +678,16 @@ def test_setup_yes_builds_the_approved_registry_sources_with_the_supervisor(
     source = wheel_pack(tmp_path / "pack")
     (source / "locales/en.json").write_text("{}\n")
     manifest = source / "dinkster-pack.toml"
+    publisher_name = "demo" if mode.endswith("required-publisher") else "dinkster"
     manifest.write_text(
-        manifest.read_text().replace('requires = ["demo-core>=2"]', "requires = []")
+        manifest.read_text()
+        .replace('requires = ["demo-core>=2"]', "requires = []")
+        .replace('publisher = "demo"', f'publisher = "{publisher_name}"')
     )
     build_pack_archive(source, tmp_path / "pack-wheels")
     pack = tmp_path / "pack-wheels/demo_nodes-1.2.3-py3-none-any.whl"
     payload = pack.read_bytes()
-    entry = LockedPack("demo-nodes", "1.2.3", artifact_digest(payload), "demo", ())
+    entry = LockedPack("demo-nodes", "1.2.3", artifact_digest(payload), publisher_name, ())
     row = _static_release(entry, payload)
     row["engine"] = ">=0.0.2"
     dependency = publisher.wheel(tmp_path / "pack-wheels", "demo_dependency", "2.0", 19)
@@ -722,7 +757,8 @@ def test_setup_yes_builds_the_approved_registry_sources_with_the_supervisor(
         endpoint = f"http://127.0.0.1:{server.server_port}"
         cached_pack: Path | None = None
         missing_runtime: Path | None = None
-        if mode != "online":
+        offline = mode.startswith("offline")
+        if offline:
             from dinkster.registries import (
                 NamedRegistry,
                 RegistryConfig,
@@ -816,35 +852,188 @@ def test_setup_yes_builds_the_approved_registry_sources_with_the_supervisor(
             return
         # The registry must already be listening when choosing the supervisor's port.
         port = free_port()
-        code = cli_main(
-            [
-                "setup",
-                "--data",
-                str(store),
-                "--variant",
-                "fixture-cpu",
-                "--channel",
-                "nightly",
-                "--mirror",
-                str(mirror),
-                "--registry",
-                endpoint,
-                "--port",
-                str(port),
-                "--yes",
-                "--json",
-                *(["--offline"] if mode != "online" else []),
-            ]
-        )
+        arguments = [
+            "setup",
+            "--data",
+            str(store),
+            "--variant",
+            "fixture-cpu",
+            "--channel",
+            "nightly",
+            "--mirror",
+            str(mirror),
+            "--registry",
+            endpoint,
+            "--port",
+            str(port),
+            "--yes",
+            "--json",
+            *(["--offline"] if offline else []),
+        ]
+        approved = None
+        if mode == "supervisor":
+            from dinkster_supervisor import environment
+
+            code = environment.run(
+                environment.argument_parser().parse_args(["--root", str(root), *arguments])
+            )
+        elif mode.startswith("home"):
+            import asyncio
+
+            from dinkster_supervisor import home_setup
+            from dinkster_supervisor.home import Home, create_home_app
+            from test_home_setup import environment_script
+
+            launch_process = asyncio.create_subprocess_exec
+
+            async def signed_process(executable, *arguments, **kwargs):
+                if "dinkster_supervisor.environment" in arguments:
+                    script = (
+                        "from dinkster_supervisor import environment, "
+                        "environment_channel_signatures\n"
+                        f"environment_channel_signatures.CHANNEL_KEYS = {publisher.KEYS!r}\n"
+                    )
+                    if mode == "home-cancel" and "--yes" in arguments:
+                        script += """
+import sys, time
+from pathlib import Path
+observe = environment.preparation_progress
+def progress(stage, completed=0, total=0):
+    if stage == 'checking-setup':
+        marker = Path(sys.argv[sys.argv.index('--progress') + 1])
+        marker.with_suffix('.boundary').touch()
+        deadline = time.monotonic() + 30
+        while not marker.with_name(marker.name + '.cancel').exists():
+            if time.monotonic() > deadline:
+                raise ValueError('test did not cancel setup at its boundary')
+            time.sleep(0.01)
+    observe(stage, completed, total)
+environment.preparation_progress = progress
+"""
+                    arguments = environment_script(arguments, script + "environment.main()")
+                    if "setup" in arguments:
+                        arguments = (*arguments, "--data", str(store))
+                return await launch_process(executable, *arguments, **kwargs)
+
+            monkeypatch.setenv("DINKSTER_REGISTRY", endpoint)
+            monkeypatch.setattr(home_setup, "RELEASE_MIRROR", str(mirror))
+            monkeypatch.setattr(home_setup, "detect_graphics_cards", list)
+            monkeypatch.setattr(home_setup.asyncio, "create_subprocess_exec", signed_process)
+
+            async def scenario():
+                home = Home(watch_interval=0.01)
+                app = create_home_app(home, frontend=None)
+                async with TestClient(TestServer(app)) as client:
+                    response = await client.get(
+                        "/supervisor/setup", params={"root": str(root), "channel": "nightly"}
+                    )
+                    assert response.status == 200, await response.text()
+                    plan = (await response.json())["plan"]
+                    query = [argument for argument in arguments if argument != "--yes"]
+                    query[query.index("--port") + 1] = str(plan["port"])
+                    assert cli_main([*query, "--plan"]) == 0
+                    cli = json.loads(capfd.readouterr().out)
+                    for key in (
+                        "approval",
+                        "sources",
+                        "dependencyLocks",
+                        "engineRelease",
+                        "baseId",
+                    ):
+                        assert plan[key] == cli[key]
+                    if mode == "home-changed-lock":
+                        from dataclasses import replace
+
+                        changed = replace(lock, requires_python=">=3.12,<4").to_json().encode()
+                        digest = artifact_digest(changed)
+                        path = "locks/" + digest.replace(":", "/") + ".json"
+                        cast("dict[str, dict[str, object]]", row["installLocks"])[
+                            "fixture-cpu"
+                        ].update(digest=digest, size=len(changed), url=path)
+                        files.update(_static_indexes([row]))
+                        files["/static/" + path] = changed
+                        assert cli_main([*query, "--plan"]) == 0
+                        assert json.loads(capfd.readouterr().out)["approval"] != plan["approval"]
+                        started = await client.post(
+                            "/supervisor/setup", json={"planId": plan["id"]}
+                        )
+                        assert started.status == 409, await started.text()
+                        assert (await started.json())["error"] == "plan-changed"
+                        files["/static/" + path] = b"invalid dependency lock"
+                        for missing_registry in (False, True):
+                            if missing_registry:
+                                files.clear()
+                            assert cli_main([*query, "--plan"]) == 1
+                            error = capfd.readouterr().err.split("setup refused: ", 1)[-1].strip()
+                            refused = await client.get(
+                                "/supervisor/setup",
+                                params={"root": str(root), "channel": "nightly"},
+                            )
+                            assert refused.status == 400, await refused.text()
+                            assert (await refused.json())["message"] == error
+                        assert not root.exists()
+                        assert all(path.endswith(".json") for path, _ in requests)
+                        await home.shutdown()
+                        return plan
+                    started = await client.post("/supervisor/setup", json={"planId": plan["id"]})
+                    assert started.status == 202, await started.text()
+                    job = await started.json()
+                    progress = home_setup.dinkster_home() / "setup-jobs" / (job["id"] + ".json")
+                    cancelled = False
+                    deadline = time.monotonic() + 60
+                    while job["state"] in {"running", "cancelling"}:
+                        assert time.monotonic() < deadline, job
+                        if mode == "home-cancel" and progress.with_suffix(".boundary").exists():
+                            if not cancelled:
+                                response = await client.delete("/supervisor/setup/" + job["id"])
+                                assert response.status == 202, await response.text()
+                                cancelled = True
+                        await asyncio.sleep(0.05)
+                        job = await (await client.get("/supervisor/setup/" + job["id"])).json()
+                    if "required-" in mode:
+                        assert job["state"] == "failed", job
+                        assert "Standard setup requires compatible quickstart packs" in str(job)
+                        assert not (root / "current").exists()
+                        assert not (root / "environment.json").exists()
+                        await home.shutdown()
+                        return plan
+                    assert job["state"] == ("cancelled" if cancelled else "completed"), job
+                    if mode == "home-cancel":
+                        assert cancelled
+                        assert not (root / "current").exists()
+                        assert not list((root / "builds").glob("*"))
+                    await home.shutdown()
+                    return plan
+
+            approved = run_scenario(scenario())
+            if mode in {"home-cancel", "home-changed-lock"} or "required-" in mode:
+                return
+            code = 0
+        else:
+            code = cli_main(arguments)
         captured = capfd.readouterr()
+        if mode.startswith("required-"):
+            assert code == 1, captured.out + captured.err
+            refused = json.loads(captured.out)
+            assert refused["status"] == "error"
+            assert "Standard setup requires compatible quickstart packs" in refused["error"]
+            assert ("missing-nodes" if mode.endswith("missing") else "demo-nodes") in refused[
+                "error"
+            ]
+            assert not (root / "current").exists()
+            assert not (root / "environment.json").exists()
+            assert not list((root / "journal").glob("*.json"))
+            return
         assert code == 0, captured.out + captured.err
         assert (root / "current").read_text().strip() == "1"
         selected = json.loads((root / "builds/1/dinkster.lock").read_text())
         assert selected["packs"][0]["artifactDigest"] == entry.artifact_digest
         retained = PackLock.read(root / "builds/1/packs/demo-nodes/pack-lock.json")
+        if approved is not None:
+            assert json.loads(retained.to_json()) == approved["dependencyLocks"]["demo-nodes"]
         assert retained.pack == "demo-nodes"
         assert retained.packages[-1].wheels[0].sha256 == hashlib.sha256(payload).hexdigest()
-        if mode != "online":
+        if offline:
             assert requests == []
         else:
             assert any(path == wheel_path for path, _ in requests)
