@@ -185,7 +185,6 @@ BUILTIN_TYPE_IDS: frozenset[str] = frozenset(globals()[name] for name in __all__
     IMAGE_DOCUMENT_TYPE,
     INTERP_MODEL_TYPE,
     MHR_POSE_DATA_TYPE,
-    OPTICAL_FLOW_TYPE,
     PHOTOMAKER_TYPE,
     SAM3D_BODY_MODEL_TYPE,
     UPSCALE_MODEL_TYPE,
