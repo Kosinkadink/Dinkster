@@ -1720,6 +1720,24 @@
     {
       "listener": "supervisor",
       "area": "home",
+      "name": "listRecovery",
+      "method": "POST",
+      "path": "/supervisor/projects/{project}/recovery/list",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "loopback",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
       "name": "openEngine",
       "method": "POST",
       "path": "/supervisor/engine",
@@ -1816,6 +1834,24 @@
       "socketTicket": false,
       "personOnly": false,
       "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
+      "name": "readRecovery",
+      "method": "POST",
+      "path": "/supervisor/projects/{project}/recovery/read",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "loopback",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
     },
     {
       "listener": "supervisor",
@@ -1930,6 +1966,25 @@
       "socketTicket": false,
       "personOnly": false,
       "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
+      "name": "writeRecovery",
+      "method": "POST",
+      "path": "/supervisor/projects/{project}/recovery/write",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "loopback",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 104857600,
+      "bodyLimitPolicy": "workflow"
     },
     {
       "listener": "engine",

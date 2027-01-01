@@ -1,17 +1,9 @@
 """dinkster-home: the always-on Dinkster process.
 
-One per user. It owns the public address and serves the frontend itself, so
-the browser and Desktop show a page before any engine runs, and it passes
-every other path, ``/api`` and the events socket included, to the engine of
-the installation that is open. Engines keep running under their own managed
-supervisors (``environment_runtime.start_engine``); this process starts them
-through ``dinkster-env start`` and proxies to the supervisor's address.
-
-It listens on two addresses. The main one serves the shared frontend: the
-projects page and every editor that can use it. The installation frontend
-address serves the open installation's own frontend (see ``home_frontend``),
-for an installation on another schema wire version or with a frontend of its
-own. Both answer the same routes otherwise.
+One per user. Home serves the shared projects page before any engine runs.
+Its second listener serves the open installation's frontend, which can differ
+even on the same schema wire version. Home starts engines with ``dinkster-env
+start`` and proxies API and event traffic to their managed supervisors.
 
 Routing, in order:
 - ``/supervisor/*`` answers here (status, installations, open, restart, stop,
@@ -44,18 +36,16 @@ Routing, in order:
 Status wire: the supervisor's protocol 1 (see ``supervisor.py``) plus
 ``"role": "home"``, ``"installations"`` (how many the store registry lists),
 ``"projectsFolder"`` (the default parent for new projects' Files folders),
-``"frontend"`` and ``"frontendKind"`` (the shared frontend's folder or
-development server, and which of ``installed``, ``folder`` or ``dev`` it is,
-so a client can tell whether it is the one it would have served),
-``"installationFrontend"`` (the installation frontend address, while it
-listens), ``"installationFrontendWarning"`` (why that address is not one below
-the process's own port, or why there is none) and ``"open": {"root",
-"engine", "installationId"?, "name"?}`` while an installation is open.
-Optional ``installationId`` identifies a registered installation across retained release roots;
-``root`` remains the actual engine root. Top-level ``state`` is the open
-engine's, ``stopped`` when none is open or the open engine was stopped on
-purpose. Restart with nothing open opens the default installation, or refuses
-with a ``message`` saying why.
+``"frontend"`` and ``"frontendKind"`` (shared location and kind: ``installed``,
+``folder`` or ``dev``), ``"frontendBuild"`` (build or archive key),
+``"installationFrontend"`` (installation origin) and
+``"installationFrontendWarning"`` (why the default port is unavailable).
+Only the installation listener reports ``"sharedFrontend"`` (shared UI origin)
+and ``"sharedFrontendBuild"`` (its build ID when the manifest supplies one).
+``"open": {"root", "engine", "installationId"?, "name"?}`` identifies the
+open engine. ``installationId`` spans retained roots. ``state`` is the engine
+state or ``stopped`` when none is open. Restart then opens the default or
+refuses with a ``message``.
 
 ``homeId`` changes with each Home incarnation. An explicit ``?project=<id>``
 adds ``execution`` with the verified project revision, host namespace,
@@ -74,9 +64,9 @@ return 400 and changed/unverified bindings return 409
 
 ``PUT /supervisor/installations/name`` sets a registered root's nonempty name.
 ``GET /supervisor/installations`` lists each installation's current root,
-optional stable ``installationId`` and name with its
-frontend facts (``home_frontend.InstallationFrontend``): ``wire``,
-``selected`` and ``available``. ``GET /supervisor/installations/packs`` takes
+optional stable ``installationId`` and name with ``main`` engine frontend facts: ``wire``,
+``selected``, ``available`` and ``build`` when the served bundle has a manifest.
+``GET /supervisor/installations/packs`` takes
 an absolute registered ``root`` and optional ``engine`` (default ``main``).
 It reads installed pack identity and requested ``networkOrigins`` from the
 current snapshot without starting an engine. ``available: false`` with
@@ -251,6 +241,7 @@ from .home_frontend import (
     touch_frontend_build,
 )
 from .home_pack_jobs import PackJobs
+from .home_recovery import local_person, recovery
 from .home_remote_access import RemoteAccessConsent
 from .home_setup import (
     SETUP_KEY,
@@ -274,6 +265,7 @@ from .routes.home import (
     HomeControls,
     OpenEngineBody,
     ProjectInstallationBody,
+    RecoveryRequest,
     RemoteAccessBody,
     WorkflowReader,
     development_routes,
@@ -822,6 +814,7 @@ class Home:
         self.link = EngineLink(state="stopped")
         self.machine_authority = MachineAuthority()
         self.home_id = uuid4().hex
+        self.recovery_library: HomeLibrary | None = None
         self.desktop_update = DesktopUpdate(self)
         self.remote_access = RemoteAccessConsent(dinkster_home())
         self.enrollment = HomeEnrollment(dinkster_home(), self.remote_access)
@@ -1321,6 +1314,7 @@ class Frontends:
     shared: FrontendSource | None
     installation_url: str = ""
     installation_warning: str = ""
+    shared_url: str = ""
     _archived: set[tuple[str, str]] = field(default_factory=_empty_archived, init=False, repr=False)
     _touched: dict[str, float] = field(default_factory=_empty_touched, init=False, repr=False)
 
@@ -1365,7 +1359,7 @@ class HomeLibrary:
         self._native_root = root
         self._home = home
         self._client: AsyncLibraryClient | None = None
-        self._binding: tuple[Path, WslContext | None] | None = None
+        self._binding: tuple[str, WslContext | None] | None = None
         self._lock = asyncio.Lock()
 
     async def call(self, operation: str, **arguments: object) -> dict[str, object]:
@@ -1387,7 +1381,8 @@ class HomeLibrary:
                 root = context.windows_path(cast("str", guest))
             elif target is not None:
                 root = await asyncio.to_thread(installation_library, target.root)
-            binding = (root, context)
+            # Windows Path equality folds case even for case-sensitive WSL guest paths.
+            binding = (str(root), context)
             if self._client is not None and self._binding != binding:
                 old, self._client = self._client, None
                 await old.close()
@@ -1583,22 +1578,11 @@ async def _library_guard(request: web.Request, handler: Handler) -> web.StreamRe
         return await _route(request)
 
 
-async def _local_person(request: web.Request) -> web.Response:
-    if not is_loopback(request) or "Authorization" in request.headers:
-        raise EndpointError(403, "not-local", "An engine is required for remote identities.")
-    return web.json_response(
-        [
-            {
-                "principalId": "local",
-                "kind": "human",
-                "local": True,
-                "categories": {},
-                "scopes": ["local"],
-                "self": True,
-            }
-        ],
-        headers={"Cache-Control": "no-store"},
-    )
+async def _recovery(request: web.Request, project: str, body: RecoveryRequest) -> web.Response:
+    try:
+        return await recovery(request, project, body, request.app[HOME_KEY], installation_library)
+    except _EngineOpening as error:
+        raise EndpointError(503, "engine-not-ready", _ENGINE_NOT_READY) from error
 
 
 async def _library_project_call(
@@ -1876,6 +1860,13 @@ async def _status(request: web.Request, project: str | None) -> dict[str, object
     if frontends.shared is not None:
         status["frontend"] = frontends.shared.location
         status["frontendKind"] = frontends.shared.kind
+        if request.app[INSTALLATION_KEY] and frontends.shared_url:
+            status["sharedFrontend"] = frontends.shared_url
+            shared_build = await asyncio.to_thread(
+                frontend_build_identity, frontends.shared, manifest_only=True
+            )
+            if shared_build is not None:
+                status["sharedFrontendBuild"] = shared_build
     if frontends.installation_url:
         status["installationFrontend"] = frontends.installation_url
     if frontends.installation_warning:
@@ -2765,6 +2756,8 @@ def create_home_app(
     app[LIBRARY_KEY] = None
     if library is not None:
         app[LIBRARY_KEY] = shared = HomeLibrary(library, home)
+        # Both listeners need recovery when stopped. Only the shared UI serves library routes.
+        home.recovery_library = shared
         home.on_change(shared.close)
     app[LINK_KEY] = home.link
 
@@ -2933,6 +2926,7 @@ def create_home_app(
         ),
         mark_updating=_mark_updating,
         open_project_folder=_open_project_folder,
+        recovery=_recovery,
         project_installation=_project_installation,
         provisional_nodes=_provisional_nodes,
         remote_access=remote_access,
@@ -2974,7 +2968,7 @@ def create_home_app(
     if development_workflow is not None:
         app[WORKFLOW_READER_KEY] = development_workflow
         install_routes(app, development_routes)
-    app[PRINCIPALS_KEY] = _local_person
+    app[PRINCIPALS_KEY] = local_person
     app[PROJECT_CALL_KEY] = _library_project_call
     app[LIBRARY_LIST_KEY] = _library_list
     app[AVAILABLE_ASSETS_KEY] = _available_assets
@@ -3237,7 +3231,6 @@ def main(argv: Sequence[str] | None = None) -> None:
         main_runner, installation_runner = runners
         record = dinkster_home() / "home.json"
         upload_guard = FileLock(dinkster_home() / ".upload-proof.lock", timeout=0)
-        connect = "127.0.0.1" if args.host in {"", "0.0.0.0", "::"} else args.host
 
         async def record_listeners() -> None:
             target = home.target
@@ -3262,7 +3255,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             write_document(
                 record,
                 {
-                    "url": f"http://{connect}:{main_runner.addresses[0][1]}",
+                    "url": frontends.shared_url,
                     "pid": os.getpid(),
                     "uploadOrigins": list(origins),
                     "uploadInstallation": str(target.root.resolve()) if target else None,
@@ -3271,7 +3264,8 @@ def main(argv: Sequence[str] | None = None) -> None:
 
         try:
             await web.TCPSite(main_runner, args.host, args.port).start()
-            log.info("serving on http://%s:%d", args.host, args.port)
+            frontends.shared_url = listener_origins((args.host,), main_runner.addresses[0][1])[0]
+            log.info("serving on %s", frontends.shared_url)
             skipped: list[str] = []
             for port in candidates:
                 if port in assigned:
@@ -3283,7 +3277,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                     skipped.append(f"{port} did not bind: {error.strerror or error}")
                     continue
                 bound = cast("tuple[str, int]", installation_runner.addresses[0])[1]
-                frontends.installation_url = f"http://{connect}:{bound}"
+                frontends.installation_url = listener_origins((args.host,), bound)[0]
                 log.info("installation frontends on %s", frontends.installation_url)
                 break
             if skipped:
