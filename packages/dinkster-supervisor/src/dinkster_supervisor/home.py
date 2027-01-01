@@ -241,6 +241,7 @@ from .home_frontend import (
     touch_frontend_build,
 )
 from .home_pack_jobs import PackJobs
+from .home_recovery import local_person, recovery
 from .home_remote_access import RemoteAccessConsent
 from .home_setup import (
     SETUP_KEY,
@@ -264,6 +265,7 @@ from .routes.home import (
     HomeControls,
     OpenEngineBody,
     ProjectInstallationBody,
+    RecoveryRead,
     RemoteAccessBody,
     WorkflowReader,
     development_routes,
@@ -1574,22 +1576,18 @@ async def _library_guard(request: web.Request, handler: Handler) -> web.StreamRe
         return await _route(request)
 
 
-async def _local_person(request: web.Request) -> web.Response:
-    if not is_loopback(request) or "Authorization" in request.headers:
-        raise EndpointError(403, "not-local", "An engine is required for remote identities.")
-    return web.json_response(
-        [
-            {
-                "principalId": "local",
-                "kind": "human",
-                "local": True,
-                "categories": {},
-                "scopes": ["local"],
-                "self": True,
-            }
-        ],
-        headers={"Cache-Control": "no-store"},
-    )
+async def _recovery(request: web.Request, project: str, body: RecoveryRead) -> web.Response:
+    try:
+        return await recovery(
+            request,
+            project,
+            body,
+            request.app[HOME_KEY],
+            request.app[LIBRARY_KEY],
+            installation_library,
+        )
+    except _EngineOpening as error:
+        raise EndpointError(503, "engine-not-ready", _ENGINE_NOT_READY) from error
 
 
 async def _library_project_call(
@@ -2948,6 +2946,7 @@ def create_home_app(
         ),
         mark_updating=_mark_updating,
         open_project_folder=_open_project_folder,
+        recovery=_recovery,
         project_installation=_project_installation,
         provisional_nodes=_provisional_nodes,
         remote_access=remote_access,
@@ -2989,7 +2988,7 @@ def create_home_app(
     if development_workflow is not None:
         app[WORKFLOW_READER_KEY] = development_workflow
         install_routes(app, development_routes)
-    app[PRINCIPALS_KEY] = _local_person
+    app[PRINCIPALS_KEY] = local_person
     app[PROJECT_CALL_KEY] = _library_project_call
     app[LIBRARY_LIST_KEY] = _library_list
     app[AVAILABLE_ASSETS_KEY] = _available_assets
