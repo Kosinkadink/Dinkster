@@ -897,12 +897,9 @@
   case collisions. Archive permission bits are preserved. A missing interpreter
   execute bit is repaired with a warning, and its isolated startup must pass
   before the base becomes visible.
-- Update plans include explicit-addition needs through the
-  active snapshot's read-only planner. Selected release sources must already be
-  verified in the local cache, or supplied through explicit catalog/cache inputs.
-  Missing or corrupt cache and unavailable saved pack versions refuse planning;
-  plans never fetch payloads, repair caches or activate a snapshot. Registered
-  workflows refuse planning without a side-effect-free library snapshot reader.
+- Update previews read registered workflows and explicit additions through the
+  active snapshot's planner. They never fetch payloads, repair caches or activate
+  a snapshot. Confirmed updates check the selected release sources separately.
 - Failed initial setup releases its own metadata and store registrations so a
   retry can select another data directory. Cached content, pre-existing settings,
   other projects' references and the diagnostic journal remain intact.
@@ -1077,9 +1074,16 @@
   `dinkster workflow workflow.json --variant linux-cpu` (optional `--server`
   and `--project`). Multiple files produce their union without rewriting them.
   `/api/workflows/plan` accepts `workflows`, `variant`, optional `project`, and
-  optional digest-keyed `assetSources` URL lists. Saved attribution/version and
-  semantic asset digests determine the missing items; unknown versions and
-  unavailable saved-version manifests are explicit diagnostics. Presence checks
+  optional digest-keyed `assetSources` URL lists. Saved pack versions describe
+  the author's installation. Different stamps can coexist in one project.
+  Missing workflow packs have `version: null`. Check the named node in a trusted
+  pack before installing. The live plan checks node ownership, availability,
+  static input and output names and published combo choices. An older provider can work;
+  a newer one can lack a required sampler. Review unavailable choices in the
+  editor. Planning never substitutes a value. Graph compilation and live dynamic
+  choices still matter before Run. For missing assets, locate the named file by
+  digest in an authorized folder or review a download source. For a model saved
+  by name alone, select it in a project folder of the indicated kind. Presence checks
   verify vault bytes or selected project mounts without fetching. Resolver leads
   are advisory, global host metadata, not scoped grants. Remote scoped callers
   are refused; the route installs and downloads nothing.
@@ -1102,7 +1106,7 @@
   --catalog-lock /absolute/release/official-packs.lock --artifacts /absolute/cache
   --variant linux-cpu --json`.
   This reads registered scoped workflow records and explicit additions from
-  project.json, the source snapshot's dinkster.lock, and an admitted target
+  environment.json, the source snapshot's dinkster.lock, and an admitted target
   registry lock. Cached source archives, in readable or legacy locations, are hash-verified
   before their manifests are read in disposable scratch. It returns requirements,
   a missing-item plan and input revision/digest snapshots without creating a
@@ -1114,8 +1118,11 @@
   SQLite open/read errors are reported by name without a rollback, checkpoint or
   unsafe fallback from the planner. Only verified project-vault
   assets count as materialized; resolver leads remain advisory.
-  Exact saved versions must be present in the selected release, even for packs
-  already installed. Blocking errors produce nonzero status. First setup omits
+  Only explicit pack additions require an exact version. Source planning checks
+  the selected manifests' namespaces and device constraints. It cannot prove node
+  availability from a namespace. The approved plan binds the selected catalog;
+  application checks prepared node catalogs before acquiring assets. Blocking
+  errors produce nonzero status. First setup omits
   source snapshot; empty inputs need no catalog or archives. The optional
   `--generation` context does not require or create a target directory. Artifact
   admission, dependency preflight, provisioning and activation remain
@@ -1137,9 +1144,10 @@
   requirements without acquiring target payloads or claiming source feasibility.
   Confirmed updates check those requirements against the same registry-selected
   sources used for construction, using the acquired target engine before creating
-  the activation journal. Unavailable saved versions and changed workflow inputs
-  refuse before construction. Catalog identities and input revisions are checked
-  again before application and activation; sealed target checks remain mandatory.
+  the activation journal. Missing providers, unmet explicit version pins and
+  changed workflow inputs refuse before construction. Catalog identities and input
+  revisions are checked again before application and activation; sealed target
+  checks remain mandatory.
 - A local channel builder accepts completed engine release files and selected
   base manifests, verifies engine payload hashes and base/engine compatibility,
   and atomically writes the existing stable/nightly channel format. It preserves

@@ -12,6 +12,7 @@ from typing import cast
 from zipfile import BadZipFile, ZipFile
 
 from dinkster_assets import AssetRef, AssetSource, PackagedSource, RemoteSource
+from dinkster_schema import ComboOption, ComboWidget, NodeSchema
 from dinkster_store.primitives import open_read, read_bytes, read_text
 from dinkster_workers import PackManifest
 from packaging.version import Version
@@ -51,6 +52,9 @@ class WorkflowRequirements:
     packs: tuple[PackRequirement, ...] = ()
     assets: tuple[AssetRef, ...] = ()
     unattributed_nodes: tuple[str, ...] = ()
+    # The input digest already binds the graph. Keep its values out of pack rows.
+    instances: tuple[tuple[str, Mapping[str, object]], ...] = ()
+    ports: tuple[tuple[str, str, str], ...] = ()
 
     def to_wire(self) -> dict[str, object]:
         return {
@@ -63,8 +67,7 @@ class WorkflowRequirements:
 def derive_workflow_requirements(document: object) -> WorkflowRequirements:
     """Collect instantiated types and asset literals, never view or extension data.
 
-    Saved attribution is a record, not a namespace grant. Unknown attribution
-    and versions stay unknown so callers cannot quietly install guessed packs.
+    Saved attribution is a hint, not a namespace grant or an installation pin.
     """
     doc = _object(document, "workflow")
     if doc.get("format") != "dinkster-workflow" or doc.get("formatVersion") != 1:
@@ -72,7 +75,8 @@ def derive_workflow_requirements(document: object) -> WorkflowRequirements:
     graphs = _object(doc.get("graphs"), "workflow graphs")
     environment = _object(doc.get("environment", {}), "workflow environment")
     stamped_nodes = _object(environment.get("nodes", {}), "environment nodes")
-    stamped_packs = _object(environment.get("packs", {}), "environment packs")
+    instances: list[tuple[str, Mapping[str, object]]] = []
+    ports: set[tuple[str, str, str]] = set()
     used_types: set[str] = set()
     assets: dict[str, AssetRef] = {}
 
@@ -93,14 +97,25 @@ def derive_workflow_requirements(document: object) -> WorkflowRequirements:
     for graph_id, raw_graph in graphs.items():
         graph = _object(raw_graph, f"graph {graph_id}")
         nodes = _object(graph.get("nodes"), f"graph {graph_id} nodes")
+        types: dict[str, str] = {}
         for node_id, raw_node in nodes.items():
             node = _object(raw_node, f"node {node_id}")
             node_type = node.get("type")
             if not isinstance(node_type, str) or not node_type:
                 raise RequirementError(f"node {node_id} requires a type")
+            values = _object(node.get("values", {}), f"node {node_id} values")
             if not node_type.startswith("#") and node.get("virtual") is not True:
                 used_types.add(node_type)
-            collect_assets(_object(node.get("values", {}), f"node {node_id} values"))
+                types[node_id] = node_type
+                instances.append((node_type, values))
+            collect_assets(values)
+        for raw_link in _object(graph.get("links", {}), "graph links").values():
+            link = _object(raw_link, "link")
+            for end, direction in (("from", "output"), ("to", "input")):
+                endpoint = _object(link.get(end, {}), "link endpoint")
+                key, port = endpoint.get("node"), endpoint.get("port")
+                if isinstance(key, str) and key in types and isinstance(port, str):
+                    ports.add((types[key], direction, port))
         for source_id, raw_source in _object(
             graph.get("valueSources", {}), f"graph {graph_id} valueSources"
         ).items():
@@ -115,20 +130,18 @@ def derive_workflow_requirements(document: object) -> WorkflowRequirements:
         if not isinstance(pack, str) or not pack:
             unattributed.append(node_type)
             continue
-        provenance = _object(stamped_packs.get(pack, {}), f"stamp for pack {pack}")
-        version = provenance.get("version")
-        if version is not None and (not isinstance(version, str) or not version):
-            raise RequirementError(f"saved version for {pack} must be a non-empty string")
         previous = packs.get(pack)
         packs[pack] = PackRequirement(
             pack,
-            cast("str | None", version),
+            None,
             (*previous.node_types, node_type) if previous is not None else (node_type,),
         )
     return WorkflowRequirements(
         tuple(packs[key] for key in sorted(packs)),
         tuple(assets[key] for key in sorted(assets)),
         tuple(unattributed),
+        tuple(instances),
+        tuple(sorted(ports)),
     )
 
 
@@ -137,36 +150,94 @@ def project_requirements(
 ) -> WorkflowRequirements:
     """Union workflow needs and explicit user additions without changing documents.
 
-    Different saved versions are a conflict, not an implicit upgrade. A caller
-    must let the user choose before installing one version for both workflows.
+    Only explicit additions can constrain a pack version.
     """
     packs: dict[str, PackRequirement] = {}
     assets: dict[str, AssetRef] = {}
     unattributed: set[str] = set()
+    instances: list[tuple[str, Mapping[str, object]]] = []
+    ports: set[tuple[str, str, str]] = set()
     for requirements in (
         additions or WorkflowRequirements(),
         *(derive_workflow_requirements(doc) for doc in workflows),
     ):
         for pack in requirements.packs:
             previous = packs.get(pack.pack)
-            if previous is not None and previous.version != pack.version:
+            if previous and previous.version and pack.version and previous.version != pack.version:
                 raise RequirementError(
-                    f"conflicting saved versions for {pack.pack}: "
+                    f"conflicting explicit versions for {pack.pack}: "
                     f"{previous.version!r} and {pack.version!r}"
                 )
             packs[pack.pack] = PackRequirement(
                 pack.pack,
-                pack.version,
+                pack.version or (previous.version if previous else None),
                 tuple(sorted(set(pack.node_types) | set(previous.node_types if previous else ()))),
             )
         for asset in requirements.assets:
             assets.setdefault(asset.digest, asset)
         unattributed.update(requirements.unattributed_nodes)
+        instances.extend(requirements.instances)
+        ports.update(requirements.ports)
     return WorkflowRequirements(
         tuple(packs[key] for key in sorted(packs)),
         tuple(assets[key] for key in sorted(assets)),
         tuple(sorted(unattributed)),
+        tuple(instances),
+        tuple(sorted(ports)),
     )
+
+
+def node_problems(
+    requirements: WorkflowRequirements,
+    schemas: Mapping[str, NodeSchema],
+    owners: Mapping[str, str],
+    choices: Mapping[str, Sequence[str]],
+    unavailable: Mapping[str, str],
+) -> list[str]:
+    """Check published capabilities, never version ordering or signature equality."""
+    errors: list[str] = []
+    for pack in requirements.packs:
+        for node in pack.node_types:
+            if node not in schemas or owners.get(node, "core") != pack.pack:
+                errors.append(f"pack {pack.pack}: select a trusted provider of node {node}")
+    for node, direction, port in requirements.ports:
+        schema = schemas.get(node)
+        if schema is not None and schema.is_static:
+            socket = schema.input(port) if direction == "input" else schema.output(port)
+            if socket is None:
+                errors.append(f"node {node}: select a provider supporting {direction} {port}")
+    for node, values in requirements.instances:
+        if node in unavailable:
+            errors.append(f"node {node}: {unavailable[node]}")
+        schema = schemas.get(node)
+        if schema is None:
+            continue
+        inputs = {spec.id: spec for spec in schema.inputs}
+        for key, value in values.items():
+            spec = inputs.get(key)
+            if spec is None:
+                if schema.is_static:
+                    errors.append(f"node {node}: select a provider supporting input {key}")
+                continue
+            widget = spec.widget
+            if not isinstance(widget, ComboWidget) or widget.editable_options:
+                continue
+            options: Sequence[object] | None
+            if widget.remote_route:
+                options = choices.get(widget.remote_route.removeprefix("/api/choices/"))
+                if options is None:
+                    continue  # Lazy lists are checked by the live editor.
+            elif widget.static_options:
+                options = tuple(
+                    o.value if isinstance(o, ComboOption) else o for o in widget.static_options
+                )
+            else:
+                continue
+            if value not in options:
+                errors.append(
+                    f"node {node}: {key} choice {value!r} unavailable; review the selection"
+                )
+    return list(dict.fromkeys(errors))
 
 
 @dataclass(frozen=True)
@@ -345,15 +416,19 @@ def plan_workflow_requirements(
     """
     packs: list[PackRequirement] = []
     assets: list[dict[str, object]] = []
-    errors = [f"node {node}: no saved pack attribution" for node in requirements.unattributed_nodes]
+    errors = [
+        f"node {node}: no saved pack attribution; identify a trusted provider"
+        for node in requirements.unattributed_nodes
+    ]
     for requirement in requirements.packs:
-        if requirement.version is None:
-            errors.append(f"pack {requirement.pack}: no saved version")
         reason = pack_unavailable(requirement)
         if reason is not None:
             errors.append(f"pack {requirement.pack}: {reason}")
         installed = requirement.pack in installed_packs
-        if not installed or installed_packs[requirement.pack] != requirement.version:
+        if not installed or (
+            requirement.version is not None
+            and installed_packs[requirement.pack] != requirement.version
+        ):
             packs.append(requirement)
     for asset in requirements.assets:
         if not asset_available(asset):

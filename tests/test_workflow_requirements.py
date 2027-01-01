@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import os
@@ -11,6 +10,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import cast
 
@@ -32,11 +32,13 @@ from dinkster_assets import (
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine
 from dinkster_nodes_dev import PACK_NODES
+from dinkster_nodes_dev.gallery import combo_choices
 from dinkster_registry.artifact import build_artifact
 from dinkster_registry.install import LockedPack, Lockfile
-from dinkster_schema import schema_signature
+from dinkster_schema import AssetWidget, ComboWidget, Input, NodeSchema, TypeExpr, schema_signature
 from dinkster_server import PackInfo, ServerLibrary, create_app
-from dinkster_values import TypeRegistry
+from dinkster_values import ASSET_TYPE, TypeRegistry
+from dinkster_values.builtin_types import CORE_COMBO
 from dinkster_workers import InProcessWorker, PackSandboxNeeds, VisionProvider, load_manifest
 
 from dinkster.mounts_api import MountService, add_mount_routes
@@ -90,13 +92,13 @@ def workflow() -> dict[str, object]:
     }
 
 
-def test_derive_used_packs_versions_and_deduplicated_semantic_assets() -> None:
+def test_derive_used_packs_without_pins_and_deduplicated_semantic_assets() -> None:
     document = workflow()
     before = json.dumps(document)
     requirements = derive_workflow_requirements(document)
     assert requirements.packs == (
-        PackRequirement("tools-a", "1.2.3", ("a.load",)),
-        PackRequirement("tools-b", "4.5.6", ("b.save",)),
+        PackRequirement("tools-a", None, ("a.load",)),
+        PackRequirement("tools-b", None, ("b.save",)),
     )
     assert {asset.digest for asset in requirements.assets} == {
         digest_bytes(b"first"),
@@ -132,6 +134,9 @@ def test_shipped_template_public_bytes_identify_requirements(
 
     async def scenario() -> None:
         registry = TypeRegistry()
+        schemas = {
+            schema.node_type: schema for schema in (node.define_schema() for node in PACK_NODES)
+        }
         app = create_app(
             lambda listener: Engine(
                 schemas={},
@@ -140,7 +145,11 @@ def test_shipped_template_public_bytes_identify_requirements(
                 cache=MemoryLRUCache(),
                 on_event=listener,
             ),
-            {},
+            schemas,
+            node_packs=dict.fromkeys(schemas, manifest.name),
+            choices=combo_choices(),
+            choice_owners=dict.fromkeys(combo_choices(), manifest.name),
+            schema_owners=dict.fromkeys(schemas, manifest.name),
             library=library,
             settings=settings(features={"templates": {"enabled": True}}),
             packs={
@@ -166,12 +175,9 @@ def test_shipped_template_public_bytes_identify_requirements(
             requirements = derive_workflow_requirements(document)
             assert requirements.unattributed_nodes == ()
             assert requirements.to_wire() == {
-                "packs": [{"pack": "dinkster-nodes-dev", "version": version}],
+                "packs": [{"pack": "dinkster-nodes-dev", "version": None}],
                 "assets": [],
                 "unattributedNodes": [],
-            }
-            schemas = {
-                schema.node_type: schema for schema in (node.define_schema() for node in PACK_NODES)
             }
             for node_type in requirements.packs[0].node_types:
                 assert document["environment"]["nodes"][node_type]["signature"] == schema_signature(
@@ -189,7 +195,11 @@ def test_shipped_template_public_bytes_identify_requirements(
 
 def test_project_union_preserves_workflows_and_explicit_additions() -> None:
     document = workflow()
-    second = copy.deepcopy(document)
+    second = json.loads(json.dumps(document))
+    second["environment"]["packs"]["tools-b"] = {
+        "version": "0.1.0",
+        "source": "https://untrusted.invalid",
+    }
     before = json.dumps([document, second])
     extra = AssetRef(digest_bytes(b"user"), "user.bin", 4)
     requirements = project_requirements(
@@ -197,8 +207,8 @@ def test_project_union_preserves_workflows_and_explicit_additions() -> None:
         additions=WorkflowRequirements((PackRequirement("user-added", "7.0.0"),), (extra,)),
     )
     assert requirements.packs == (
-        PackRequirement("tools-a", "1.2.3", ("a.load",)),
-        PackRequirement("tools-b", "4.5.6", ("b.save",)),
+        PackRequirement("tools-a", None, ("a.load",)),
+        PackRequirement("tools-b", None, ("b.save",)),
         PackRequirement("user-added", "7.0.0"),
     )
     assert {asset.digest for asset in requirements.assets} == {
@@ -207,9 +217,12 @@ def test_project_union_preserves_workflows_and_explicit_additions() -> None:
         extra.digest,
     }
     assert json.dumps([document, second]) == before
-    with pytest.raises(RequirementError, match="conflicting saved versions for tools-b"):
+    pin = PackRequirement("tools-b", "0.2.0")
+    pinned = project_requirements([document, second], additions=WorkflowRequirements((pin,)))
+    assert pinned.packs[1] == replace(pin, node_types=("b.save",))
+    with pytest.raises(RequirementError, match="conflicting explicit versions"):
         project_requirements(
-            [document], additions=WorkflowRequirements((PackRequirement("tools-b", "0.1.0"),))
+            [], additions=WorkflowRequirements((pin, replace(pin, version="3.0.0")))
         )
 
 
@@ -229,8 +242,7 @@ def test_missing_plan_and_verified_present_control() -> None:
     )
     assert plan.to_wire() == {
         "packs": [
-            {"pack": "tools-a", "version": "1.2.3"},
-            {"pack": "tools-b", "version": "4.5.6"},
+            {"pack": "tools-a", "version": None},
         ],
         "assets": [
             {
@@ -254,7 +266,7 @@ def test_missing_plan_and_verified_present_control() -> None:
     assert present.to_wire() == {"packs": [], "assets": [], "errors": []}
 
 
-def test_missing_version_is_not_silently_satisfied_by_unknown_installed_version() -> None:
+def test_unversioned_pack_can_satisfy_verified_capabilities() -> None:
     requirements = WorkflowRequirements((PackRequirement("unknown-version", None),))
     plan = plan_workflow_requirements(
         requirements,
@@ -263,8 +275,7 @@ def test_missing_version_is_not_silently_satisfied_by_unknown_installed_version(
         sources_for=lambda digest: [],
         pack_unavailable=lambda pack: None,
     )
-    assert not plan.empty
-    assert plan.to_wire()["errors"] == ["pack unknown-version: no saved version"]
+    assert plan.empty
 
 
 def custom_generation(root: Path, device: str) -> Path:
@@ -370,7 +381,7 @@ def test_public_plan_is_read_only_project_filtered_and_verified(
     first_path.write_bytes(b"first")
     (mounted / "second.bin").write_bytes(b"second")
     table = MountTable(tmp_path / "snapshot.json")
-    table.add(MountDef("models", mounted))
+    table.add(MountDef("models", mounted, kind="model/checkpoint"))
     table.scan("models")
     mounts = MountService(table)
     mounts.projects.update("excluded", [], available=("models",), output=None)
@@ -396,11 +407,33 @@ def test_public_plan_is_read_only_project_filtered_and_verified(
                 cache=MemoryLRUCache(),
                 on_event=listener,
             ),
-            {},
+            {
+                "a.load": NodeSchema(
+                    "a.load",
+                    body=(
+                        Input(
+                            "asset",
+                            TypeExpr.concrete(ASSET_TYPE),
+                            widget=AssetWidget(kind="model/checkpoint"),
+                        ),
+                    ),
+                ),
+                "b.save": NodeSchema(
+                    "b.save",
+                    body=(
+                        Input(
+                            "sampler",
+                            TypeExpr.concrete(CORE_COMBO),
+                            widget=ComboWidget(options=("supported",)),
+                        ),
+                    ),
+                ),
+            },
+            node_packs={"a.load": "tools-a", "b.save": "tools-b"},
             library=library,
             packs={
-                "tools-a": PackInfo("A", version="1.2.3"),
-                "tools-b": PackInfo("B", version="4.5.6"),
+                "tools-a": PackInfo("A", version="0.1.0"),
+                "tools-b": PackInfo("B", version="9.0.0"),
             },
         )
         add_mount_routes(app, mounts)
@@ -427,6 +460,56 @@ def test_public_plan_is_read_only_project_filtered_and_verified(
             excluded = await response.json()
             assert excluded["packs"] == []
             assert excluded["errors"] == []
+            shared = json.loads(json.dumps(workflow()))
+            saved = shared["environment"]["packs"]["tools-b"]
+            saved.update(version="0.0.1", source="https://untrusted.invalid")
+            node = shared["graphs"]["nested"]["nodes"]["two"]
+            node["values"]["sampler"] = "removed"
+            response = await client.post(
+                "/api/workflows/plan", json={**body, "workflows": [workflow(), shared]}
+            )
+            assert (await response.json())["errors"] == [
+                "node b.save: sampler choice 'removed' unavailable; review the selection"
+            ]
+            node["values"] = {"removedInput": 1}
+            response = await client.post(
+                "/api/workflows/plan", json={**body, "workflows": [shared]}
+            )
+            assert "removedInput" in (await response.json())["errors"][0]
+            node["type"] = "b.absent"
+            shared["environment"]["nodes"]["b.absent"] = {"pack": "tools-b"}
+            response = await client.post(
+                "/api/workflows/plan", json={**body, "workflows": [shared]}
+            )
+            assert "b.absent" in (await response.json())["errors"][0]
+            shared["environment"]["nodes"]["b.absent"] = {"pack": "missing"}
+            response = await client.post(
+                "/api/workflows/plan", json={**body, "workflows": [shared]}
+            )
+            missing = await response.json()
+            assert missing["packs"] == [{"pack": "missing", "version": None}]
+            assert "b.absent" in missing["errors"][0]
+            assert "untrusted.invalid" not in json.dumps(missing)
+            named = json.loads(json.dumps(workflow()))
+            graph = named["graphs"]["root"]
+            graph["nodes"]["one"]["values"]["asset"] = "first.bin"
+            for project in ("excluded", "included"):
+                response = await client.post(
+                    "/api/workflows/plan", json={**body, "project": project, "workflows": [named]}
+                )
+                errors = (await response.json())["errors"]
+                if project == "included":
+                    assert errors == []
+                else:
+                    assert "first.bin" in errors[0] and "model/checkpoint" in errors[0]
+            graph["links"] = {
+                "lost": {
+                    "from": {"node": "one", "port": "removedOutput"},
+                    "to": {"node": "sub", "port": "in"},
+                }
+            }
+            response = await client.post("/api/workflows/plan", json={**body, "workflows": [named]})
+            assert "removedOutput" in (await response.json())["errors"][0]
             assert {asset["digest"] for asset in excluded["assets"]} == {
                 first_digest,
                 second_digest,
@@ -588,8 +671,8 @@ def test_project_registered_records_are_scoped_verified_and_read_only(
     before = path.read_bytes()
     requirements, inputs = load_project_requirements(tmp_path)
     assert requirements.packs == (
-        PackRequirement("tools-a", "1.2.3", ("a.load",)),
-        PackRequirement("tools-b", "4.5.6", ("b.save",)),
+        PackRequirement("tools-a", None, ("a.load",)),
+        PackRequirement("tools-b", None, ("b.save",)),
         PackRequirement("user-added", "7.0.0"),
     )
     assert {asset.digest for asset in requirements.assets} == {
@@ -618,7 +701,8 @@ def test_project_registered_records_are_scoped_verified_and_read_only(
             manifest.parent.mkdir(parents=True, exist_ok=True)
             name = "user_added" if pack == "user-added" else pack
             manifest.write_text(
-                f'[pack]\nname = "{name}"\n[pack.entry]\nnodes = "never_import:NODES"\n'
+                f'[pack]\nname = "{name}"\nnamespaces = ["{name[-1]}"]\n'
+                '[pack.entry]\nnodes = "never_import:NODES"\n'
                 + ("\n[pack.sandbox]\ngpu = true\n" if gpu and pack == "tools-a" else "")
                 + (
                     '\n[[pack.assets]]\nid = "first"\nname = "First asset"\n'
@@ -687,7 +771,7 @@ def test_project_registered_records_are_scoped_verified_and_read_only(
     result = json.loads(cpu.stdout)
     assert result["requirements"] == requirements.to_wire()
     assert result["inputs"] == list(inputs)
-    assert result["plan"]["packs"] == [{"pack": "tools-b", "version": "4.5.6"}]
+    assert result["plan"]["packs"] == []
     assert {row["digest"] for row in result["plan"]["assets"]} == {
         digest_bytes(b"first"),
         digest_bytes(b"second"),
@@ -772,11 +856,10 @@ def test_project_registered_records_are_scoped_verified_and_read_only(
             ]
         ).record_json()
     )
-    wrong_version = run_plan("win-nvidia")
-    assert wrong_version.returncode == 1
-    assert json.loads(wrong_version.stdout)["plan"]["errors"] == [
-        "pack tools-b: saved version is unavailable in the selected target release"
-    ]
+    newer = run_plan("win-nvidia")
+    assert newer.returncode == 0, newer.stderr
+    assert json.loads(newer.stdout)["plan"]["packs"] == []
+    assert json.loads(newer.stdout)["catalogDigest"] != result["catalogDigest"]
     inventory.unlink()
     assert run_plan("win-nvidia").returncode == 1
     assert list(scratch.iterdir()) == []
@@ -796,6 +879,89 @@ def test_project_registered_records_are_scoped_verified_and_read_only(
     blob.write_bytes(b"x" * len(data))
     with pytest.raises(AssetError):
         load_project_requirements(tmp_path)
+
+
+def test_managed_project_keeps_older_provider_and_checks_actual_catalog(tmp_path: Path) -> None:
+    from dinkster_library import LibraryClient
+    from dinkster_supervisor.environment_generations import project_operation
+    from dinkster_supervisor.environment_state import EnvironmentError
+    from dinkster_workers.doctor import prepare_catalog
+    from test_environment_generations import _workspace_tree
+
+    from dinkster.generation_packs import stage_generation_packs
+
+    pack = "example-tally"
+    generation = tmp_path / "candidate"
+    generation.mkdir()
+    _workspace_tree(generation / "python")
+    archive = tmp_path / "source.zip"
+    digest = build_artifact(Path(__file__).parent / "fixtures/pack-testing", archive)
+    archive = archive.rename(tmp_path / f"{digest.split(':')[1]}.zip")
+    lock = Lockfile.of([LockedPack(pack, "0.0.1", digest, "example", (pack,))])
+    stage_generation_packs(generation, lock, {pack: archive})
+    manifest = generation / "pack-sources" / pack / "dinkster-pack.toml"
+    report = prepare_catalog(manifest)
+    assert report.ok, report
+    (generation / "build.json").write_text(
+        json.dumps(
+            {
+                "format": "dinkster.generation/1",
+                "variant": "linux-cpu",
+                "inProcessPacks": [pack],
+            }
+        )
+    )
+    catalog = tmp_path / "selected.lock"
+    catalog.write_text(lock.record_json())
+    library = tmp_path / "dinkster-library"
+    vault = AssetVault(library / "vault")
+    refs = []
+    with LibraryClient(library) as helper:
+        store = LibraryStore(helper)
+        for version, kind in (("1.0.0", "shout"), ("2.0.0", "tally"), ("0.0.1", "removed")):
+            node = f"{pack}.{kind}"
+            data = json.dumps(
+                {
+                    "format": "dinkster-workflow",
+                    "formatVersion": 1,
+                    "graphs": {"main": {"nodes": {"n": {"type": node, "values": {"text": "hi"}}}}},
+                    "environment": {
+                        "packs": {pack: {"version": version}},
+                        "nodes": {node: {"pack": pack}},
+                    },
+                }
+            ).encode()
+            identity = digest_bytes(data)
+            with vault.writer(identity) as writer:
+                writer.write(data)
+                writer.commit()
+            record = store.create("local", kind, identity, "application/x-dinkster-workflow+json")
+            refs.append({"scope": "local", "id": record.id})
+    settings = tmp_path / "environment.json"
+    operation = partial(
+        project_operation,
+        tmp_path,
+        generation=generation,
+        variant="linux-cpu",
+        catalog_lock=catalog,
+        artifacts=tmp_path,
+    )
+    settings.write_text(json.dumps({"format": "dinkster.project/1", "workflows": refs[:2]}))
+    approved = operation()
+    assert cast(dict, approved["requirements"])["packs"] == [{"pack": pack, "version": None}]
+    assert approved["plan"] == {"packs": [], "assets": [], "errors": []}
+    assert operation(target_generation=generation, approved=approved) == approved
+    catalog.write_text(Lockfile.of([replace(lock.packs[0], version="0.0.2")]).record_json())
+    with pytest.raises(EnvironmentError, match="plan changed"):
+        operation(target_generation=generation, approved=approved)
+    catalog.write_text(lock.record_json())
+    settings.write_text(json.dumps({"format": "dinkster.project/1", "workflows": refs}))
+    with pytest.raises(EnvironmentError, match="plan changed"):
+        operation(target_generation=generation, approved=approved)
+    removed = operation()
+    with pytest.raises(EnvironmentError, match="example-tally.removed"):
+        operation(target_generation=generation, approved=removed)
+    assert (generation / "dinkster.lock").read_text().strip() == lock.record_json().strip()
 
 
 def test_confirmed_project_apply_revalidates_and_materializes_only_approved_assets(
