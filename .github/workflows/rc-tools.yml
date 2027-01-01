@@ -1,0 +1,87 @@
+name: Mirror reviewed Desktop tools 0.0.29
+on:
+  push:
+    branches: [mirror-manager-21384e3d]
+permissions:
+  contents: read
+jobs:
+  mirror:
+    if: github.repository == 'Kosinkadink/Dinkster' && github.event.created && !github.event.deleted && github.run_attempt == '1' && github.ref == 'refs/heads/mirror-manager-21384e3d'
+    # GitHub restricts unpublished drafts to callers with push access, even for GET.
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: Kosinkadink/Dinkster-Environments
+          ref: 3e505bfcef03fa8b263ff92dd06a920ac028f6ed
+          path: .release/retention
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+        with:
+          version: '0.13.9'
+          python-version: '3.12.12'
+          enable-cache: false
+      - name: Verify reviewed parent and immutable inputs
+        run: |
+          set -euo pipefail
+          test "$(git log -1 --format=%P)" = 1c0bc07c9e7bfc8e6c44843b6c702de18077e9f1
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' .github/rc-tools/assets.json .github/rc-tools/bootstrap.py .github/workflows/rc-tools.yml)"
+          test "$(git -C .release/retention rev-parse HEAD)" = 3e505bfcef03fa8b263ff92dd06a920ac028f6ed
+          echo 'c0aab2179a8985b02256050959e5f023111c658c6cba230b2beb0892664f2139  .github/rc-tools/bootstrap.py' | sha256sum -c -
+          echo '44272e922a746f35e472f412210cba134abc0860dc4524e90185b52bcbccad1b  .github/rc-tools/assets.json' | sha256sum -c -
+      - name: Read exactly five pinned draft assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/Kosinkadink/Dinkster/releases/506066353 > .release/draft.json
+          jq -e '.draft and .prerelease and .author.login=="Kosinkadink" and .id==506066353 and .tag_name=="rc-stage-21384e3d" and .target_commitish=="1c0bc07c9e7bfc8e6c44843b6c702de18077e9f1"' .release/draft.json
+          jq -S '[.assets[]|{id,name,size,digest,state}]|sort_by(.id)' .release/draft.json | cmp - .github/rc-tools/assets.json
+          mkdir -p .release/input/tools
+          jq -r '.[]|[.id,.name,.digest]|@tsv' .github/rc-tools/assets.json | while read -r id name digest; do
+            gh api -H 'Accept: application/octet-stream' "repos/Kosinkadink/Dinkster/releases/assets/$id" > ".release/input/tools/$name"
+            echo "${digest#sha256:}  .release/input/tools/$name" | sha256sum -c -
+          done
+      - run: uv sync --locked --only-group release-publication
+      - name: Create immutable tools only under the shared publisher lock
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+        run: |
+          .venv/bin/python -IBu - <<'PY'
+          import hashlib, os, sys
+          from pathlib import Path
+          root = Path.cwd()
+          sys.path[:0] = [str(root), str(root/'.release/retention'), str(root/'.github/rc-tools')]
+          import bootstrap, retention
+          os.chdir('.release/input')
+          files, pin = bootstrap.tools()
+          store = bootstrap.object_store()
+          bucket = os.environ['R2_BUCKET']
+          protected = {
+              'channels/stable.json': 'b64ff2c39cf3bb6f749754a3ad7aff55d81c7a4cbe475172cdf30c999a5915e0',
+              'channels/nightly.json': '1f70589348af3eccb68bef48171cca1b5b6251fe2913ab7bf7ce632284b0827a',
+              'engine/index.json': '52a2273ee82a3eed0dc9e024a993cad0ac7b0f20b6e7f3390f8278ca5b490b54',
+              'tools/index.json': 'ee3b4e9a2b2b876e9faa88a6b24584e2d18d8a7fa15f671e78ca1ec52f536572',
+              'tools/2026-12-27-0.0.25-75292d6e/tools-manifest.json': '75292d6e345a2c569a3ec08bd292629a7d25fe0e5ee6f9287f14acc3753560d0',
+          }
+          def check():
+              for key, digest in protected.items():
+                  data = store.get_object(Bucket=bucket, Key=key)['Body'].read()
+                  bootstrap.require(hashlib.sha256(data).hexdigest() == digest, key)
+          with retention.publication_lock(store, bucket):
+              check()
+              bootstrap.mirror(store, files)
+              for path in files:
+                  bootstrap.readback('https://releases.dinkster.org/' + bootstrap.PREFIX + '/' + path.name, path)
+              check()
+          print(pin)
+          PY
