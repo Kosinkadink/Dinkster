@@ -215,7 +215,7 @@ def frontend_build_identity(
             parsed: object = json.loads(read_text(build_manifest, encoding="utf-8"))
             if isinstance(parsed, dict):
                 raw_build = cast("dict[str, object]", parsed).get("build")
-                if _valid_build_id(raw_build):
+                if _valid_build_id(raw_build) and raw_build != "development":
                     identity = cast("str", raw_build)
     if identity is None:
         if manifest_only:

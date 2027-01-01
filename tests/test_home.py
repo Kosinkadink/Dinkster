@@ -4094,17 +4094,32 @@ def test_installation_frontend_address_serves_the_open_installations_own_fronten
         own = TestClient(TestServer(create_home_app(home, frontend=frontends, installation=True)))
         await main.start_server()
         await own.start_server()
+        frontends.shared_url = str(main.make_url("/")).rstrip("/")
         try:
             assert (await own.get("/")).status == 503
             status = await (await own.get("/supervisor/status")).json()
             assert status["installationFrontend"] == "http://127.0.0.1:1"
             assert status["frontend"] == str(shared) and status["frontendKind"] == "folder"
+            assert status["sharedFrontend"] == frontends.shared_url
+            assert "sharedFrontendBuild" not in status
 
+            manifest = shared / "build.json"
+            manifest.write_text('{"build":"shared-a"}')
+            (folder / "build.json").write_text('{"build":"own-b"}')
             await main.post("/supervisor/engine", json={"root": str(developed)})
             await wait_for(main, lambda s: s["state"] == "ready")
             assert "<title>folder</title>" in await (await own.get("/")).text()
             assert "<title>shared</title>" in await (await main.get("/")).text()
             assert await (await own.get("/api/nodes")).json() == {"engine": "engine"}
+            status = await (await own.get("/supervisor/status")).json()
+            assert status["frontendBuild"] == "own-b"
+            assert status["sharedFrontendBuild"] == "shared-a"
+            assert "sharedFrontendBuild" not in await (await main.get("/supervisor/status")).json()
+            manifest.write_text('{"build":"shared-updated"}')
+            updated = await (await own.get("/supervisor/status")).json()
+            assert updated["sharedFrontendBuild"] == "shared-updated"
+            manifest.write_text('{"build":"development"}')
+            assert "sharedFrontendBuild" not in await (await own.get("/supervisor/status")).json()
 
             await main.post("/supervisor/engine", json={"root": str(newer)})
             await wait_for(main, lambda s: s["open"]["root"] == str(newer))

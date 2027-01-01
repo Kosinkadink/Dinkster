@@ -1,17 +1,9 @@
 """dinkster-home: the always-on Dinkster process.
 
-One per user. It owns the public address and serves the frontend itself, so
-the browser and Desktop show a page before any engine runs, and it passes
-every other path, ``/api`` and the events socket included, to the engine of
-the installation that is open. Engines keep running under their own managed
-supervisors (``environment_runtime.start_engine``); this process starts them
-through ``dinkster-env start`` and proxies to the supervisor's address.
-
-It listens on two addresses. The main one serves the shared frontend: the
-projects page and every editor that can use it. The installation frontend
-address serves the open installation's own frontend (see ``home_frontend``),
-which can differ even on the same schema wire version. Both answer the same
-routes otherwise.
+One per user. Home serves the shared projects page before any engine runs.
+Its second listener serves the open installation's frontend, which can differ
+even on the same schema wire version. Home starts engines with ``dinkster-env
+start`` and proxies API and event traffic to their managed supervisors.
 
 Routing, in order:
 - ``/supervisor/*`` answers here (status, installations, open, restart, stop,
@@ -46,9 +38,10 @@ Status wire: the supervisor's protocol 1 (see ``supervisor.py``) plus
 ``"projectsFolder"`` (the default parent for new projects' Files folders),
 ``"frontend"`` and ``"frontendKind"`` (shared location and kind: ``installed``,
 ``folder`` or ``dev``), ``"frontendBuild"`` (build or archive key),
-``"installationFrontend"`` (installation origin), ``"sharedFrontend"``
-(return origin, only on the installation listener with a shared UI) and
+``"installationFrontend"`` (installation origin) and
 ``"installationFrontendWarning"`` (why the default port is unavailable).
+Only the installation listener reports ``"sharedFrontend"`` (shared UI origin)
+and ``"sharedFrontendBuild"`` (its build ID when the manifest supplies one).
 ``"open": {"root", "engine", "installationId"?, "name"?}`` identifies the
 open engine. ``installationId`` spans retained roots. ``state`` is the engine
 state or ``stopped`` when none is open. Restart then opens the default or
@@ -1876,6 +1869,11 @@ async def _status(request: web.Request, project: str | None) -> dict[str, object
         status["frontendKind"] = frontends.shared.kind
         if request.app[INSTALLATION_KEY] and frontends.shared_url:
             status["sharedFrontend"] = frontends.shared_url
+            shared_build = await asyncio.to_thread(
+                frontend_build_identity, frontends.shared, manifest_only=True
+            )
+            if shared_build is not None:
+                status["sharedFrontendBuild"] = shared_build
     if frontends.installation_url:
         status["installationFrontend"] = frontends.installation_url
     if frontends.installation_warning:
