@@ -60,14 +60,19 @@ packs by default. For a source checkout, select them through
 [development setup](install.md#development-packs-from-local-folders) first.
 The source launcher alone selects no packs.
 
-If you already have the checkpoint, open **Storage > Add > Add a model folder**
-before running. Add your existing models root with downloads off for read-only
-access. See [model folders](install.md#model-folders) for operator permissions,
-project visibility and download settings.
+Open your project. If **Select run target** appears instead of **Run**, click
+it to open **Projects**. Choose **Remember here**, select your installation
+and choose **Open**. Save the [SD 1.5 quickstart workflow](quickstart-sd15.json).
+In **Search Dinkster** (`Ctrl+K`), find **Import workflow from file** under
+**Commands** and select the JSON.
 
-Wait for the checkpoint scan to finish. Save the
-[SD 1.5 quickstart workflow](quickstart-sd15.json), choose **Import workflow
-from file** in the editor and select **Run**. If the checkpoint is missing,
+If you already have the checkpoint, open **Storage > Add > Add a model folder**.
+Select the folder containing the file and choose **Checkpoints** if asked for
+the kind. Leave downloads off for read-only access, choose **Add folder** and
+wait for the scan to finish. See [model folders](install.md#model-folders)
+for operator permissions, project visibility and download settings.
+
+Select **Run**. If the checkpoint is missing,
 review the pinned Hugging Face source, file size (about 2.13 GB) and destination
 before approving the download of `v1-5-pruned-emaonly-fp16.safetensors`.
 The default folder is `~/Dinkster/Models/checkpoints`
@@ -85,9 +90,9 @@ To build the same graph manually on the empty canvas:
 4. Decode the sampled latent with `VAE Decode` and connect it to `Save Image`.
 5. Select **Run** and wait for the image preview and saved output.
 
-In `Load Checkpoint`, use **Browse** to select the checkpoint. If it is missing,
-check that **Storage** recognizes the checkpoint folder and that the project
-has it enabled. Restart the engine if prompted.
+If **1 model missing** persists, open it and choose **Details** to check the
+expected filename. Check that **Storage** recognizes the checkpoint folder
+and that the project has it enabled. Restart the engine if prompted.
 
 This is the default SD 1.5 graph: checkpoint loader, two text encoders, empty
 latent image, sampler, VAE decoder, and image saver. No ComfyUI checkout or

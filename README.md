@@ -79,27 +79,33 @@ See [installation](docs/install.md) for custom locations and offline setup.
 
 ## Make your first image
 
-1. Open a local project. Save [quickstart-sd15.json](docs/quickstart-sd15.json)
-   with GitHub's **Download raw file** button. In the editor, choose
-   **Import workflow from file** and select the JSON.
+1. In **Projects**, select **Default** and choose **Open**. If the editor
+   shows **Select run target** instead of **Run**, click it. Under **Runs on**,
+   choose **Remember here**, select your local installation (`project` for
+   the default CLI setup), then choose **Open** again.
+2. Save [quickstart-sd15.json](docs/quickstart-sd15.json) with GitHub's
+   **Download raw file** button. In **Search Dinkster** (`Ctrl+K`), search for
+   `Import workflow`. Under **Commands**, choose **Import workflow from file**
+   and select the JSON.
    The graph loads Stable Diffusion 1.5, encodes two prompts, samples an
    empty latent for 20 steps, decodes it and passes it to **Save Image**.
-2. Already have `v1-5-pruned-emaonly-fp16.safetensors`? Choose
-   **Storage > Add > Add a model folder**, select your existing models root
-   and leave downloads off for read-only access. Check **Used by** for your
-   project and choose **Add folder**. Wait for `checkpoints` to finish
-   scanning before running, or an existing file may still appear missing.
-3. Choose **Run**. If the exact file is missing, review the Hugging Face
-   source, size and destination before approving the model download.
+3. Already have `v1-5-pruned-emaonly-fp16.safetensors`? Choose
+   **Storage > Add > Add a model folder** and select the folder containing
+   the file. If asked what the files are, choose **Checkpoints**. Leave
+   downloads off for read-only access, check **Used by** for your project
+   and choose **Add folder**. Wait for the scan to finish.
+4. Choose **Run**. If **Download models** opens, review the Hugging Face
+   source, size and destination before choosing **Download 1 model**.
    Once it finishes, choose **Run** again if the job hasn't started.
    If no destination is available, configure a writable
    [model download folder](docs/install.md#model-folders).
-4. Look for the preview and an image with the `sd15` prefix in your output
-   folder (normally `~/.dinkster/library/output` for the CLI). Choose **Save**
-   to keep the workflow too. Reopen it and edit the positive prompt,
+5. In **Runs > Finished**, click a thumbnail to see the image. Look for
+   `sd15_00001.png` in your output folder (normally `~/.dinkster/library/output`
+   for the CLI). Save the workflow too (`Ctrl+S`). Edit the positive prompt,
    `a cinematic landscape, detailed lighting`, to try a different scene.
 
-If the checkpoint is still missing, use **Browse** in **Load Checkpoint**.
+If Dinkster offers to download a file you have, close the prompt and click
+**1 model missing > Details** to check which filename the workflow expects.
 If nodes are missing, check the installed packs against the
 [workflow walkthrough](docs/quickstart.md#generate-a-first-image).
 
