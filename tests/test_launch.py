@@ -943,13 +943,17 @@ environment.preparation_progress = progress
                         assert started.status == 409, await started.text()
                         assert (await started.json())["error"] == "plan-changed"
                         files["/static/" + path] = b"invalid dependency lock"
-                        assert cli_main([*query, "--plan"]) == 1
-                        error = capfd.readouterr().err.split("setup refused: ", 1)[-1].strip()
-                        refused = await client.get(
-                            "/supervisor/setup", params={"root": str(root), "channel": "nightly"}
-                        )
-                        assert refused.status == 400, await refused.text()
-                        assert (await refused.json())["message"] == error
+                        for missing_registry in (False, True):
+                            if missing_registry:
+                                files.clear()
+                            assert cli_main([*query, "--plan"]) == 1
+                            error = capfd.readouterr().err.split("setup refused: ", 1)[-1].strip()
+                            refused = await client.get(
+                                "/supervisor/setup",
+                                params={"root": str(root), "channel": "nightly"},
+                            )
+                            assert refused.status == 400, await refused.text()
+                            assert (await refused.json())["message"] == error
                         assert not root.exists()
                         assert all(path.endswith(".json") for path, _ in requests)
                         await home.shutdown()
