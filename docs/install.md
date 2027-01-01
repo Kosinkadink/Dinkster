@@ -18,11 +18,13 @@ Use Python 3.12 or newer. Create a virtual environment with `python -m venv .ven
 and activate it with `source .venv/bin/activate` on Linux or macOS, or
 `.\.venv\Scripts\Activate.ps1` in Windows PowerShell. Install `uv` alongside
 `dinkster` so setup and updates can find it on PATH. You do not need a Git
-checkout or Node.js. This example selects Stable on Linux x86-64:
+checkout or Node.js. This example selects Stable on Linux x86-64 with
+an NVIDIA GPU. Check the [GPU requirements and setup commands](../README.md#choose-your-gpu)
+for your platform. Replace `0` with the index from `nvidia-smi` if needed.
 
 ```sh
 python -m pip install dinkster uv
-dinkster setup --variant linux-cpu
+dinkster setup --variant linux-nvidia --gpu 0
 dinkster
 ```
 
@@ -42,8 +44,9 @@ dinkster workflow run example.json --engine http://127.0.0.1:3639 --project defa
 
 See [saved file formats, targets and permissions](supported/server-api-and-execution.md).
 
-Use `win-cpu` on Windows or `mac-arm64` on Apple Silicon. Other published
-variants can be selected explicitly. Setup prints the engine, Python/base,
+On Windows, use `win-nvidia` or `win-nvidia-cu126` with `--gpu 0` for the
+first NVIDIA card. On Apple Silicon, use `mac-arm64` without `--gpu`.
+Setup prints the engine, Python/base,
 default packs, exact source and dependency-lock identities, installation paths,
 payload sizes and cache reuse before asking for confirmation. It acquires the
 reviewed runtime and locked pack wheels only after confirmation. Declining
@@ -93,14 +96,15 @@ the running supervisor and the installed pip package have different versions.
 Older launchers may not report a version, so restart even without a warning.
 
 Activate the original virtual environment and wait for jobs to finish. For an
-engine started with `dinkster serve`, run the following commands. If you used a
-custom `--root PATH`, pass it to both `dinkster` commands.
+engine started with `dinkster serve`, keep the same GPU assignment on restart
+(here, the first NVIDIA card). Omit `--gpu 0` on Apple Silicon. If you used
+a custom `--root PATH`, pass it to both `dinkster` commands.
 
 ```sh
 dinkster stop --engine-only --yes
 python -m pip install --upgrade dinkster
 python -m pip check
-dinkster serve --yes
+dinkster serve --gpu 0 --yes
 ```
 
 If you launched with `dinkster`, use `dinkster stop --yes` instead to stop the
@@ -145,7 +149,7 @@ This option is separate from `--mirror`, which selects channel, base and
 Dinkster release artifact locations. Warm shared-store wheels need no index
 access. Repair and move remain offline.
 
-For cached published setup, use `dinkster setup --offline --yes --variant VARIANT`
+For cached published setup, add `--offline --yes` to your [setup command](#install-from-pip)
 with the same `--channel`, `--mirror`, `--registry` and `--data` selection used
 to populate the cache. Retained channel, release, registry and dependency-lock
 metadata, runtime payloads and locked pack wheels must all be available.
@@ -272,9 +276,9 @@ and the [registry operating notes](registry-operations.md).
 ## Develop from source
 
 Use a full Git clone (`git fetch --unshallow` for a shallow checkout) so
-setup can derive the development version. Run `./run.sh` on Linux/macOS or
-`.\run.ps1` on Windows. The launcher installs the pinned frontend wheel and
-prepares a contributor snapshot with a live engine.
+setup can derive the development version. Select your [GPU build](../README.md#choose-your-gpu)
+explicitly. The commands below use Linux NVIDIA. Substitute `win-nvidia` or
+`win-nvidia-cu126` on Windows, or `mac-arm64` on Apple Silicon.
 Contributor bootstrap and CI use standard GIL CPython 3.14.10 and require uv
 0.13.6 or newer. Only Python 3.14 is tested; older versions may still work
 where the package minimum allows them.
@@ -283,7 +287,7 @@ below. Substitute `python3` if your shell has no `python` command. The
 [full maintainer suite](testing.md#cpu-checks) requires additional private inputs.
 
 ```sh
-uv run --no-project python scripts/develop.py setup --yes
+uv run --no-project python scripts/develop.py setup --variant linux-nvidia --yes
 python scripts/develop.py run -- python -m pytest -q -n0 tests/test_api_v1.py
 python scripts/develop.py run -- ruff check .
 python scripts/develop.py run -- pyright
@@ -294,13 +298,12 @@ Setup creates a sibling `.<checkout-name>-development` environment, not a root
 directory, forwards input/output and returns the command's exit status. Plain
 `uv run` and `uv sync` in the checkout cannot replace that snapshot's torch.
 Rerun setup after dependency changes. Source-only engine edits need a stop/start:
-`python scripts/develop.py stop`, then `python scripts/develop.py start`.
+`python scripts/develop.py stop --yes`, then `python scripts/develop.py start --gpu 0 --yes`
+for the first NVIDIA card. Omit `--gpu 0` for Apple Silicon.
 Use `python scripts/develop.py --root /absolute/environment ...` to select another
 environment consistently for setup, tools and runtime commands.
 
-CPU is the default on Linux and Windows. Select `--variant linux-nvidia` or
-`--variant win-nvidia` explicitly for an NVIDIA development runtime. Apple Silicon
-uses `mac-arm64` with MPS; Intel macOS is unsupported. Development resolves the
+Apple Silicon uses MPS; Intel macOS is unsupported. Development resolves the
 checkout's locked requirements against the selected variant's torch index,
 records the resulting inventory and uses the snapshot's isolated interpreter.
 It does not change published setup or channel selection.
@@ -561,8 +564,8 @@ not been published. The source engine must be a Dinkster checkout. Select a new
 environment outside those folders and the base variant for the host:
 
 ```sh
-dinkster develop --root /absolute/environment --source /absolute/Dinkster --pack-source /absolute/pack --library-source /absolute/helper --variant linux-cpu --plan
-dinkster develop --root /absolute/environment --source /absolute/Dinkster --pack-source /absolute/pack --library-source /absolute/helper --variant linux-cpu --yes
+dinkster develop --root /absolute/environment --source /absolute/Dinkster --pack-source /absolute/pack --library-source /absolute/helper --variant linux-nvidia --gpu 0 --plan
+dinkster develop --root /absolute/environment --source /absolute/Dinkster --pack-source /absolute/pack --library-source /absolute/helper --variant linux-nvidia --gpu 0 --yes
 ```
 
 Repeat `--pack-source` and `--library-source` for additional local folders; omit
@@ -605,7 +608,7 @@ Published bundles remain the supported default. For development or a platform
 without a suitable bundle, setup refuses and names the supported published
 variants. It does not resolve or choose a local replacement automatically.
 `dinkster-env --root /absolute/new-environment setup
---from-scratch --variant linux-cpu --source /absolute/Dinkster --yes` explicitly
+--from-scratch --variant linux-nvidia --gpu 0 --source /absolute/Dinkster --yes` explicitly
 resolves the checkout lock against the variant's torch index and builds engine
 wheels locally. The plan states that resolution occurs before downloading.
 It does not fetch a channel or an engine/base release. The pinned interpreter
@@ -618,7 +621,7 @@ interpreter and variant definitions used for checkout-local resolution;
 without it, the same option selects the supported custom-base rows above.
 
 Contributor setup uses this local resolution through `python scripts/develop.py
-setup --variant linux-cpu --yes`, with the same `--python`/`--variants` overrides.
+setup --variant linux-nvidia --yes`, with the same `--python`/`--variants` overrides.
 Neither Desktop nor channel updates choose it automatically. Local snapshots
 are marked `source: local`; doctor reports their local origin and checks their
 recorded inventory. Channel update refuses them: install a fresh published
@@ -648,7 +651,7 @@ the snapshot. The selected environment must pass the functional check,
 including when reusing cached interpreter artifacts:
 
 ```powershell
-uv run --no-project python scripts/develop.py setup --variant win-cpu --yes
+uv run --no-project python scripts/develop.py setup --variant win-nvidia --yes
 python scripts/develop.py run -- python -m pytest -q
 ```
 

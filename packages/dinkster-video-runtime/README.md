@@ -8,7 +8,7 @@ full decoded frame batch. Includes the opt-in video-preview pack.
 From the repository root:
 
 ```sh
-python scripts/develop.py setup --yes
+python scripts/develop.py setup --variant linux-nvidia --yes
 python scripts/develop.py run -- python -m pytest -q -n0 tests/test_video_formats.py tests/test_video_runtime.py
 ```
 
