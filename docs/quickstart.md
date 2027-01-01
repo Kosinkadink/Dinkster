@@ -54,9 +54,8 @@ port is busy, add `--port 4640` to the start command and open that port instead.
 
 ## Generate a first image
 
-The workflow uses `dinkster-models`, `dinkster-conditioning`, `dinkster-latent`,
-`dinkster-sampling` and `dinkster-image`. Published setup includes these
-packs by default. For a source checkout, select them through
+The workflow uses Core (`dinkster-core`) and Media (`dinkster-media`).
+Published setup includes both by default. For a source checkout, select them through
 [development setup](install.md#development-packs-from-local-folders) first.
 The source launcher alone selects no packs.
 

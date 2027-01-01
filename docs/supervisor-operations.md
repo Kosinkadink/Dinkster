@@ -4,6 +4,36 @@ Use the [installation guide](install.md) for a published environment and the
 [environment guide](environments-and-updates.md) for layout and update concepts.
 The environment CLI's `--help` and its subcommand help are the option reference.
 
+## Home and CLI installation coverage
+
+Published first setup shares its planner and apply implementation across Home,
+`dinkster setup` and `dinkster-env setup`. Explicit source locks, adoption, custom
+bases and source builds retain their separate CLI inputs and use the same
+generation builder. Update, restore, check/repair, cleanup, move, development
+builds, software history, project selection and additive pack reviews already have
+environment CLI adapters.
+
+`dinkster installation list` prints Home's registered roots, names and editor
+details as JSON. Use a listed absolute path for `ROOT` in these commands:
+
+| Action | Command |
+| --- | --- |
+| Change the name shown in Home | `dinkster installation rename --root ROOT NAME` |
+| List projects using this installation, including fallback choices | `dinkster installation usage --root ROOT` |
+| Show the folder in the system file manager | `dinkster installation open-folder --root ROOT` |
+| Read installed pack permissions | `dinkster installation packs --root ROOT` |
+| Read sandbox settings or change them for the next start | `dinkster installation sandbox --root ROOT [--set on\|off]` |
+| Read or change a pack's internet addresses | `dinkster installation internet --root ROOT PACK [--allow ADDRESS\|--deny ADDRESS]` |
+| Review software removal and retained files | `dinkster installation remove-software --root ROOT` |
+
+To apply a removal, repeat the review command with `--approve DIGEST` using the
+returned `approval` value. A changed plan requires fresh review. This stops the
+installation's engines and removes managed builds while retaining user files.
+`dinkster installs remove` only unregisters an entry from the station configuration.
+
+Home's retained job IDs and cancellation routes are process-owned HTTP adapters.
+CLI operations expose progress files and sibling cancellation markers instead.
+
 ## Ports and station configuration
 
 Dinkster uses public port 3639 and station management port 3649 by default.

@@ -78,8 +78,8 @@ Review a channel update with `dinkster update --plan`, then apply it with
 then `dinkster restore-previous` (alias `dinkster rollback`) to restore it.
 
 Fresh installations have no previous snapshot to restore. The commands below
-for choosing an older snapshot by ID are available on `main`, but the 0.0.27
-launcher does not recognize `history` or `restore`.
+for choosing an older snapshot by ID require launcher 0.0.28 or newer. If
+`dinkster history` reports an unknown command, [upgrade the pip launcher](#upgrade-the-pip-launcher).
 
 For an older snapshot, run `dinkster history list` and `dinkster history show ID`.
 Review `dinkster restore ID --plan`, then run `dinkster restore ID` to confirm.
@@ -194,6 +194,10 @@ minimum versions. It does not pin release bytes: the registry client chooses
 the newest active version whose declared engine range admits that interpreter's
 engine version, then verifies the selected archive by size and BLAKE3 digest.
 
+Standard setup selects Core, Media, Utilities, Model Families, Vision, 3D and
+Partner Nodes (`dinkster-nodes-remote`). Installing Partner Nodes does not enable
+paid services. NVIDIA RTX (`dinkster-nvidia-rtx`) is optional.
+
 ```sh
 python -m dinkster.manager --registry https://registry.dinkster.org prepare-registry-sources --catalog-lock /scratch/dinkster.lock --artifacts /scratch/artifacts --allow-missing
 ```
@@ -256,7 +260,7 @@ creating the output directory or changing an installed snapshot.
 Confirmed published `dinkster-env setup` and `update` run these commands with
 the acquired target engine, in isolated temporary storage before opening an
 activation journal. Standard setup stops if the registry cannot supply compatible
-Models, Conditioning, Latent, Sampling and Image packs. Check registry access and
+Core and Media packs. Check registry access and
 retry setup. Other unavailable defaults appear in `unavailablePacks` and on
 stderr. Updates re-resolve the installed official selection;
 an unavailable compatible release refuses without changing environment settings,

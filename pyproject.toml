@@ -1,6 +1,6 @@
 [project]
 name = "dinkster"
-version = "0.0.27"
+version = "0.0.28"
 description = "Local workflow engine, browser editor and command-line tools for image, video and audio generation"
 readme = { content-type = "text/markdown", text = """
 # Dinkster
@@ -23,8 +23,8 @@ dependencies = [
     "dinkster-aimdo==0.6.2",
     "comfy-kitchen==0.2.45",
     "cryptography>=44",
-    "dinkster-api==0.0.27",
-    "dinkster-engine==0.0.27",
+    "dinkster-api==0.0.28",
+    "dinkster-engine==0.0.28",
     "dinkster-token-verifier==0.1.2",
     "dinkster-supervisor",
     "opencv-contrib-python-headless>=5.0,<5.1",
@@ -58,7 +58,7 @@ supervisor = ["dinkster-supervisor"]
 
 [dependency-groups]
 engine-base = [
-    "dinkster-workflow==0.1.3",
+    "dinkster-workflow==0.1.4",
     "numpy==2.5.1",
     "opencv-contrib-python-headless==5.0.0.93",
 ]
@@ -69,7 +69,7 @@ angle = [
 release-publication = ["boto3>=1.40,<2", "dinkster-supervisor"]
 dev = [
     "boto3>=1.40,<2",
-    "dinkster-frontend==0.1.3",
+    "dinkster-frontend==0.1.4",
     "dinkster-supervisor",
     "hypothesis>=6",
     "onnxruntime==1.29.0",

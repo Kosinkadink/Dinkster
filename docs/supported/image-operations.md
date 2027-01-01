@@ -386,7 +386,7 @@
   (DETR ResNet-50); the prompt filters the fixed COCO class set by
   case-insensitive name, and an empty prompt keeps every class
 - COCO object detection through the standard, digest-pinned
-  `dinkster-vision-rtdetr` float32 CPU vision component (RT-DETR v4 x-HGNet), with
+  `dinkster-vision` float32 CPU vision component (RT-DETR v4 x-HGNet), with
   strict fp16 checkpoint loading, unrestricted finite score thresholds,
   source-compatible per-frame slice-stop limits, and source-sized boxes
 - Text-prompted object detection through the standard, digest-pinned

@@ -1,6 +1,6 @@
 """Check a registry-installed multipart fixture through the public engine API.
 
-Install the published tests/fixtures/multipart-inference wheel and dinkster-models
+Install the published tests/fixtures/multipart-inference wheel and dinkster-core
 through the public managed pack command first. This checks process placement and
 loaded-model exchange, not sampling parity or the earlier admission controls.
 """
@@ -33,7 +33,7 @@ def main():
     record = json.loads((generation / "inference-process.json").read_text())
     assert "multipart-model~shared" in record["members"], record
     assert "multipart-model" not in record["members"], record
-    assert "dinkster-models" in record["members"], record
+    assert "dinkster-core" in record["members"], record
     runtime = json.loads((root / "runtime" / generation.name / "main.json").read_text())
     base = runtime["url"]
 

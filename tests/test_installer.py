@@ -1915,6 +1915,7 @@ def test_registry_download_retries_only_transport(
 ) -> None:
     import ssl
     import urllib.error
+    import urllib.request
     from collections import Counter
 
     from dinkster_registry import artifact_digest
@@ -1965,7 +1966,7 @@ def test_registry_download_retries_only_transport(
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
     if outcome in ("handshake", "certificate"):
-        original = installer_module.urllib.request.urlopen
+        original = urllib.request.urlopen
         interrupted = False
 
         def handshake(request, *args, **kwargs):
@@ -1980,7 +1981,7 @@ def test_registry_download_retries_only_transport(
                 raise urllib.error.URLError(error)
             return original(request, *args, **kwargs)
 
-        monkeypatch.setattr(installer_module.urllib.request, "urlopen", handshake)
+        monkeypatch.setattr(urllib.request, "urlopen", handshake)
     try:
         fetch = http_registry_fetcher(f"http://127.0.0.1:{server.server_port}", timeout=1)
         if outcome in ("timeout", "disconnect", "handshake"):
@@ -2257,6 +2258,26 @@ def test_resolve_release_is_exact_or_refusal(tmp_path: Path) -> None:
             resolve_release(registry, "demo", "1.0.0")
     finally:
         server.shutdown()
+
+
+def test_default_selection_requires_providers_regardless_of_pack_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib.resources
+
+    from dinkster import registries
+
+    defaults = tmp_path / "default-packs.toml"
+    monkeypatch.setattr(importlib.resources, "files", lambda package: tmp_path)
+    minimal = 'required = ["loader"]\n[packs]\nloader = "1.0.0"\n'
+    defaults.write_text(minimal)
+    assert registries.default_pack_selection() == ({"loader": "1.0.0"}, ["loader"])
+    expanded = minimal + 'extra = "2.0.0"\n'
+    defaults.write_text(expanded)
+    assert registries.default_pack_minimums() == {"loader": "1.0.0", "extra": "2.0.0"}
+    defaults.write_text(expanded.replace("loader =", "substitute ="))
+    with pytest.raises(InstallError, match="required packs"):
+        registries.default_pack_selection()
 
 
 @pytest.mark.parametrize(

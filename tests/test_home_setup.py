@@ -29,6 +29,42 @@ def environment_script(arguments: tuple[str, ...], script: str) -> tuple[str, ..
     return (*arguments[: module - 1], "-c", script, *arguments[module + 1 :])
 
 
+def test_cli_installed_software_requires_current_review(
+    cleanup_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    from dinkster_supervisor.environment_stores import register_project
+
+    from dinkster.cli import main
+
+    for variable in ("XDG_DATA_HOME", "LOCALAPPDATA", "DINKSTER_HOME"):
+        monkeypatch.setenv(variable, str(tmp_path / "account"))
+    monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
+    root = cleanup_project.resolve()
+    store = root.parent / "store"
+    store.mkdir()
+    (root / "store").write_text(str(store))
+    write_document(root / "environment.json", {"libraryRoot": str(root / "library")})
+    register_project(root, store)
+    target = ["--root", str(root)]
+    assert main(["installation", "rename", *target, "  Film  "]) == 0
+    capsys.readouterr()
+    assert main(["installation", "list"]) == 0
+    (row,) = json.loads(capsys.readouterr().out)["installations"]
+    assert (row["name"], row["root"]) == ("Film", str(root))
+    remove = ["installation", "remove-software", *target]
+    assert main(remove) == 0
+    approval = json.loads(capsys.readouterr().out)["approval"]
+    (root / "notes.txt").write_text("keep")
+    assert main([*remove, "--approve", approval]) == 1
+    assert (root / "builds/3/build.json").exists()
+    assert main(remove) == 0
+    fresh = json.loads(capsys.readouterr().out)["approval"]
+    assert main([*remove, "--approve", fresh]) == 0
+    assert not (root / "builds/3").exists()
+    assert (root / "notes.txt").read_text() == "keep"
+    assert (root / "workflows/sentinel").read_text() == "workflows"
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -480,6 +516,10 @@ environment_move.preparation_progress = progress
         installed = await home_setup.environment_command(
             root,
             "setup",
+            "--catalog-lock",
+            fixture["catalogLock"],
+            "--artifacts",
+            fixture["artifacts"],
             "--variant",
             "fixture-cpu",
             "--data",
@@ -1507,6 +1547,10 @@ environment_state.preparation_progress = progress
         installed = await home_setup.environment_command(
             root,
             "setup",
+            "--catalog-lock",
+            fixture["catalogLock"],
+            "--artifacts",
+            fixture["artifacts"],
             "--channel",
             "nightly",
             "--variant",
@@ -1685,6 +1729,10 @@ observed.preparation_progress = progress
         installed = await home_setup.environment_command(
             root,
             "setup",
+            "--catalog-lock",
+            fixture["catalogLock"],
+            "--artifacts",
+            fixture["artifacts"],
             "--channel",
             "nightly",
             "--variant",
@@ -2208,6 +2256,15 @@ environment.preparation_progress = progress
 """
                 )
             arguments = environment_script(arguments, script + "environment.main()")
+            # This fixture isolates runtime transactions from default-pack planning.
+            if "setup" in arguments:
+                arguments = (
+                    *arguments,
+                    "--catalog-lock",
+                    fixture["catalogLock"],
+                    "--artifacts",
+                    fixture["artifacts"],
+                )
         return await launch(executable, *arguments, **kwargs)
 
     monkeypatch.setattr(home_setup.asyncio, "create_subprocess_exec", signed_process)
@@ -2465,6 +2522,9 @@ def test_held_library_preserves_read_only_facts_and_refuses_start_without_acquis
         home_setup, "detect_graphics_cards", lambda: None if unavailable == "hardware" else []
     )
     monkeypatch.setattr(home_setup, "library_engine", lambda _: "other installation/main")
+    monkeypatch.setattr(
+        "dinkster_supervisor.environment_state.library_engine", lambda _: "other installation/main"
+    )
 
     def no_build(*args: object, **kwargs: object) -> None:
         raise ValueError("metadata unavailable")

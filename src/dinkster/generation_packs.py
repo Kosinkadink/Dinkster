@@ -25,7 +25,7 @@ from dinkster_registry import (
     build_artifact,
     unpack_artifact,
 )
-from dinkster_schema import TypeExpr, canonical_claim, canonical_name
+from dinkster_schema import TypeExpr, canonical_claim, canonical_name, claim_covers
 from dinkster_security.documents import Release as SecurityRelease
 from dinkster_security.host import SecurityHost
 from dinkster_security.inventory import generation_dependencies
@@ -508,6 +508,31 @@ def generation_pack_specs(
                 f"notice {finding.notice.id} revision {finding.notice.revision}, "
                 f"decision {finding.decision}"
             )
+    # Namespace authority also covers alternate registries and live folders.
+    # Neither proves that the code sharing a writable sandbox is ours.
+    official = {
+        entry.pack
+        for entry in lock.packs
+        if entry.publisher == "dinkster"
+        and entry.source == "registry:https://registry.dinkster.org"
+        and manifests[entry.pack].node_source != "remote-gateway-catalog"
+    }
+    # Borrowed types can load another pack's Python even without a declared
+    # dependency. Selection can change the provider, so check all candidates.
+    verified = {name for name, deps in reachable_packs.items() if official.issuperset(deps)}
+    external = [manifest for name, manifest in manifests.items() if name not in verified]
+    shared_write_manifests = frozenset(
+        manifests[name].path
+        for name in verified
+        if not any(
+            type_id in peer.uses_types
+            or any(
+                type_id == claim or claim_covers(claim, type_id) for claim in peer.type_namespaces
+            )
+            for type_id in manifests[name].uses_types
+            for peer in external
+        )
+    )
     expanded: list[PackSpec] = []
     for spec in specs:
         manifest = load_manifest(spec.manifest, part=spec.part)
@@ -521,6 +546,7 @@ def generation_pack_specs(
                 replace(
                     spec,
                     part=execution.part,
+                    shared_write_manifests=shared_write_manifests,
                     python=None if spec.in_process else str(python),
                 )
             )
@@ -595,6 +621,14 @@ def _resident_nodes(specs: Sequence[PackSpec]) -> dict[str, tuple[str, ...]]:
     }
 
 
+def _inference_candidate(
+    spec: PackSpec, manifest: PackManifest, resident_nodes: Mapping[str, tuple[str, ...]] | None
+) -> bool:
+    return (spec.trust_reserved and spec.part is None and not manifest.parts) or bool(
+        resident_nodes and resident_nodes.get(manifest.execution_id)
+    )
+
+
 def prepare_inference_process(
     generation: Path,
     *,
@@ -635,7 +669,7 @@ def prepare_inference_process(
         generation,
         list(specs),
         isolated=isolated_inference_packs,
-        resolve_dependencies=wheel_store is not None,
+        resident_nodes=resident_nodes if wheel_store is not None else None,
     )
     members = [
         load_manifest(spec.manifest, part=spec.part).execution_id
@@ -678,11 +712,10 @@ def prepare_inference_process(
 
     if wheel_store is not None:
         candidates: dict[str, list[tuple[PackSpec, PackManifest]]] = {}
-        for spec in specs:
+        for spec in grouped:
             manifest = load_manifest(spec.manifest, part=spec.part)
-            if manifest.execution_id not in members and (
-                resident_nodes.get(manifest.execution_id)
-                or (spec.trust_reserved and spec.part is None and not manifest.parts)
+            if manifest.execution_id not in members and _inference_candidate(
+                spec, manifest, resident_nodes
             ):
                 candidates.setdefault(manifest.name, []).append((spec, manifest))
         for selections in candidates.values():
@@ -922,7 +955,7 @@ def _group_first_party_packs(
     specs: list[PackSpec],
     *,
     isolated: tuple[str, ...] | None = None,
-    resolve_dependencies: bool = False,
+    resident_nodes: Mapping[str, tuple[str, ...]] | None = None,
     sandbox_packs: bool = True,
 ) -> tuple[PackSpec, ...]:
     from .pack_spec import shared_process_refusal
@@ -1011,12 +1044,16 @@ def _group_first_party_packs(
             raise CompositionError("recorded inference environment must name a member")
         else:
             python = specs[names[environment]].python
+        paths = tuple(Path(specs[names[name]].manifest) for name in (*members, *unsandboxed))
         for name in (*members, *unsandboxed):
             spec = specs[names[name]]
             manifest = load_manifest(spec.manifest, part=spec.part)
             if (
                 shared_process_refusal(
-                    spec, manifest, sandbox_packs=name in members, isolated=excluded
+                    replace(spec, group_manifests=paths),
+                    manifest,
+                    sandbox_packs=name in members,
+                    isolated=excluded,
                 )
                 is not None
             ):
@@ -1029,20 +1066,27 @@ def _group_first_party_packs(
                 specs[names[name]] = replace(specs[names[name]], node_unavailability={})
                 indices_list.append(names[name])
         return _group_members(specs, tuple(indices_list), python)
+    # Decide before considering peers, independent of lock order. Even a peer
+    # admitted only without sandboxing would install wheels in this interpreter.
+    if sandbox_packs and any(
+        (manifest := load_manifest(spec.manifest, part=spec.part)).sandbox.writable_mounts
+        and _inference_candidate(spec, manifest, resident_nodes)
+        and shared_process_refusal(spec, manifest, sandbox_packs=True, isolated=excluded) is None
+        for spec in specs
+    ):
+        specs = [replace(spec, shared_write_required=True) for spec in specs]
     # A shared worker must use one real, already-provisioned environment,
     # not a PYTHONPATH overlay of incompatible private site-packages.
     candidates = [
         index
         for index, spec in enumerate(specs)
-        if spec.trust_reserved
-        and spec.part is None
-        and not load_manifest(spec.manifest).parts
+        if _inference_candidate(spec, load_manifest(spec.manifest), None)
         and shared_process_refusal(
             spec, load_manifest(spec.manifest), sandbox_packs=sandbox_packs, isolated=excluded
         )
         is None
     ]
-    if resolve_dependencies and candidates:
+    if resident_nodes is not None and candidates:
         return _group_members(specs, tuple(candidates), specs[candidates[0]].python)
     if len(candidates) < 2:
         return tuple(specs)

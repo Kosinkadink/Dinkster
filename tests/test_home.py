@@ -3334,12 +3334,18 @@ def test_installations_report_their_wire_version_and_own_frontend(tmp_path: Path
 
 
 def test_installation_packs_read_stopped_snapshot_requests(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
     from dinkster_registry import LockedPack, Lockfile
+    from dinkster_supervisor import installation_cli
     from test_environment_runtime import make_generation
 
+    from dinkster.cli import main
+
     root = tmp_path / "installed"
+    monkeypatch.setattr(
+        installation_cli, "known_installations", lambda: frozenset({root.resolve()})
+    )
     make_generation(root, fake_serve=False)
     generation = root / "builds/1"
     names = ("declared", "offline", "missing")
@@ -3487,6 +3493,15 @@ def test_installation_packs_read_stopped_snapshot_requests(
             assert (await (await client.get(sandbox, params=query)).json())["sandboxPacks"] is True
             persisted = await (await client.get(internet, params=pack_query)).json()
             assert persisted["internetAddresses"] == packs["declared"]["internetAddresses"]
+            args = ["installation", "internet", "--root", str(root), "declared"]
+            capsys.readouterr()
+            assert main(args) == 0
+            assert json.loads(capsys.readouterr().out) == persisted
+            assert main([*args, "--deny", "https://api.example.test"]) == 0
+            updated = await (await client.get(internet, params=pack_query)).json()
+            assert updated["internetAddresses"] == persisted["internetAddresses"][1:]
+            assert main(["installation", "sandbox", "--root", str(root), "--set", "off"]) == 0
+            assert (await (await client.get(sandbox, params=query)).json())["sandboxPacks"] is False
             (generation / "dinkster.lock").unlink()
             unavailable = await (await client.get(endpoint, params={"root": str(root)})).json()
             assert unavailable["available"] is False and unavailable["packs"] is None

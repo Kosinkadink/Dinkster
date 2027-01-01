@@ -1915,7 +1915,7 @@ async def _status(request: web.Request, project: str | None) -> dict[str, object
 OpenFolder = Callable[[Path], Awaitable[None]]
 
 
-def system_open_folder() -> OpenFolder | None:
+def system_open_folder() -> Callable[[Path], Coroutine[object, object, None]] | None:
     """Show a folder in this machine's file manager; None when it has none."""
     if sys.platform == "win32":
         command = ["explorer"]
@@ -2020,24 +2020,29 @@ async def _known_root(request: web.Request, value: str) -> Path:
     return root
 
 
-async def _installations(request: web.Request) -> web.Response:
+def installation_rows(roots: frozenset[Path]) -> list[dict[str, object]]:
     from .environment_stores import installation_id, installation_name
 
+    rows: list[dict[str, object]] = []
+    for root in sorted(roots):
+        found = installation_frontend(root)
+        name = installation_name(root)
+        identity = installation_id(root)
+        rows.append(
+            {
+                "root": str(root),
+                **({"installationId": identity} if identity != str(root) else {}),
+                "frontend": found.facts(),
+                **({"name": name} if name else {}),
+            }
+        )
+    return rows
+
+
+async def _installations(request: web.Request) -> web.Response:
     try:
         roots = await request.app[HOME_KEY].installations()
-        rows: list[dict[str, object]] = []
-        for root in sorted(roots):
-            found = await asyncio.to_thread(installation_frontend, root)
-            name = await asyncio.to_thread(installation_name, root)
-            identity = await asyncio.to_thread(installation_id, root)
-            rows.append(
-                {
-                    "root": str(root),
-                    **({"installationId": identity} if identity != str(root) else {}),
-                    "frontend": await asyncio.to_thread(found.facts),
-                    **({"name": name} if name else {}),
-                }
-            )
+        rows = await asyncio.to_thread(installation_rows, roots)
     except (OSError, ValueError) as error:
         raise EndpointError(503, "installations-unavailable", str(error)) from error
     return web.json_response({"installations": rows})
@@ -2601,40 +2606,18 @@ async def _set_installation_sandbox(request: web.Request, choice: SandboxChoice)
 async def _pack_internet(
     request: web.Request, query: PackQuery, change: PackAddress | None, allow: bool
 ) -> web.Response:
-    from .environment_runtime import installation_pack_metadata
-    from .environment_sandbox import change_internet_address
+    from .environment_sandbox import pack_internet
 
     root = await _known_root(request, query.root)
     try:
-        metadata = await asyncio.to_thread(installation_pack_metadata, root, query.engine)
-        if not metadata["available"]:
-            return web.json_response(metadata, status=503)
-        rows = cast("list[dict[str, object]]", metadata["packs"])
-        row = next((row for row in rows if row["pack"] == query.pack), None)
-        if row is None:
-            raise EndpointError(404, "unknown-pack", "This installation has no such pack.")
-        if row["internetAddresses"] is None:
-            raise EndpointError(
-                503, "pack-metadata-unavailable", "The pack's internet addresses are unknown."
-            )
-        if change is not None:
-            row["internetAddresses"] = await asyncio.to_thread(
-                change_internet_address,
-                root,
-                query.pack,
-                change.address,
-                cast("list[str]", row["networkOrigins"]),
-                str(metadata["snapshot"]),
-                allow=allow,
-            )
-        return web.json_response(
-            {
-                "root": str(root),
-                "engine": query.engine,
-                "pack": query.pack,
-                "internetAddresses": row["internetAddresses"],
-            }
+        result = await asyncio.to_thread(
+            pack_internet, root, query.engine, query.pack, change.address if change else None, allow
         )
+        return web.json_response(result, status=503 if result.get("available") is False else 200)
+    except LookupError as error:
+        raise EndpointError(404, "unknown-pack", str(error)) from error
+    except RuntimeError as error:
+        raise EndpointError(503, "pack-metadata-unavailable", str(error)) from error
     except (OSError, ValueError) as error:
         raise EndpointError(400, "invalid-request", str(error)) from error
 

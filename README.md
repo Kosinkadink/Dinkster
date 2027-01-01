@@ -18,10 +18,12 @@ You don't need a terminal, Python, ComfyUI or an account for this Desktop workfl
    The Stable 0.2.9 Mac ZIP is unsigned. Follow the [Mac installation steps](docs/install.md#desktop-app).
    On all platforms the preview starts in Home: review **Set up Dinkster** and choose **Set up**.
 
-Stay online while setup downloads the engine and node packs. On Linux NVIDIA,
-Stable 0.0.27 needs about 3.4 GB of runtime downloads plus packs. Allow
-about 25 GB for setup, unpacking and caches, plus 2.13 GB for the example
-model. Open a local project in **Projects** and [run the example](#make-your-first-image).
+Stay online while setup downloads the engine, GPU runtime and node packs.
+Add `--plan` to a [CLI setup command](#install-and-start-with-the-cli) to see
+the missing runtime bytes and an upper bound on pack downloads without
+installing. On Linux NVIDIA, allow about 25 GB for downloads, unpacking and
+caches, plus 2.13 GB for the example model. Open a local project in
+**Projects** and [run the example](#make-your-first-image).
 
 ### Choose your GPU
 
@@ -179,9 +181,10 @@ Thank you to the projects and node authors whose work shaped Dinkster:
 
 - [ComfyUI](https://github.com/Comfy-Org/ComfyUI) is the basis of our
   [inference fork](https://github.com/Kosinkadink/dinkster-inference).
-  Stable 0.0.27 uses `comfy-aimdo`, `comfy-kitchen` and `comfy-angle` on
-  Linux NVIDIA. On `main` we use [our fork](https://github.com/Kosinkadink/dinkster-aimdo)
+  Dinkster installs Comfy Org's `comfy-kitchen` and `comfy-angle` as published
+  and uses [our fork](https://github.com/Kosinkadink/dinkster-aimdo)
   of [comfy-aimdo](https://github.com/Comfy-Org/comfy-aimdo) for GPU memory management.
+  Each [release manifest](https://github.com/Kosinkadink/Dinkster/releases) lists the exact versions.
 - [pyisolate](https://github.com/Comfy-Org/pyisolate) informed the Linux worker
   sandbox. [kijai's ComfyUI-MemoryVisualization](https://github.com/kijai/ComfyUI-MemoryVisualization)
   helped define which memory details Dinkster reports.
