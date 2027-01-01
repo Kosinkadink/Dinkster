@@ -20,11 +20,11 @@ and activate it with `source .venv/bin/activate` on Linux or macOS, or
 `dinkster` so setup and updates can find it on PATH. You do not need a Git
 checkout or Node.js. This example selects Stable on Linux x86-64 with
 an NVIDIA GPU. Check the [GPU requirements and setup commands](../README.md#choose-your-gpu)
-for your platform. Replace `0` with the index from `nvidia-smi` if needed.
+for your platform.
 
 ```sh
 python -m pip install dinkster uv
-dinkster setup --variant linux-nvidia --gpu 0
+dinkster setup --variant linux-nvidia
 dinkster
 ```
 
@@ -44,8 +44,17 @@ dinkster workflow run example.json --engine http://127.0.0.1:3639 --project defa
 
 See [saved file formats, targets and permissions](supported/server-api-and-execution.md).
 
-On Windows, use `win-nvidia` or `win-nvidia-cu126` with `--gpu 0` for the
-first NVIDIA card. On Apple Silicon, use `mac-arm64` without `--gpu`.
+On Windows, use `win-nvidia` or `win-nvidia-cu126`. On Apple Silicon, use
+`mac-arm64` without `--gpu`. Accelerator setup assigns compatible cards using
+Home's hardware checks. NVIDIA selection respects `CUDA_VISIBLE_DEVICES` and
+`NVIDIA_VISIBLE_DEVICES`, including an empty visibility grant. If no usable
+card supports the requested NVIDIA build, setup refuses rather than silently
+running on CPU. To limit the engine to specific cards, pass `--gpu INDEX`
+or `--gpu GPU-UUID`, repeating the option for several cards. Setup records the
+selection; plain launch, `serve`, restart and updates keep that assignment.
+Explicit selections must support the build and stay within host visibility.
+Starting a saved NVIDIA assignment refuses if the host no longer grants its cards.
+CPU and Apple Silicon setup leave omitted GPU assignments empty.
 Setup prints the engine, Python/base,
 default packs, exact source and dependency-lock identities, installation paths,
 payload sizes and cache reuse before asking for confirmation. It acquires the
@@ -100,15 +109,15 @@ the running supervisor and the installed pip package have different versions.
 Older launchers may not report a version, so restart even without a warning.
 
 Activate the original virtual environment and wait for jobs to finish. For an
-engine started with `dinkster serve`, keep the same GPU assignment on restart
-(here, the first NVIDIA card). Omit `--gpu 0` on Apple Silicon. If you used
-a custom `--root PATH`, pass it to both `dinkster` commands.
+engine started with `dinkster serve`, restart without `--gpu` to reuse its
+saved assignment. If you used a custom `--root PATH`, pass it to both
+`dinkster` commands.
 
 ```sh
 dinkster stop --engine-only --yes
 python -m pip install --upgrade dinkster
 python -m pip check
-dinkster serve --gpu 0 --yes
+dinkster serve --yes
 ```
 
 If you launched with `dinkster`, use `dinkster stop --yes` instead to stop the

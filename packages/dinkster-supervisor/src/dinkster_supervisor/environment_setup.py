@@ -112,6 +112,9 @@ def plan_setup(args: argparse.Namespace) -> dict[str, object]:
         catalog = replace(catalog, document=document)
     base_id = catalog.channel.base_for(variant)
     base = catalog.bases[variant]
+    from .environment_hardware import setup_gpus
+
+    gpus = setup_gpus(base, variant, tuple(args.gpu))
     if getattr(args, "engine_release", None) not in (None, catalog.channel.engine_release) or (
         getattr(args, "base_id", None) not in (None, base_id)
     ):
@@ -258,7 +261,7 @@ def plan_setup(args: argparse.Namespace) -> dict[str, object]:
         f"Environment: {root}",
         f"Store: {store}",
         f"Engine binding: {args.engine}; listen on 127.0.0.1:{args.port}; "
-        f"CUDA_VISIBLE_DEVICES={','.join(args.gpu)}",
+        f"CUDA_VISIBLE_DEVICES={','.join(gpus)}",
         f"Engine: {catalog.engine['version']} ({catalog.channel.engine_release})",
         f"Runtime: Python {base['python']}; {variant}; base {base_id}",
         *skipped,
@@ -307,7 +310,7 @@ def plan_setup(args: argparse.Namespace) -> dict[str, object]:
         "variant": variant,
         "engine": args.engine,
         "port": args.port,
-        "gpus": args.gpu,
+        "gpus": gpus,
         "runtimeInputs": runtime,
         "sources": json.loads(sources.record_json()),
         "dependencyLocks": {lock.execution_id: json.loads(lock.to_json()) for lock in locks},
@@ -448,6 +451,7 @@ def apply_setup(
         prepared.data = store
         prepared.channel = approved["channel"]
         prepared.variant = approved["variant"]
+        prepared.gpu = approved["gpus"]
         prepared.engine_release = approved["engineRelease"]
         prepared.base_id = approved["baseId"]
         prepared.catalog_lock, prepared.artifacts = catalog, archives

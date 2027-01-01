@@ -2463,6 +2463,8 @@ def test_catalog_recommends_largest_usable_vendor_without_reordering_its_builds(
 
     from dinkster_supervisor import environment, environment_hardware
 
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("NVIDIA_VISIBLE_DEVICES", raising=False)
     mirror, root = tmp_path / "mirror", tmp_path / "prospective"
     base, _, channel = _mirror(
         mirror, target=("windows" if system == "win32" else "linux", "x86_64")
@@ -2582,6 +2584,8 @@ def test_catalog_recommends_only_the_matching_graphics_build(
 
     from dinkster_supervisor import environment, environment_hardware
 
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("NVIDIA_VISIBLE_DEVICES", raising=False)
     mirror, root = tmp_path / "mirror", tmp_path / "prospective"
     os_name = "windows" if system == "win32" else "linux"
     base, _, channel = _mirror(mirror, target=(os_name, "x86_64"))
@@ -2706,7 +2710,8 @@ def test_catalog_recommends_only_the_matching_graphics_build(
             if arguments[0] == "nvidia-smi":
                 output = "\n".join(
                     f"{card['id']}, {card['name']}, {card['driver']}, "
-                    f"{card['computeCapability']}, 8192 MiB, 0000{card_address(card)}"
+                    f"{card['computeCapability']}, 8192 MiB, 0000{card_address(card)}, "
+                    f"GPU-{card['id']}abc"
                     for card in selected
                 )
                 return subprocess.CompletedProcess(arguments, 0, output)
@@ -4883,6 +4888,8 @@ def test_runtime_confirmation_assignment_and_stop_first_through_cli(tmp_path: Pa
         assert code == 0
         assert repeated["url"] == result["url"]
         assert record_path.read_bytes() == original
+        code, repeated = _run(tmp_path, "start", "--yes")
+        assert code == 0 and repeated["engines"][0]["gpus"] == ["0", "GPU-aB12"]
         code, changed = _run(tmp_path, "start", "--gpu", "1", "--yes")
         assert code == 1
         assert "stop it first" in changed["error"]
@@ -4894,6 +4901,13 @@ def test_runtime_confirmation_assignment_and_stop_first_through_cli(tmp_path: Pa
         code, stopped = _run(tmp_path, "stop", "--yes")
         assert code == 0
         assert stopped["engines"][0]["state"] == "stopped"
+    try:
+        code, restarted = _run(tmp_path, "start", "--yes")
+        assert code == 0 and restarted["engines"][0]["gpus"] == ["0", "GPU-aB12"]
+        with urlopen(restarted["url"] + "/api/cuda", timeout=5) as response:  # noqa: S310
+            assert json.loads(response.read()) == {"cuda": "0,GPU-aB12"}
+    finally:
+        assert _run(tmp_path, "stop", "--yes")[0] == 0
     assert (tmp_path / "current").read_text() == "1\n"
 
 

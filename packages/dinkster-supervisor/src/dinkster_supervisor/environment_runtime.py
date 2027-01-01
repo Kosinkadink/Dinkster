@@ -390,7 +390,7 @@ def _start_engine(
         if "packSelection" not in settings:
             raise EnvironmentError("no saved pack selection; configure it with packs first")
         pack_selection = read_pack_selection(settings["packSelection"])
-    validate_assignment(generation, name, port, gpus)
+    validate_assignment(generation, name, port, gpus, root=root)
     listener = PublicListener.project(root)
     listener.server_context()
     target = root / "builds" / str(generation)
@@ -1164,7 +1164,14 @@ def require_idle(root: Path) -> None:
             raise EnvironmentError("Finish or cancel the running job before updating.")
 
 
-def validate_assignment(generation: int, name: str, port: int, gpus: tuple[str, ...]) -> None:
+def validate_assignment(
+    generation: int,
+    name: str,
+    port: int,
+    gpus: tuple[str, ...],
+    *,
+    root: Path | None = None,
+) -> None:
     if type(generation) is not int or generation < 1:
         raise EnvironmentError("snapshot must be a positive integer")
     _validate_name(name)
@@ -1172,6 +1179,15 @@ def validate_assignment(generation: int, name: str, port: int, gpus: tuple[str, 
         raise EnvironmentError("port must be in 1..65535")
     if any(_GPU_ID.fullmatch(gpu) is None for gpu in gpus):
         raise EnvironmentError("GPU ids must be decimal indexes or GPU UUIDs")
+    if root is not None and gpus:
+        from .environment_hardware import validate_gpu_visibility
+
+        manifest = root / "builds" / str(generation) / "base-manifest.json"
+        if manifest.is_file():
+            try:
+                validate_gpu_visibility(read_document(manifest), gpus)
+            except ValueError as exc:
+                raise EnvironmentError(str(exc)) from exc
 
 
 def _validate_name(name: str) -> None:

@@ -30,6 +30,7 @@ class GraphicsCard(TypedDict):
     detectionError: NotRequired[str]
     detectionTool: NotRequired[str]
     pciAddress: NotRequired[str]
+    uuid: NotRequired[str]
     driverSource: NotRequired[Literal["kernel", "module"]]
     driverChecked: NotRequired[bool]
 
@@ -258,14 +259,16 @@ def vendor_cards(vendor: str, tool: str) -> list[GraphicsCard]:
         output = hardware_command(
             [
                 tool,
-                "--query-gpu=index,name,driver_version,compute_cap,memory.total,pci.bus_id",
+                "--query-gpu=index,name,driver_version,compute_cap,memory.total,pci.bus_id,uuid",
                 "--format=csv,noheader",
             ]
         )
         for row in csv.reader(io.StringIO(output), skipinitialspace=True):
-            if len(row) != 6:
+            if len(row) != 7:
                 continue
-            index, name, driver, capability, memory, address = (value.strip() for value in row)
+            index, name, driver, capability, memory, address, uuid = (
+                value.strip() for value in row
+            )
             if (
                 not re.fullmatch(r"\d+\.\d+", capability)
                 or version(capability) == (0,)
@@ -285,6 +288,7 @@ def vendor_cards(vendor: str, tool: str) -> list[GraphicsCard]:
                     "computeCapability": capability,
                     "memoryMiB": int(memory.removesuffix(" MiB")),
                     "pciAddress": address,
+                    "uuid": uuid,
                 }
             )
     else:
@@ -676,6 +680,47 @@ def build_label(variant: str) -> str:
     }.get(variant, variant)
 
 
+def card_matches(card: GraphicsCard, identifier: str) -> bool:
+    return card["id"] == identifier or (
+        identifier.startswith("GPU-") and card.get("uuid", "").startswith(identifier)
+    )
+
+
+def visible_cards(cards: list[GraphicsCard]) -> list[GraphicsCard]:
+    """Intersect physical NVIDIA inventory with the host's device grants."""
+    for variable in ("NVIDIA_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
+        visible = os.environ.get(variable)
+        if visible is None or (variable == "NVIDIA_VISIBLE_DEVICES" and visible == "all"):
+            continue
+        nvidia = [card for card in cards if card.get("vendor", "nvidia") == "nvidia"]
+        allowed: list[GraphicsCard] = []
+        for identifier in visible.split(","):
+            matches = [card for card in nvidia if card_matches(card, identifier.strip())]
+            if len(matches) != 1 or matches[0] in allowed:
+                break
+            allowed.append(matches[0])
+        cards = [card for card in cards if card not in nvidia or card in allowed]
+    return cards
+
+
+def validate_gpu_visibility(base: dict[str, object], gpus: tuple[str, ...]) -> None:
+    """A runtime grant may narrow host visibility, never replace it with wider access."""
+    if (
+        not gpus
+        or graphics_vendor(base) != "nvidia"
+        or all(
+            name not in os.environ for name in ("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES")
+        )
+    ):
+        return
+    cards = detect_graphics_cards()
+    if cards is None:
+        raise ValueError("Cannot verify GPU assignment against host device visibility.")
+    allowed = [card for card in visible_cards(cards) if card.get("vendor", "nvidia") == "nvidia"]
+    if any(sum(card_matches(card, gpu) for card in allowed) != 1 for gpu in gpus):
+        raise ValueError("GPU assignment is outside host device visibility.")
+
+
 def hardware_selection(
     manifests: dict[str, dict[str, object]],
     cards: list[GraphicsCard] | None,
@@ -703,7 +748,7 @@ def hardware_selection(
                 "Check the graphics driver and try again.",
             },
         }
-    cards = cards or []
+    cards = visible_cards(cards or [])
     builds = supported_builds(manifests, cards)
     if assigned:
         gpu_default = bool(builds and graphics_vendor(manifests[builds[0]]) is not None)
@@ -711,8 +756,10 @@ def hardware_selection(
             name
             for name in builds
             if graphics_vendor(manifests[name]) is None
-            or set(assigned).issubset(
-                card["id"] for card in supported_cards(manifests[name], cards)
+            or all(
+                sum(card_matches(card, gpu) for card in supported_cards(manifests[name], cards))
+                == 1
+                for gpu in assigned
             )
         ]
         if gpu_default and not any(graphics_vendor(manifests[name]) is not None for name in builds):
@@ -739,11 +786,9 @@ def hardware_selection(
             cards,
         )
     assignments = {
-        name: [
-            card["id"]
-            for card in supported_cards(manifests[name], cards)
-            if not assigned or card["id"] in assigned
-        ]
+        name: list(assigned)
+        if assigned and graphics_vendor(manifests[name]) is not None
+        else [card["id"] for card in supported_cards(manifests[name], cards)]
         for name in builds
     }
     return {
@@ -756,7 +801,12 @@ def hardware_selection(
                 "vendor": graphics_vendor(manifests[name]),
                 "label": manifests[name].get("displayName", build_label(name)),
                 "reason": build_reason(
-                    manifests[name], [card for card in cards if card["id"] in assignments[name]]
+                    manifests[name],
+                    [
+                        card
+                        for card in cards
+                        if any(card_matches(card, gpu) for gpu in assignments[name])
+                    ],
                 ),
                 "gpus": assignments[name],
             }
@@ -768,7 +818,12 @@ def hardware_selection(
         if variant is not None
         else None,
         "buildReason": build_reason(
-            manifests[variant], [card for card in cards if card["id"] in assignments[variant]]
+            manifests[variant],
+            [
+                card
+                for card in cards
+                if any(card_matches(card, gpu) for gpu in assignments[variant])
+            ],
         )
         if variant is not None
         else None,
@@ -780,3 +835,20 @@ def hardware_selection(
             "message": "No published build supports this computer.",
         },
     }
+
+
+def setup_gpus(base: dict[str, object], variant: str, assigned: tuple[str, ...] = ()) -> list[str]:
+    """Resolve or validate a first-install grant without widening host visibility."""
+    if graphics_vendor(base) is None:
+        return list(assigned)
+    cards = detect_graphics_cards()
+    try:
+        selection = hardware_selection({variant: base}, cards, variant, assigned)
+    except ValueError as exc:
+        raise ValueError(
+            f"Build {variant} is not supported by a compatible host-visible graphics card. "
+            f"Check device visibility and the graphics driver. {build_reason(base, cards or [])}"
+        ) from exc
+    if refusal := selection["refusal"]:
+        raise ValueError(cast("dict[str, str]", refusal)["message"])
+    return cast("list[str]", selection["gpus"])

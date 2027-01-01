@@ -624,9 +624,9 @@ driver branch is NVIDIA's last to support GPUs older than Turing and is
 supported until mid-2028, so a machine on a current driver can run either
 variant.
 
-The environment tools' `catalog --hardware` and the always-on setup planner
-share detection and selection. Detection runs
-`nvidia-smi --query-gpu=index,name,driver_version,compute_cap,memory.total --format=csv,noheader`
+The environment tools' `catalog --hardware`, managed CLI setup without `--gpu`
+and the always-on setup planner share detection and selection. Detection runs
+`nvidia-smi --query-gpu=index,name,driver_version,compute_cap,memory.total,pci.bus_id,uuid --format=csv,noheader`
 and, on Windows when `nvidia-smi` is absent, reads `Win32_VideoController`
 to tell an NVIDIA GPU without a driver from no NVIDIA GPU. Linux also uses
 WSL's fixed driver-tool path when it is outside PATH; without a driver tool,
@@ -634,6 +634,14 @@ PCI display-card facts distinguish no NVIDIA card from unknown driver facts.
 A failed check remains unknown rather than selecting CPU. Selection checks
 each card's driver and compute capability against the published manifests,
 prefers the newest compatible NVIDIA build and assigns its supported cards.
+Selection respects NVIDIA and CUDA visibility restrictions by index
+or GPU UUID. An empty restriction never grants all cards. CLI setup checks
+the requested accelerator variant and refuses when it has no usable card.
+Explicit setup `--gpu` choices must support the build and stay within host
+visibility. Runtime starts recheck NVIDIA assignments against the host's current
+visibility restrictions before launching. Subsequent starts
+without `--gpu` and updates preserve saved assignments, including empty ones;
+only first setup resolves an omitted assignment from hardware.
 Explicit catalog `--gpu` selections require every assigned card to support
 the selected build. The choice and supported alternatives carry their reasons.
 CPU is offered only when no supported NVIDIA card is found; it cannot override

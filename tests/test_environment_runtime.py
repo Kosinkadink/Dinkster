@@ -2267,6 +2267,42 @@ def test_start_status_idempotence_and_stop(
             stop_engine(tmp_path, "amd")
 
 
+def test_engine_assignment_cannot_widen_host_visibility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_supervisor import environment_hardware as hardware
+
+    make_generation(tmp_path)
+    (tmp_path / "builds/1/base-manifest.json").write_text(json.dumps({"nvidia": {}}))
+    monkeypatch.setattr(
+        hardware,
+        "detect_graphics_cards",
+        lambda: [{"id": "0", "uuid": "GPU-aB12"}, {"id": "1", "uuid": "GPU-cD34"}],
+    )
+    monkeypatch.delenv("NVIDIA_VISIBLE_DEVICES", raising=False)
+    port = free_port()
+    for visible in ("", "1", "GPU-cD34"):
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
+        with pytest.raises(EnvironmentError, match="outside host device visibility"):
+            start_engine(tmp_path, 1, "main", port, ("0",))
+        assert engine_status(tmp_path) == ()
+    try:
+        row = start_engine(tmp_path, 1, "main", port, ("GPU-cD34",))
+        assert row["gpus"] == ["GPU-cD34"]
+        with urlopen(f"http://127.0.0.1:{port}/api/cuda") as response:  # noqa: S310
+            assert json.loads(response.read()) == {"cuda": "GPU-cD34"}
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    finally:
+        stop_engine(tmp_path, "main")
+    try:
+        row = start_engine(tmp_path, 1, "main", port, ())
+        assert row["gpus"] == []
+        with urlopen(f"http://127.0.0.1:{port}/api/cuda") as response:  # noqa: S310
+            assert json.loads(response.read()) == {"cuda": ""}
+    finally:
+        stop_engine(tmp_path, "main")
+
+
 def test_stop_engine_closes_open_http_stream(tmp_path: Path) -> None:
     make_generation(tmp_path)
     serve = tmp_path / "dinkster/serve.py"

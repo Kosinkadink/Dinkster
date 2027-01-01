@@ -31,6 +31,8 @@ def test_build_selection_recommends_supported_graphics_and_offers_cpu_last(
     capability: str | None,
     expected: list[str],
 ) -> None:
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("NVIDIA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(hardware.sys, "platform", system)
     monkeypatch.setattr(hardware.platform, "machine", lambda: arch)
     manifests: dict[str, dict[str, object]] = {}
@@ -164,11 +166,11 @@ def test_card_detection_reads_nvidia_smi_without_loading_cuda(
     def command(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         assert args == [
             "/usr/lib/wsl/lib/nvidia-smi" if wsl else "nvidia-smi",
-            "--query-gpu=index,name,driver_version,compute_cap,memory.total,pci.bus_id",
+            "--query-gpu=index,name,driver_version,compute_cap,memory.total,pci.bus_id,uuid",
             "--format=csv,noheader",
         ]
         return subprocess.CompletedProcess(
-            args, 0, '0, "NVIDIA, one", 580.82, 12.0, 24576 MiB, 00000000:01:00.0\n'
+            args, 0, '0, "NVIDIA, one", 580.82, 12.0, 24576 MiB, 00000000:01:00.0, GPU-ab12\n'
         )
 
     monkeypatch.setattr(hardware.subprocess, "run", command)
@@ -178,6 +180,7 @@ def test_card_detection_reads_nvidia_smi_without_loading_cuda(
             "name": "NVIDIA, one",
             "vendor": "nvidia",
             "pciAddress": "0000:01:00.0",
+            "uuid": "GPU-ab12",
             "driver": "580.82",
             "computeCapability": "12.0",
             "memoryMiB": 24576,
