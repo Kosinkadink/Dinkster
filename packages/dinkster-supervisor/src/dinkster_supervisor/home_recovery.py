@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import os
 import re
 import sqlite3
 from collections.abc import Callable
@@ -26,7 +25,7 @@ from .security.origins import listener_origins
 from .supervisor import is_loopback
 
 if TYPE_CHECKING:
-    from .home import Home, HomeLibrary
+    from .home import Home
 
 
 def _local_id(request: web.Request) -> str:
@@ -54,7 +53,8 @@ async def local_person(request: web.Request) -> web.Response:
 def _exchange(root: Path, person: str, uid: str, body: RecoveryRequest) -> web.Response:
     folder = dinkster_home() / "editor-recovery"
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    scope = (os.path.normcase(str(root.resolve())), person, uid)
+    # A Windows Home may serve distinct WSL libraries named Film and film.
+    scope = (str(root.resolve()), person, uid)
     with closing(open_sqlite(folder / "drafts.sqlite")) as db, db:
         db.execute(
             "CREATE TABLE IF NOT EXISTS drafts (library TEXT, person TEXT, uid TEXT, slot TEXT, "
@@ -64,7 +64,7 @@ def _exchange(root: Path, person: str, uid: str, body: RecoveryRequest) -> web.R
         # Bind even the first write to this journal and scope without exposing local paths.
         db.execute("CREATE TABLE IF NOT EXISTS journal AS SELECT randomblob(16) AS seed")
         (seed,) = db.execute("SELECT seed FROM journal").fetchone()
-        namespace = (os.path.normcase(str(folder.resolve())), *scope)
+        namespace = (str(folder.resolve()), *scope)
 
         def binding_id(slot: str) -> str:
             return hashlib.sha256(seed + json.dumps((*namespace, slot)).encode()).hexdigest()
@@ -167,7 +167,6 @@ async def recovery(
     project: str,
     body: RecoveryRequest,
     home: Home,
-    library: HomeLibrary | None,
     installation_library: Callable[[Path], Path],
 ) -> web.Response:
     socket = request.transport.get_extra_info("sockname") if request.transport else None
@@ -186,6 +185,7 @@ async def recovery(
     ):
         raise EndpointError(400, "invalid-request", "Invalid project or workspace slot.")
     target, epoch, url = home.target, home.selection_epoch, home.link.base_url
+    library = home.recovery_library
     try:
         if home.engine_absent and library is not None:
             person = _local_id(request)

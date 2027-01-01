@@ -37,7 +37,7 @@ def test_shared_drafts_survive_restart_and_reject_stale_tabs(
                     home,
                     frontend=None,
                     installation=installation,
-                    library=library,
+                    library=None if installation else library,
                     allow_origins=("http://localhost:9999",),
                 )
             )
@@ -50,6 +50,7 @@ def test_shared_drafts_survive_restart_and_reject_stale_tabs(
             uid = (await created.json())["project"]["uid"]
             project = {"personId": "local", "projectUid": uid}
             scope = {**project, "slot": ""}
+            assert (await second.get("/api/projects/film")).status == 503
             for headers in (
                 {},
                 origin(second),
@@ -145,7 +146,9 @@ def test_shared_drafts_survive_restart_and_reject_stale_tabs(
                 )
             ).status == 409
 
-        copy = shutil.copytree(library, tmp_path / "copy")
+        # Distinct WSL guest paths may differ only by case, even on Windows Home.
+        destination = tmp_path / "Library"
+        copy = shutil.copytree(library, tmp_path / "copy" if destination.exists() else destination)
         app = create_home_app(Home(installations=frozenset), frontend=None, library=copy)
         async with TestClient(TestServer(app)) as copied:
             headers = origin(copied)

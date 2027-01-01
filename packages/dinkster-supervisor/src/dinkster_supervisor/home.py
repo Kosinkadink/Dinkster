@@ -64,7 +64,7 @@ return 400 and changed/unverified bindings return 409
 
 ``PUT /supervisor/installations/name`` sets a registered root's nonempty name.
 ``GET /supervisor/installations`` lists each installation's current root,
-optional stable ``installationId`` and name with frontend facts: ``wire``,
+optional stable ``installationId`` and name with ``main`` engine frontend facts: ``wire``,
 ``selected``, ``available`` and ``build`` when the served bundle has a manifest.
 ``GET /supervisor/installations/packs`` takes
 an absolute registered ``root`` and optional ``engine`` (default ``main``).
@@ -814,6 +814,7 @@ class Home:
         self.link = EngineLink(state="stopped")
         self.machine_authority = MachineAuthority()
         self.home_id = uuid4().hex
+        self.recovery_library: HomeLibrary | None = None
         self.desktop_update = DesktopUpdate(self)
         self.remote_access = RemoteAccessConsent(dinkster_home())
         self.enrollment = HomeEnrollment(dinkster_home(), self.remote_access)
@@ -1358,7 +1359,7 @@ class HomeLibrary:
         self._native_root = root
         self._home = home
         self._client: AsyncLibraryClient | None = None
-        self._binding: tuple[Path, WslContext | None] | None = None
+        self._binding: tuple[str, WslContext | None] | None = None
         self._lock = asyncio.Lock()
 
     async def call(self, operation: str, **arguments: object) -> dict[str, object]:
@@ -1380,7 +1381,8 @@ class HomeLibrary:
                 root = context.windows_path(cast("str", guest))
             elif target is not None:
                 root = await asyncio.to_thread(installation_library, target.root)
-            binding = (root, context)
+            # Windows Path equality folds case even for case-sensitive WSL guest paths.
+            binding = (str(root), context)
             if self._client is not None and self._binding != binding:
                 old, self._client = self._client, None
                 await old.close()
@@ -1578,14 +1580,7 @@ async def _library_guard(request: web.Request, handler: Handler) -> web.StreamRe
 
 async def _recovery(request: web.Request, project: str, body: RecoveryRequest) -> web.Response:
     try:
-        return await recovery(
-            request,
-            project,
-            body,
-            request.app[HOME_KEY],
-            request.app[LIBRARY_KEY],
-            installation_library,
-        )
+        return await recovery(request, project, body, request.app[HOME_KEY], installation_library)
     except _EngineOpening as error:
         raise EndpointError(503, "engine-not-ready", _ENGINE_NOT_READY) from error
 
@@ -2761,6 +2756,8 @@ def create_home_app(
     app[LIBRARY_KEY] = None
     if library is not None:
         app[LIBRARY_KEY] = shared = HomeLibrary(library, home)
+        # Both listeners need recovery when stopped. Only the shared UI serves library routes.
+        home.recovery_library = shared
         home.on_change(shared.close)
     app[LINK_KEY] = home.link
 
