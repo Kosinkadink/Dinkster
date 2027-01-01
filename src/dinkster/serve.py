@@ -32,7 +32,6 @@ import json
 import logging
 import math
 import os
-import platform
 import re
 import socket
 import sys
@@ -141,19 +140,15 @@ from dinkster_store.primitives import (
 from dinkster_values import MEBIBYTE
 from dinkster_workers import (
     ManifestError,
-    PackManifest,
     RemoteWorker,
     SandboxPolicy,
-    ensure_pack_venv,
     load_manifest,
     normalize_egress_origin,
-    resolve_accelerator,
 )
 from dinkster_workers.catalog import read_catalog
 from dinkster_workers.device_memory import cuda_free_bytes
 from dinkster_workers.doctor import prepare_catalog
 from dinkster_workers.manifest import add_pack_root_to_import_path
-from dinkster_workers.provision import workspace_packages_for
 
 from .account import AccountSession
 from .account_api import add_account_routes
@@ -197,13 +192,9 @@ from .resolver_api import add_resolver_index_routes
 from .run_consent import EngineRunConsent, RunConsentConfig
 from .services import Services, resolve_services
 from .setup import ensure_default_mounts
-from .storelock import hold_lock
 from .template_model_sources import TemplateModelSources
 from .watch import PackWatcher
 from .workflow_requirements_api import add_workflow_requirement_routes
-
-_SERVING_PYTHON_ENV = "DINKSTER_SERVING_PYTHON"
-_PACK_VENV_LOCK_TIMEOUT = 600.0
 
 
 def _add_collaboration_routes(app: web.Application, database: Path | None) -> bool:
@@ -291,92 +282,6 @@ def _add_collaboration_routes(app: web.Application, database: Path | None) -> bo
     return True
 
 
-def _default_pack_venv_root(library_root: str) -> Path:
-    if library_root:
-        return Path(library_root) / "venvs"
-    if os.name == "nt":
-        base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
-    elif platform.system() == "Darwin":
-        base = Path.home() / "Library" / "Application Support"
-    else:
-        base = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
-    return base / "dinkster" / "venvs"
-
-
-def _pack_runtime_sources(manifest: PackManifest) -> tuple[tuple[Path, ...], str]:
-    manifest_root = manifest.root
-    source_root = manifest_root
-    if (
-        not (source_root / "pyproject.toml").is_file()
-        and (source_root.parent / "pyproject.toml").is_file()
-    ):
-        source_root = source_root.parent
-    packages = source_root.parent
-    if (
-        not (source_root / "pyproject.toml").is_file()
-        or not (packages.parent / "pyproject.toml").is_file()
-    ):
-        module = manifest.nodes_entry.partition(":")[0].partition(".")[0]
-        if not (manifest_root / module).is_dir():
-            raise CompositionError(
-                f"installed pack {manifest.name!r} does not bundle its runtime module"
-            )
-        return (), str(manifest_root)
-    workspace = workspace_packages_for(source_root)
-    pythonpath = os.pathsep.join(str(path / "src") for path in (*workspace, source_root))
-    return workspace, pythonpath
-
-
-def _prepare_default_pack(
-    spec: PackSpec,
-    *,
-    venv_root: Path,
-    accelerator: str,
-    development: bool = False,
-) -> PackSpec:
-    """Resolve a checkout pack only in an explicitly labelled development session."""
-    if spec.in_process or spec.python is not None:
-        return spec
-    manifest = load_manifest(resolve_manifest_path(spec.manifest))
-    workspace, pythonpath = _pack_runtime_sources(manifest)
-    environment = dict(spec.env)
-    if pythonpath:
-        inherited = environment.get("PYTHONPATH", "")
-        environment["PYTHONPATH"] = pythonpath + (os.pathsep + inherited if inherited else "")
-    if configured := os.environ.get(_SERVING_PYTHON_ENV):
-        return replace(spec, python=configured, env=environment)
-    if not development:
-        raise CompositionError(
-            "published packs require a prepared snapshot interpreter; use dinkster develop "
-            "for unlocked dependency resolution"
-        )
-    if spec.packs is None or len(spec.packs) != 1:
-        raise CompositionError("an installed default pack must carry exactly one provenance entry")
-    info = next(iter(spec.packs.values()))
-    algorithm, separator, digest = info.artifact_digest.partition(":")
-    if separator != ":" or algorithm != "blake3" or len(digest) != 64:
-        raise CompositionError(
-            f"installed default pack {manifest.name!r} has invalid artifact digest"
-        )
-    pack_venv_root = venv_root / accelerator / digest
-    with hold_lock(venv_root / ".lock", _PACK_VENV_LOCK_TIMEOUT):
-        python = ensure_pack_venv(
-            manifest,
-            venv_root=pack_venv_root,
-            workspace_packages=workspace,
-            accelerator=accelerator,
-        )
-    return replace(spec, python=str(python), env=environment)
-
-
-def _is_standard_vision_pack(spec: PackSpec) -> bool:
-    return (
-        spec.packs is not None
-        and len(spec.packs) == 1
-        and next(iter(spec.packs)).startswith("dinkster-vision-")
-    )
-
-
 def _order_default_pack_specs(
     composer: ServingComposer, specs: Sequence[PackSpec | Path | str], default_count: int
 ) -> tuple[PackSpec, ...]:
@@ -403,9 +308,6 @@ def _order_default_pack_specs(
 def _prepare_stale_catalogs(
     specs: Sequence[PackSpec | Path | str],
     *,
-    venv_root: Path,
-    accelerator: str,
-    development: bool = False,
     runtime_offline: bool = False,
 ) -> None:
     stale_by_spec: list[tuple[PackSpec, tuple[Path, ...]]] = []
@@ -438,19 +340,12 @@ def _prepare_stale_catalogs(
     print(f"Preparing pack catalogs (first launch): 0/{total}", flush=True)
     completed = 0
     for entry, manifest_paths in stale_by_spec:
-        prepared = (
-            _prepare_default_pack(
-                entry, venv_root=venv_root, accelerator=accelerator, development=development
-            )
-            if not entry.in_process and _is_standard_vision_pack(entry)
-            else entry
-        )
         for manifest_path in manifest_paths:
             pack_started = time.perf_counter()
             report = prepare_catalog(
                 manifest_path,
-                interpreter=prepared.python,
-                environment=prepared.env,
+                interpreter=entry.python,
+                environment=entry.env,
             )
             if not report.ok:
                 raise CompositionError(f"runtime catalog preparation failed for {report.pack_name}")
@@ -2422,8 +2317,6 @@ def _serve(
     )
     if development_description is not None:
         print(development_description, flush=True)
-    default_pack_venv_root = _default_pack_venv_root(args.library_root)
-    default_pack_accelerator = resolve_accelerator()
 
     assembler = None
     sampler = None
@@ -2655,7 +2548,6 @@ def _serve(
                     or candidate.worker_group is not None
                     or not candidate.trust_reserved
                     or candidate.part is not None
-                    or _is_standard_vision_pack(candidate)
                 ):
                     continue
                 manifest = load_manifest(resolve_manifest_path(candidate.manifest))
@@ -2713,9 +2605,6 @@ def _serve(
         ):
             _prepare_stale_catalogs(
                 specs if args.prepare_stale_catalogs else specs[:resolved_default_pack_count],
-                venv_root=default_pack_venv_root,
-                accelerator=default_pack_accelerator,
-                development=development,
                 runtime_offline=runtime_offline,
             )
         composer.validate_catalogs(specs)
@@ -3242,19 +3131,6 @@ def _serve(
                     ):
                         done = completed_before_packs + spec_index + 1
                         try:
-                            if (
-                                spec_index < resolved_default_pack_count
-                                and isinstance(entry, PackSpec)
-                                and not entry.in_process
-                                and _is_standard_vision_pack(entry)
-                            ):
-                                entry = await asyncio.to_thread(
-                                    _prepare_default_pack,
-                                    entry,
-                                    venv_root=default_pack_venv_root,
-                                    accelerator=default_pack_accelerator,
-                                    development=development,
-                                )
                             delta = await staged.add_pack(entry)
                         except asyncio.CancelledError:
                             raise

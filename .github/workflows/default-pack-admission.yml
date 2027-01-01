@@ -4,6 +4,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
+      - src/dinkster/default-packs.toml
       - .github/ci-siblings.json
       - .github/workflows/default-pack-admission.yml
       - scripts/check_default_pack_admission.py
@@ -22,6 +23,7 @@ on:
   push:
     branches: [main]
     paths:
+      - src/dinkster/default-packs.toml
       - .github/ci-siblings.json
       - .github/workflows/default-pack-admission.yml
       - scripts/check_default_pack_admission.py
