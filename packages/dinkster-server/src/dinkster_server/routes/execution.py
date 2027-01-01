@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -16,12 +17,21 @@ from dinkster_store.http_endpoints import (
     invalid_request,
 )
 
-from ..app import STATE_KEY, ServerState, handle_events, handle_submit, handle_value, job_to_wire
+from ..app import (
+    STATE_KEY,
+    ServerState,
+    handle_events,
+    handle_submit,
+    handle_value,
+    job_to_wire,
+    read_source_document,
+)
 from ..auth import LOCAL_PRINCIPAL, principal_for, resolve_scope
 from ..execution_journal import EXECUTION_JOURNAL_KEY
-from ..history import HISTORY_KEY
+from ..history import HISTORY_KEY, HistoryRecord
+from ..library import LIBRARY_KEY
 from ..paging import decode_cursor, encode_cursor
-from ..projects import retained_project, validate_run_project
+from ..projects import retained_project, validate_project, validate_run_project
 from ..queue import Job
 from ..run_consent import RUN_CONSENT_KEY
 
@@ -398,6 +408,8 @@ def _scope_allowed(request: web.Request, scope: str, capability: str) -> bool:
 
 @dataclass(frozen=True)
 class HistoryQuery(ScopeQuery):
+    project: str | None = field(default=None, metadata={"single": True})
+    workflow_lineage: str | None = field(default=None, metadata={"single": True})
     client_id: str = ""
     source_document: str = ""
     state: str = ""
@@ -414,27 +426,75 @@ async def history(request: web.Request, *, query: HistoryQuery) -> web.Response:
     project = retained_project(request)
     limit = min(200, max(1, query.limit))
     bound = {"s": scope, "c": query.client_id, "d": query.source_document, "t": query.state}
+    principal = principal_for(request)
+    lineage = query.workflow_lineage
+    wire: dict[str, object] = {"records": []}
+    allowed = _scope_allowed(request, scope, "history:read")
+    if lineage is not None or query.project is not None:
+        if (
+            not lineage
+            or not lineage.strip()
+            or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", query.project or "")
+        ):
+            raise invalid_request("workflowLineage and project are required together")
+        # Earlier engines ignore unknown query fields and return unfiltered rows.
+        wire.update(project=query.project, workflowLineage=lineage)
+        if not allowed or not principal.allows_in(scope, "assets:read"):
+            return web.json_response(wire)
+        project = query.project
+        uid = await validate_project(request, project)
+        bound.update(
+            workflowLineage=lineage,
+            projectUid=uid or "",
+            principalId=principal.principal_id,
+            principalKind=principal.kind,
+        )
     if project is not None:
         bound["project"] = project
     after = None
     if query.cursor:
         after = decode_cursor(query.cursor, bound)
-    records = (
-        await asyncio.to_thread(
-            lambda: store.query(
-                scope,
-                project=project,
-                client_id=query.client_id,
-                source_document=query.source_document,
-                state=query.state,
-                limit=limit + 1,
-                after=after,
-            )
+    records: list[HistoryRecord] = []
+    # Older rows store only a digest. Page candidates by keyset, but expose a
+    # cursor only for a matching run, never a skipped principal's position.
+    batch = limit + 1 if lineage is None else max(50, limit + 1)
+    while allowed:
+        candidates = await asyncio.to_thread(
+            store.query,
+            scope,
+            project=project,
+            client_id=query.client_id,
+            source_document=query.source_document,
+            state=query.state,
+            limit=batch,
+            after=after,
         )
-        if _scope_allowed(request, scope, "history:read")
-        else []
-    )
-    wire: dict[str, object] = {"records": [record.to_wire() for record in records[:limit]]}
+        if lineage is None:
+            records = candidates
+            break
+        matches: dict[str, bool] = {}
+        for row in candidates:
+            if (row.principal_id, row.principal_kind) != (principal.principal_id, principal.kind):
+                continue
+            digest = row.source_document
+            if digest not in matches:
+                document = await read_source_document(
+                    request, request.app.get(LIBRARY_KEY), digest, scope, retained_only=True
+                )
+                matches[digest] = (
+                    document is not None
+                    and document.get("format") == "dinkster-workflow"
+                    and document.get("formatVersion") == 1
+                    and document.get("lineage") == lineage
+                )
+            if matches[digest]:
+                records.append(row)
+                if len(records) > limit:
+                    break
+        if len(records) > limit or len(candidates) < batch:
+            break
+        after = candidates[-1].finished_at, candidates[-1].run_id
+    wire["records"] = [record.to_wire() for record in records[:limit]]
     if len(records) > limit:
         last = records[limit - 1]
         wire["cursor"] = encode_cursor(bound, (last.finished_at, last.run_id))
@@ -488,6 +548,8 @@ async def delete_history_record(
 
 @dataclass(frozen=True)
 class ClearHistoryQuery(ScopeQuery):
+    project: str | None = None
+    workflow_lineage: str | None = None
     client_id: str = ""
     source_document: str = ""
     state: str = ""
@@ -498,6 +560,8 @@ class ClearHistoryQuery(ScopeQuery):
     "/api/history", audience={"frontend"}, capability="jobs:cancel", query=ClearHistoryQuery
 )
 async def clear_history(request: web.Request, *, query: ClearHistoryQuery) -> web.Response:
+    if query.project is not None or query.workflow_lineage is not None:
+        raise invalid_request("workflow history filters are read-only")
     store = request.app[HISTORY_KEY]
     scope = _scope(request, query.scope, "jobs:cancel")
     deleted = (

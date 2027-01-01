@@ -10,6 +10,7 @@ the uploaded workflow asset.
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 import time
 from collections.abc import Iterator, Mapping
@@ -695,6 +696,128 @@ def test_history_endpoint_query_contract(tmp_path: Path, helper: LibraryClient) 
     run_scenario(scenario())
 
 
+def test_workflow_history_pages_retained_revisions_across_clients(
+    tmp_path: Path, helper: LibraryClient
+) -> None:
+    from dinkster_assets import AssetVault, LibraryStore
+    from dinkster_server import ServerLibrary
+
+    class Authenticator:
+        async def authenticate(self, token: str) -> Principal | None:
+            capabilities = {"history:read"}
+            if token != "reader":
+                capabilities.add("assets:read")
+            return Principal(token, {"shared": frozenset(capabilities)})
+
+    async def scenario() -> None:
+        vault = AssetVault(tmp_path / "vault")
+        library = ServerLibrary(vault, LibraryStore(tmp_path / "assets.sqlite"))
+        helper.call("projects.register", id="film")
+
+        def stamp(lineage: str, revision: int, *, grant: bool = True) -> str:
+            data = json.dumps(
+                {
+                    "format": "dinkster-workflow",
+                    "formatVersion": 1,
+                    "lineage": lineage,
+                    "revision": revision,
+                }
+            ).encode()
+            digest = digest_bytes(data)
+            with vault.writer(digest) as writer:
+                writer.write(data)
+                writer.commit()
+            if grant:
+                library.store.grant_asset("shared", digest, data)
+            return digest
+
+        def retain(run: str, digest: str, *, project: str = "film", owner: str = "alice") -> None:
+            record = make_record(
+                run,
+                scope="shared",
+                finished_at=12.0,
+                source_document=digest,
+                principal_id=owner,
+                workflow_name="Portrait",
+                client_id=f"browser-{run}",
+            )
+            helper.call(
+                "history.append",
+                project=project,
+                scope="shared",
+                record=dict(record.to_wire(), assetDigests=[]),
+            )
+
+        original = stamp("portrait", 1)
+        retain("a", original)
+        retain("b", original)
+        retain("c", stamp("portrait", 2))
+        retain("d", original, project="default")
+        retain("e", original, owner="bob")
+        retain("f", stamp("portrait", 3, grant=False))
+        retain("g", SOURCE_DIGEST)
+        retain("h", "")
+        retain("i", original, owner="reader")
+        corrupt = stamp("portrait", 4)
+        path = vault.resolve(corrupt)
+        assert path is not None
+        path.write_bytes(b'{"format":"dinkster-workflow","formatVersion":1,"lineage":"portrait"}')
+        retain("j", corrupt)
+        other = stamp("landscape", 1)
+        for index in range(51):
+            retain(f"z{index}", other)
+
+        # A fresh engine has no queue, compiler or browser state for these rows.
+        store = HistoryStore(helper, accepted_path=tmp_path / "accepted.sqlite")
+        app = create_app(
+            make_engine, SCHEMAS, library=library, history=store, authenticator=Authenticator()
+        )
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            params = {
+                "scope": "shared",
+                "project": "film",
+                "workflowLineage": "portrait",
+                "limit": "2",
+            }
+            headers = {"Authorization": "Bearer alice"}
+            page = await (await client.get("/api/history", params=params, headers=headers)).json()
+            assert (page["project"], page["workflowLineage"]) == ("film", "portrait")
+            assert [row["runId"] for row in page["records"]] == ["c", "b"]
+            following = dict(params, cursor=page["cursor"])
+            last = await (
+                await client.get("/api/history", params=following, headers=headers)
+            ).json()
+            assert [row["runId"] for row in last["records"]] == ["a"]
+            assert "cursor" not in last
+            for changed in (
+                dict(following, project="default"),
+                dict(following, workflowLineage="landscape"),
+                {"scope": "shared", "project": "film"},
+                {"scope": "shared", "workflowLineage": "portrait"},
+            ):
+                assert (
+                    await client.get("/api/history", params=changed, headers=headers)
+                ).status == 400
+            bob = {"Authorization": "Bearer bob"}
+            assert (await client.get("/api/history", params=following, headers=bob)).status == 400
+            own = await (await client.get("/api/history", params=params, headers=bob)).json()
+            assert [row["runId"] for row in own["records"]] == ["e"]
+            denied = await client.get(
+                "/api/history", params=params, headers={"Authorization": "Bearer reader"}
+            )
+            assert await denied.json() == {
+                "project": "film",
+                "workflowLineage": "portrait",
+                "records": [],
+            }
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
 def test_history_delete_endpoints(tmp_path: Path, helper: LibraryClient) -> None:
     """DELETE mirrors GET's scope discipline: single delete 404s on miss or
     wrong scope, bulk clear takes the list's filters plus before= and
@@ -716,6 +839,10 @@ def test_history_delete_endpoints(tmp_path: Path, helper: LibraryClient) -> None
             # Scope is structurally required on both DELETE shapes.
             assert (await client.delete("/api/history/run0")).status == 400
             assert (await client.delete("/api/history")).status == 400
+            refused = await client.delete(
+                "/api/history?scope=local&project=default&workflowLineage=portrait"
+            )
+            assert refused.status == 400
 
             # Single delete: wrong scope is a plain 404, right scope is 204,
             # and the second attempt is a 404 (already gone).
