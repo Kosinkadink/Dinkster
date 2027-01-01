@@ -48,10 +48,12 @@ Surface (present only when create_app got a HistoryStore):
 - GET /api/history?scope=&clientId=&sourceDocument=&state=&limit=&cursor=
                                         query-first, newest-finished
                                         first; the cursor binds the query
-                                        (400 on mismatch)
+                                        (400 on mismatch). Optional paired
+                                        project and workflowLineage select
+                                        this principal's retained workflow.
 - DELETE /api/history?scope=&clientId=&sourceDocument=&state=&before=
-                                        bulk clear, same filters as the
-                                        list plus finished-before; no
+                                        bulk clear by exact filters and
+                                        finished-before; no
                                         filters clears the whole scope;
                                         -> {"deleted": n}
 - GET /api/history/{runId}?scope=       one record; wrong scope is 404

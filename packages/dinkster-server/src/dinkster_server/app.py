@@ -3233,6 +3233,35 @@ def _parse_previews(
 SOURCE_DOCUMENT_METADATA_KEY = "dinkster_workflow"
 
 
+async def read_source_document(
+    request: web.Request,
+    library: ServerLibrary | None,
+    digest: str,
+    scope: str,
+    *,
+    retained_only: bool = False,
+) -> dict[str, object] | None:
+    """Read an authorized, verified editor stamp. Browsing must never acquire assets."""
+    if not digest or library is None:
+        return None
+    try:
+        await require_asset_read(request, digest, scope=scope)
+        locate = library.stored_assets.resolve if retained_only else library.locate
+        path = await asyncio.to_thread(locate, digest)
+        # Check the size before hashing, so a digest naming a large model costs nothing.
+        if path is None or (await asyncio.to_thread(path.stat)).st_size > MEBIBYTE:
+            return None
+        handle, _size = await open_verified_sized(path, digest)
+        with handle:
+            data = await asyncio.to_thread(handle.read, MEBIBYTE + 1)
+        if len(data) > MEBIBYTE:
+            return None
+        document: object = await asyncio.to_thread(json.loads, data)
+    except (web.HTTPClientError, AssetError, OSError, ValueError, RecursionError):
+        return None
+    return cast("dict[str, object]", document) if isinstance(document, dict) else None
+
+
 async def _with_source_document(
     request: web.Request,
     library: ServerLibrary | None,
@@ -3240,43 +3269,16 @@ async def _with_source_document(
     digest: str,
     scope: str,
 ) -> ExportSnapshot | None:
-    """Add the submitted source document to the metadata output nodes embed.
-
-    The document is advisory: one the submitter cannot read in this scope, one
-    not held here, or one larger than the editor reads back is left out.
-    """
-    if not digest or library is None:
-        return snapshot
-    try:
-        await require_asset_read(request, digest, scope=scope)
-    except web.HTTPClientError:
-        return snapshot
-    path = await asyncio.to_thread(library.locate, digest)
-    if path is None:
-        return snapshot
-    try:
-        # Check the size before hashing, so a digest naming a large model costs nothing.
-        if (await asyncio.to_thread(path.stat)).st_size > MEBIBYTE:
-            return snapshot
-        handle, _size = await open_verified_sized(path, digest)
-    except (AssetError, OSError):
-        return snapshot
-    with handle:
-        data = await asyncio.to_thread(handle.read, MEBIBYTE + 1)
-    if len(data) > MEBIBYTE:
-        return snapshot
-    try:
-        document: object = json.loads(data)
-    except ValueError:
-        return snapshot
-    if not isinstance(document, dict):
+    """Add the submitted source document to the metadata output nodes embed."""
+    document = await read_source_document(request, library, digest, scope)
+    if document is None:
         return snapshot
     submitted = snapshot or ExportSnapshot()
     return ExportSnapshot(
         prompt=submitted.prompt,
         extra_pnginfo={
             **(submitted.extra_pnginfo or {}),
-            SOURCE_DOCUMENT_METADATA_KEY: cast("dict[str, object]", document),
+            SOURCE_DOCUMENT_METADATA_KEY: document,
         },
     )
 

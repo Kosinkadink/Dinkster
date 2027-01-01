@@ -261,6 +261,13 @@
 - Durable terminal history retains recorded external asset identities from target
   values, saved artifacts, and their optional published previews without storing
   output payloads or changing history responses.
+  `GET /api/history` accepts `project` and `workflowLineage` together to list
+  the caller's runs across browser sessions and workflow revisions. It matches
+  the lineage in readable, verified retained workflow documents up to 1 MiB.
+  Unstamped, missing or unreadable documents do not match. Names and browser
+  client IDs are not evidence of lineage. The usual page limit and cursor apply.
+  Check both echoed filters on each page before displaying it: older servers
+  ignore these fields. Never send workflow filters to bulk DELETE.
 - Host-validated saved-file artifacts are cataloged in the submitted project
   with job and node provenance before the job reports completion. Unavailable
   or revoked files and catalog failures fail the job rather than report a
