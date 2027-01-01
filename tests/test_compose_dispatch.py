@@ -918,6 +918,8 @@ def register_types(registry):
         ("captured", "isolated"),
         ("captured", "network"),
         ("captured", "writable-mounts"),
+        ("official", "writable-mounts"),
+        ("mixed", "writable-mounts"),
     ],
 )
 @pytest.mark.parametrize("recorded", [False, True])
@@ -937,6 +939,7 @@ def test_generation_resident_models_cross_packs_without_sharing_unrelated_worker
 
     generation = tmp_path / "generation"
     generation.mkdir()
+    shares = restriction is None or source_kind == "official"
     fixture = Path(__file__).with_name("crosspack_nodes.py").read_text()
     entries = []
     artifacts = {}
@@ -1004,6 +1007,10 @@ NODES = [*{nodes}, ProcessId]
         digest = build_artifact(root, archive)
         artifacts[name] = archive
         source = "registry:official" if source_kind == "registry" else "local-build:" + str(root)
+        if source_kind in ("official", "mixed"):
+            source = "registry:https://registry.dinkster.org"
+            if source_kind == "mixed" and namespace == "source":
+                source = "registry:https://other.example"
         entries.append(LockedPack(name, "1.0.0", digest, publisher, (namespace,), source))
         sources.append(
             {
@@ -1061,11 +1068,9 @@ NODES = [*{nodes}, ProcessId]
         assert prepared.returncode == 0, prepared.stderr
         membership = json.loads((generation / "inference-process.json").read_text())
         assert set(membership["members"]) == (
-            {"dinkster-models", "dinkster-conditioning"} if restriction is None else set()
+            {"dinkster-models", "dinkster-conditioning"} if shares else set()
         )
-        assert membership["environment"] == (
-            "dinkster-conditioning" if restriction is None else None
-        )
+        assert membership["environment"] == ("dinkster-conditioning" if shares else None)
     (generation / "build.json").write_text(
         json.dumps(
             {
@@ -1099,19 +1104,18 @@ NODES = [*{nodes}, ProcessId]
                 }
             )
             engine = composition.make_engine(lambda event: None)
-            if restriction is not None:
+            if not shares:
                 with pytest.raises(ExecutionError, match="unknown producer arm"):
                     await engine.run(graph, ["w"])
             result = await engine.run(
                 graph,
-                ["source", "merge", "unrelated", "conflicting"]
-                + (["w"] if restriction is None else []),
+                ["source", "merge", "unrelated", "conflicting"] + (["w"] if shares else []),
             )
-            if restriction is None:
+            if shares:
                 assert result.outputs["w"]["weight"].resolve() == -0.5
             source_pid = result.outputs["source"]["pid"].resolve()
             merge_pid = result.outputs["merge"]["pid"].resolve()
-            assert (merge_pid == source_pid) == (restriction is None)
+            assert (merge_pid == source_pid) == shares
             unrelated_pid = result.outputs["unrelated"]["pid"].resolve()
             assert unrelated_pid != source_pid
             assert unrelated_pid != os.getpid()
@@ -1122,6 +1126,16 @@ NODES = [*{nodes}, ProcessId]
             await composition.close()
 
     run_scenario(scenario())
+    if recorded and source_kind == "mixed":
+        record = generation / "inference-process.json"
+        data = json.loads(record.read_text())
+        data["members"] = ["dinkster-models", "dinkster-conditioning"]
+        data["environment"] = "dinkster-conditioning"
+        record.write_text(json.dumps(data))
+        with pytest.raises(
+            CompositionError, match="dinkster-conditioning.*requires isolated hosting"
+        ):
+            load_generation_packs(generation)
 
 
 @pytest.mark.parametrize("optional_execution", [False, True])
