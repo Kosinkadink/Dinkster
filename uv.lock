@@ -1041,7 +1041,7 @@ name = "dinkster-frontend"
 version = "0.1.4"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/32/ac/80d2ca7b8dec6dd0fcfe75b6c996142d70370a46242a7f9f5a80ff382033/dinkster_frontend-0.1.4-py3-none-any.whl", hash = "sha256:c84830a12996fea78ecbd78f17a7b16e2bcfbe2e8fffe42863a2b5fb73e54c33", size = 11960783 },
+    { url = "https://files.pythonhosted.org/packages/fc/3d/9aefbc04b576d70c7075b1e631030c1e12b713dd5babc4345804339e3bbb/dinkster_frontend-0.1.4-py3-none-any.whl", hash = "sha256:50614a47ad721aca942fd184782b1732799158ea312e715164ea159c51d5a009", size = 11960793 },
 ]
 
 [[package]]
@@ -1423,9 +1423,9 @@ name = "dinkster-workflow"
 version = "0.1.4"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/63/41/91b03e414884b65ec765b1306a427673fa6dfae60d175bee8a0eaa337537/dinkster_workflow-0.1.4-py3-none-macosx_13_0_arm64.whl", hash = "sha256:287e88e0d780f61a691c60a026be34af5a95be3441bb3128320cf1058ed5ff12", size = 44683830 },
-    { url = "https://files.pythonhosted.org/packages/eb/fc/481442bdc1957f3b279a354f99342352fe4cb3d4442ce6b5350b254e5532/dinkster_workflow-0.1.4-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:c3e567c8f20ba3686cbf1ed3cc03a7ffe07afa0a56aa0974c1017e6cb08e9da3", size = 49149174 },
-    { url = "https://files.pythonhosted.org/packages/f9/e4/fb8eaaa89c4a353caa83e57da52cca2ac5cc94f39d0673165b497a669e86/dinkster_workflow-0.1.4-py3-none-win_amd64.whl", hash = "sha256:4011ef954be1200563a24f7fdcfc6be752e2cdbce59806bbb33da9e5e6a082b4", size = 39668449 },
+    { url = "https://files.pythonhosted.org/packages/78/ea/78efaf95e34e956db69d292e3a4485080564d361392b5a3782ea3ed7f4ad/dinkster_workflow-0.1.4-py3-none-macosx_13_0_arm64.whl", hash = "sha256:e095b7e80f8eca042b69b1794f403221f9fb684dbdc2cca71740a2aa2a2e348a", size = 44683829 },
+    { url = "https://files.pythonhosted.org/packages/39/e7/57d7f701dd55393fb2f0ea4aa2642d59d81bf56841be14f5e0885eaf2d8e/dinkster_workflow-0.1.4-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:644f302c01abcd7a86597a6afd2ba583654ac67ff7b4cbc27b3c71e50ebd9be1", size = 49149171 },
+    { url = "https://files.pythonhosted.org/packages/11/59/82f1cff835e7a82d28edc1d1cb2f01476fceac004572dc7f109bf974e949/dinkster_workflow-0.1.4-py3-none-win_amd64.whl", hash = "sha256:94ca3b48e891633e0b0fc2880663d8182233dd2094d71e4a79dcb1cac72e3fa4", size = 39668451 },
 ]
 
 [[package]]

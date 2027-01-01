@@ -1,8 +1,8 @@
 {
   "repository": "Kosinkadink/Dinkster-Frontend",
   "version": "0.1.4",
-  "url": "https://files.pythonhosted.org/packages/32/ac/80d2ca7b8dec6dd0fcfe75b6c996142d70370a46242a7f9f5a80ff382033/dinkster_frontend-0.1.4-py3-none-any.whl",
-  "sha256": "c84830a12996fea78ecbd78f17a7b16e2bcfbe2e8fffe42863a2b5fb73e54c33",
-  "size": 11960783,
+  "url": "https://files.pythonhosted.org/packages/fc/3d/9aefbc04b576d70c7075b1e631030c1e12b713dd5babc4345804339e3bbb/dinkster_frontend-0.1.4-py3-none-any.whl",
+  "sha256": "50614a47ad721aca942fd184782b1732799158ea312e715164ea159c51d5a009",
+  "size": 11960793,
   "engineApi": {"min": 2, "max": 3}
 }
