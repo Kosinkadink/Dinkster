@@ -546,13 +546,24 @@ def test_development_inference_override_runs_selected_library_but_ordinary_insta
     if mode == "git":
         from dinkster_supervisor.environment_history import history, prepare_entry, publish_entry
         from dinkster_supervisor.environment_restore import restore_entry
-        from dinkster_supervisor.environment_state import Journal
+        from dinkster_supervisor.environment_state import Journal, write_document
+        from test_environment_runtime import free_port
 
         assert acquisition is not None and server is not None and commit is not None
         root = tmp_path / "recovery-project"
         build_generation(root=root, number=1, store=store, **inputs)
         (root / "store").write_text(str(store))
-        (root / "environment.json").write_text(json.dumps({"format": "dinkster.project/1"}))
+        write_document(
+            root / "environment.json",
+            {
+                "format": "dinkster.project/1",
+                "channel": "nightly",
+                "variant": variant,
+                "mirrors": [],
+                "packageIndex": None,
+                "port": free_port(),
+            },
+        )
         set_current(root, 1)
         first = prepare_entry(root, root / "builds/1", operation="1", reason="setup")
         publish_entry(root, first)
@@ -570,6 +581,8 @@ def test_development_inference_override_runs_selected_library_but_ordinary_insta
         finally:
             (server["root"] / "unavailable.git").rename(server["root"] / "source.git")
         assert restored["exact"] is True
+        plan = restored["restorePlan"]
+        assert isinstance(plan, dict) and plan["nextUpdateChannel"] == "nightly"
         rebuilt = root / "builds" / str(restored["current"])
         assert (
             subprocess.check_output(
