@@ -1,3 +1,5 @@
+required = ["dinkster-core", "dinkster-media"]
+
 [packs]
 dinkster-3d = "0.0.19"
 dinkster-core = "0.0.1"

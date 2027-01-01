@@ -523,26 +523,24 @@ def restore_pack_sources(
             )
 
 
-SAMPLING_PACKS = {"dinkster-core", "dinkster-sampling"}
-
-
 def validate_sampling(sources: dict[str, object], inference: str | None) -> None:
-    """Core always uses the new inference API. Standalone Sampling varied by version."""
+    """Older Sampling releases omitted their inference API requirement."""
     for row in cast("list[dict[str, str]]", sources["packs"]):
-        if row["pack"] not in SAMPLING_PACKS or row["publisher"] != "dinkster":
+        if row["pack"] != "dinkster-sampling" or row["publisher"] != "dinkster":
             continue
-        modern = row["pack"] == "dinkster-core" or Version(row["version"]) >= Version("0.0.36")
+        modern = Version(row["version"]) >= Version("0.0.36")
         if modern != (inference is not None and Version(inference) >= Version("0.1.22")):
             raise EnvironmentError(
-                f"{row['pack']} {row['version']} is incompatible with "
+                f"dinkster-sampling {row['version']} is incompatible with "
                 f"dinkster-inference {inference or 'absent'}. "
-                "Use Core or dinkster-sampling >= 0.0.36 with dinkster-inference >= 0.1.22."
+                "Check the registry and retry with dinkster-sampling >= 0.0.36 "
+                "and dinkster-inference >= 0.1.22 together."
             )
 
 
 def validate_installed_sampling(generation: Path, sources: dict[str, object]) -> None:
     rows = cast("list[dict[str, str]]", sources["packs"])
-    if not any(row["pack"] in SAMPLING_PACKS for row in rows):
+    if not any(row["pack"] == "dinkster-sampling" for row in rows):
         return
     wheels = cast(
         "list[dict[str, str]]", read_document(generation / "installed-wheels.json")["wheels"]
@@ -601,7 +599,7 @@ def stage_pack_sources(generation: Path, *, catalog_lock: Path, artifacts: Path)
         raise EnvironmentError(f"pack source staging refused: {details}")
     if not (generation / "dinkster.lock").is_file():
         raise EnvironmentError("pack source staging did not write the installed source lock")
-    if SAMPLING_PACKS.intersection(names):
+    if "dinkster-sampling" in names:
         validate_installed_sampling(generation, read_document(generation / "dinkster.lock"))
     return tuple(cast("list[str]", names))
 
@@ -879,21 +877,28 @@ def prepare_registry_inputs(
             raise EnvironmentError(
                 "target registry preparation returned inconsistent source inputs"
             )
-        required = {"dinkster-core", "dinkster-media"}
+        selected_sources = read_document(catalog)
+        admitted = cast("list[dict[str, str]]", selected_sources["packs"])
+        required = sources.get("requiredPacks", [])
+        if not isinstance(required, list) or not all(
+            isinstance(name, str) for name in cast("list[object]", required)
+        ):
+            raise EnvironmentError("target registry preparation returned invalid required packs")
         unavailable = cast("dict[str, str]", unavailable)
-        missing = required.intersection(unavailable)
+        missing = set(cast("list[str]", required)) - {
+            row["pack"] for row in admitted if row["publisher"] == "dinkster"
+        }
         if missing:
             details = "; ".join(
-                f"{name}: {unavailable[name].removeprefix(name + ': ')}" for name in sorted(missing)
+                f"{name}: {unavailable.get(name, 'not selected').removeprefix(name + ': ')}"
+                for name in sorted(missing)
             )
             raise EnvironmentError(
                 f"Standard setup requires compatible quickstart packs: {details}. "
                 "Check the registry connection and retry setup."
             )
-        selected_sources = read_document(catalog)
         validate_installed_sampling(scratch / "engine", selected_sources)
         if reviewed is not None:
-            admitted = cast("list[dict[str, str]]", selected_sources["packs"])
             # Claims are derived from the digest-checked wheel during admission.
             if [dict(row, claims=[]) for row in admitted] != [
                 dict(row, claims=[]) for row in reviewed

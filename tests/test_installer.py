@@ -2259,6 +2259,24 @@ def test_resolve_release_is_exact_or_refusal(tmp_path: Path) -> None:
         server.shutdown()
 
 
+def test_default_selection_requires_providers_regardless_of_pack_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster import registries
+
+    defaults = tmp_path / "default-packs.toml"
+    monkeypatch.setattr(registries, "DEFAULT_PACKS_PATH", defaults)
+    minimal = 'required = ["loader"]\n[packs]\nloader = "1.0.0"\n'
+    defaults.write_text(minimal)
+    assert registries.default_pack_selection() == ({"loader": "1.0.0"}, ["loader"])
+    expanded = minimal + 'extra = "2.0.0"\n'
+    defaults.write_text(expanded)
+    assert registries.default_pack_minimums() == {"loader": "1.0.0", "extra": "2.0.0"}
+    defaults.write_text(expanded.replace("loader =", "substitute ="))
+    with pytest.raises(InstallError, match="required packs"):
+        registries.default_pack_selection()
+
+
 @pytest.mark.parametrize(
     ("inference", "numpy", "platform", "expected"),
     [
