@@ -2284,8 +2284,9 @@ def test_project_node_catalog_defaults_to_installed_packs_and_preserves_explicit
                 "formatVersion": 1,
                 "graphs": {"root": {"nodes": {"one": {"type": "test.echo"}}}},
                 "environment": {
-                    "nodes": {"test.echo": {"pack": "tools"}},
-                    "packs": {"tools": {"version": "1.2.3"}, "other": {"version": "9.0"}},
+                    # The old provider is still installed but no longer owns this node.
+                    "nodes": {"test.echo": {"pack": "other"}},
+                    "packs": {"other": {"version": "9.0"}},
                 },
             }
             digest = (
@@ -2302,6 +2303,9 @@ def test_project_node_catalog_defaults_to_installed_packs_and_preserves_explicit
                 },
             )
             assert saved.status == 201, await saved.text()
+            moved = await (await client.get("/api/projects/film/needs")).json()
+            assert moved["extra"] == []
+            assert [(row["pack"], row["version"]) for row in moved["packs"]] == [("tools", None)]
             film = await (await client.get("/api/nodes?project=film")).json()
             assert set(film["nodes"]) == {"core.tool", "test.echo"}
             assert set(film["packs"]) == {"core", "tools"}

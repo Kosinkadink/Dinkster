@@ -1659,7 +1659,7 @@ NODES = [Touch, Plain]
                 identity,
                 "dinkster" if name in first_party else "example",
                 (module,),
-                "registry",
+                "registry:https://registry.dinkster.org",
             )
         )
         artifacts[name] = archive
@@ -1710,8 +1710,8 @@ NODES = [Touch, Plain]
     record = json.loads((generation / "inference-process.json").read_text())
     assert set(record["members"]) == {"owner", "compatible"}
     assert "Shared inference members: owner, compatible" in result.stdout
-    # A writable-mounts request is a sandbox grant, so those packs share the
-    # process only without pack sandboxing, on an environment that carries them.
+    # The compatible third-party resident must not inherit even the verified
+    # first-party writer's mounts. Both writers can join without sandboxing.
     assert record["unsandboxedMembers"] == ["mounted", "writable"]
     assert "Shared inference members without pack sandboxing: mounted, writable" in result.stdout
     shared_lock = PackLock.read(generation / "inference/shared-inference/pack-lock.json")

@@ -80,8 +80,11 @@
   in-process selections remain unchanged. Existing snapshots keep their
   recorded shared environment and membership. The remote pack
   remains separate because it requires an asset-vault write grant. Packs requesting
-  network or writable-folder grants stay outside the shared worker. Setup, update
-  and develop accept `--inference-pack PACK=isolated` to persist a per-pack exclusion;
+  network access stay separate. A sandboxed worker can share already writable
+  folders when all candidates and their pack dependencies are verified `dinkster`
+  releases from `https://registry.dinkster.org`. Mixed environments keep writers
+  separate when sandboxed. Setup, update and develop accept
+  `--inference-pack PACK=isolated` to persist a per-pack exclusion;
   `--inference-pack PACK=auto` restores automatic placement. Repair, relocation and
   software snapshots preserve these exclusions. Newly prepared snapshots retain
   their selected shared-process membership with the software snapshot; serving

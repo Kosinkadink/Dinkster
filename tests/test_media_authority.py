@@ -1682,6 +1682,7 @@ def test_digest_reads_require_a_grant_in_the_authorized_scope(tmp_path: Path) ->
 def test_project_facts_require_scopes_and_skip_unreadable_workflows(tmp_path: Path) -> None:
     from dinkster_library import AsyncLibraryClient, LibraryClient
     from dinkster_library._records import Records
+    from dinkster_server import PackInfo
     from dinkster_server.projects import PROJECTS_KEY, call_project
     from dinkster_shared_routes.projects import PROJECT_CALL_KEY
     from dinkster_shared_routes.projects import routes as project_routes
@@ -1696,8 +1697,8 @@ def test_project_facts_require_scopes_and_skip_unreadable_workflows(tmp_path: Pa
                 "formatVersion": 1,
                 "graphs": {"root": {"nodes": {"one": {"type": "test.media_noop"}}}},
                 "environment": {
-                    "nodes": {"test.media_noop": {"pack": "private-tools"}},
-                    "packs": {"private-tools": {"version": "1.2.3"}},
+                    "nodes": {"test.media_noop": {"pack": "former-tools"}},
+                    "packs": {"former-tools": {"version": "1.2.3"}},
                 },
             }
         ).encode()
@@ -1719,6 +1720,8 @@ def test_project_facts_require_scopes_and_skip_unreadable_workflows(tmp_path: Pa
             _media_engine,
             _MEDIA_SCHEMAS,
             library=library,
+            packs={"private-tools": PackInfo("Private tools")},
+            node_packs={"test.media_noop": "private-tools"},
             authenticator=_Tokens(
                 {
                     "b": Principal("b", {"b": capabilities}),
@@ -1739,6 +1742,8 @@ def test_project_facts_require_scopes_and_skip_unreadable_workflows(tmp_path: Pa
                 ungranted = await client.get("/api/library/" + record.id + "?scope=b", headers=b)
                 assert denied.status == 403, denied_wire
                 assert "private-tools" not in json.dumps(denied_wire)
+                assert "former-tools" not in json.dumps(denied_wire)
+                assert (await client.get("/api/nodes?project=default", headers=b)).status == 403
                 assert "scope" not in denied_wire and "unknown" not in denied_wire
                 assert ungranted.status == 404, await ungranted.text()
                 refused = await client.patch(
