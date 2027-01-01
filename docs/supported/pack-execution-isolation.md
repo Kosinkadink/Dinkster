@@ -80,8 +80,13 @@
   in-process selections remain unchanged. Existing snapshots keep their
   recorded shared environment and membership. The remote pack
   remains separate because it requires an asset-vault write grant. Packs requesting
-  network or writable-folder grants stay outside the shared worker. Setup, update
-  and develop accept `--inference-pack PACK=isolated` to persist a per-pack exclusion;
+  network access stay separate. A sandboxed worker can share already writable
+  folders when all members and their pack dependencies are verified `dinkster`
+  releases from `https://registry.dinkster.org`. When an eligible writer needs
+  these folders, other publishers' packs stay isolated. Their nodes that need
+  shared resident values are unavailable; their other nodes still run. Setup,
+  update and develop accept
+  `--inference-pack PACK=isolated` to persist a per-pack exclusion;
   `--inference-pack PACK=auto` restores automatic placement. Repair, relocation and
   software snapshots preserve these exclusions. Newly prepared snapshots retain
   their selected shared-process membership with the software snapshot; serving
@@ -110,7 +115,7 @@
   a host security boundary. Each manifest directory is on its worker's import
   path regardless of the server's working directory; entry modules may live
   there or in the selected pack interpreter's installed environment. A relative
-  `--pack` or `--legacy-pack` path resolves once from the server launch directory;
+  `--pack` path resolves once from the server launch directory;
   only its absolute path reaches workers. Doctor reports the absolute path of the
   imported nodes entry and the interpreter that imported it.
 - Generic worker startup discovers optional legacy-checkpoint conversion

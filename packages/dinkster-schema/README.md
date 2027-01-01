@@ -8,11 +8,11 @@ replacement tools used by Dinkster's graph and execution layers.
 This is a workspace library, not a standalone service. From the repository root:
 
 ```sh
-python scripts/develop.py setup --yes
+python scripts/develop.py setup --variant linux-nvidia --yes
 python scripts/develop.py run -- python -m pytest -q -n0 tests/test_schema_current_contracts.py tests/test_output_descriptors.py
 ```
 
-See [contributor setup](../../README.md) for prerequisites and
+See [contributor setup](../../docs/install.md#develop-from-source) for prerequisites and
 [testing](../../docs/testing.md) for validation commands.
 
 ## Reference

@@ -106,7 +106,7 @@ from .registries import (
     StaticPackIndex,
     browse_packs,
     browse_templates,
-    default_pack_minimums,
+    default_pack_selection,
     parse_registry_spec,
     prepare_registry_pack_locks,
     prepare_registry_sources,
@@ -1340,6 +1340,7 @@ def _cmd_prepare_registry_sources(args: argparse.Namespace) -> None:
     if args.installed_lock and args.installed_lock.resolve() == args.catalog_lock.resolve():
         raise InstallError("candidate source lock must differ from --installed-lock")
     minimums: dict[str, str] = {}
+    required: list[str] = []
     for spec in args.minimum:
         parsed = parse_registry_spec(spec)
         if parsed is None:
@@ -1459,9 +1460,11 @@ def _cmd_prepare_registry_sources(args: argparse.Namespace) -> None:
                 "" if config.registries else "https://registry.dinkster.org"
             )
             registry = select_registry(config, selector)
+            if not args.minimum:
+                minimums, required = default_pack_selection()
             lock, unavailable = prepare_registry_sources(
                 registry,
-                minimums if args.minimum else default_pack_minimums(),
+                minimums,
                 args.artifacts.resolve(),
                 engine_version=dinkster_version,
                 engine_packages=generation.versions,
@@ -1483,6 +1486,7 @@ def _cmd_prepare_registry_sources(args: argparse.Namespace) -> None:
                 "catalogLock": str(args.catalog_lock.resolve()),
                 "artifacts": str(args.artifacts.resolve()),
                 "packs": [entry.pack for entry in lock.packs],
+                "requiredPacks": required,
                 "unavailable": unavailable,
                 "skippedPackVersions": skipped,
             }
@@ -1627,7 +1631,8 @@ def _cmd_prepare_catalogs(args: argparse.Namespace) -> None:
         if args.in_process_pack:
             raise InstallError("--in-process-pack requires --generation")
         specs = _prepared_pack_specs(args)
-    failed = False
+    failures: list[str] = []
+    imports: dict[str, list[str]] = {}
     for spec in specs:
         if args.generation is not None and not spec.require_catalog:
             continue
@@ -1649,9 +1654,20 @@ def _cmd_prepare_catalogs(args: argparse.Namespace) -> None:
         if report.ok:
             print(f"Prepared runtime catalog: {report.pack_name} ({len(report.node_types)} nodes)")
         else:
-            print(render_text(report), file=sys.stderr)
-            failed = True
-    if failed:
+            failures.append(render_text(report))
+            for finding in report.findings:
+                if finding.code == "entry.unresolvable":
+                    name = report.pack_name
+                    if report.part:
+                        name += f" ({report.part})"
+                    imports.setdefault(finding.message, []).append(name)
+    if failures:
+        for message, packs in imports.items():
+            print(f"{', '.join(packs)}: {message}", file=sys.stderr)
+        if imports:
+            print("Review companion pack updates before retrying.", file=sys.stderr)
+        for failure in failures:
+            print(failure, file=sys.stderr)
         raise InstallError("runtime catalog preparation failed; repair findings and retry")
 
 

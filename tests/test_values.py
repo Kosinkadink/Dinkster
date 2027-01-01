@@ -12,6 +12,7 @@ from dinkster_values import (
     DICT_TYPE,
     INLINE_STRING_CAP,
     JSON_TYPE,
+    OPTICAL_FLOW_TYPE,
     Curve,
     EncodedPayload,
     RenditionUnavailable,
@@ -227,6 +228,20 @@ def test_sibling_type_claims_preserve_concrete_ownership() -> None:
     registry.remove_pack_types("multipart")
     assert registry.owner_of("multipart.plain") == "multipart~plain"
     assert registry.wrap("multipart.plain", 47).resolve() == 47
+
+
+def test_optical_flow_round_trips_between_independent_pack_registries() -> None:
+    from dinkster_values import ResidencyTable, register_resident_type
+
+    pool = ResidencyTable()
+    producer, consumer = make_registry(), make_registry()
+    for registry, pack in ((consumer, "consumer"), (producer, "producer")):
+        with registry.registering_pack(pack, (), allow_bare=True):
+            register_resident_type(registry, OPTICAL_FLOW_TYPE, table=pool)
+        assert registry.owner_of(OPTICAL_FLOW_TYPE) == "core"
+    model = object()
+    encoded = producer.spec(OPTICAL_FLOW_TYPE).encode(model)
+    assert consumer.spec(OPTICAL_FLOW_TYPE).decode(encoded) is model
 
 
 def test_builtin_curve_owner_survives_pack_removal_in_core_registry() -> None:

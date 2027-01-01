@@ -14,10 +14,9 @@
   Older stopped environments without that proof require one computer restart
   when their recorded stop does not predate the current boot. Receipts without
   a recorded time remain unproven; existing receipt bytes are retained.
-- The Apple Silicon Desktop app is unsigned. Gatekeeper may require
-  right-click Open or removal of the quarantine attribute from the verified
-  app; [Apple signing and notarization](https://github.com/Kosinkadink/comfy-vibe-station/issues/501)
-  are separate from tools and engine support.
+- Use a [signed and notarized Desktop build](../install.md#desktop-app)
+  or the [pip launcher](../install.md#install-from-pip). Do not override
+  Gatekeeper or remove quarantine if macOS blocks the app.
 - GPU-less first-party workers use CPU automatically.
   `DINKSTER_ACCELERATOR=cpu` also forces CPU on GPU-equipped workers without
   changing the engine or transport.

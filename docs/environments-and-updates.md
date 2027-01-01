@@ -603,16 +603,14 @@ cu126 wheels, so that variant keeps torch 2.14.1 and the matching
 torchvision when the others move, and receives only the pins that still
 build against it.
 
-Published variants: `win-nvidia` and `linux-nvidia` (cu132),
-`win-nvidia-cu126`, `win-cpu`, `linux-cpu` and `mac-arm64` (Apple Silicon MPS).
+Check the [engine release manifest](https://github.com/Kosinkadink/Dinkster/releases)
+for the exact variants. Current releases include CPU, NVIDIA, AMD and Intel
+builds for Windows and Linux x64, plus `win-nvidia-cu126` and `mac-arm64`
+(Apple Silicon MPS).
 The Linux NVIDIA base carries the complete CUDA closure, including toolkit,
 NVIDIA libraries and triton; these are base-owned, not engine release payloads.
-The CPU variants run everything, an order of magnitude slower
-than the slowest GPU; they serve users who run the engine locally with
-remote workers, and CI and development machines without a GPU. Adding a
-variant is a new row, not new machinery: a prospective `win-rocm` uses AMD's
-`stable.repo.amd.com/rocm/whl-next/` index with a per-architecture extra,
-and a prospective `win-xpu` uses torch from the `xpu` index.
+CPU variants work without a GPU but cannot run GPU-only providers.
+See [host limits](supported/cpu-and-apple-silicon-hosts.md).
 
 ### Choosing the NVIDIA variant
 
@@ -1089,7 +1087,17 @@ Dinkster selects a versioned `dinkster-frontend` wheel in `scripts/release_sourc
 
 Managed environments install that frontend wheel into the snapshot. A channel may carry a `frontend` reference with the same fields to select a newer frontend without rebuilding the engine. `dinkster_supervisor.environment_channels --frontend reference.json` validates the pair when producing a channel. `scripts/publish_environment_channel.py --frontend reference.json` verifies the selected wheel before publishing a frontend-only change to the same engine channel; ordinary engine publications preserve a compatible channel override. Discovery refuses a pair outside the frontend's inclusive `engineApi.min` through `engineApi.max` range before acquisition. Snapshot preparation also checks the installed frontend against the actual engine's `SCHEMA_WIRE_VERSION` before activation. The API version is the existing schema wire contract, not an engine package version or worker protocol.
 
-The engine serves an independently installed frontend before its embedded fallback. Each snapshot retains its selected frontend in its hashed requirements and wheel inventory, so repair and restore use the selected bytes. Desktop serves whatever application the active snapshot installed; during development the engine can serve a sibling checkout's build (`discover_frontend_bundle`). Pack frontend extension modules are served from the pack's own files and are unaffected.
+The engine serves an independently installed frontend before its embedded fallback. Each snapshot retains its selected frontend in its hashed requirements and wheel inventory, so repair and restore use the selected bytes. During development the engine can serve a sibling checkout's build (`discover_frontend_bundle`). Pack frontend extension modules come from the pack's own files.
+
+The editor a project opens can differ from the frontend in its snapshot.
+Desktop 0.2.10-rc.4 ships Home with frontend 0.1.3. When Home knows the
+installation's frontend settings, it keeps the shared editor if it supports
+the engine's schema wire version and the installation has no explicit
+frontend selection. This check does not compare build identities. An explicit
+version, Git revision, folder or development server, or an unsupported wire
+version, requires the installation's own frontend. If that frontend is
+unavailable, Home cannot open the project. If Home has no installation
+frontend information at all, it tries the shared editor.
 
 ## Publishing the engine
 

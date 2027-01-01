@@ -455,6 +455,7 @@ def apply_setup(
         prepared.engine_release = approved["engineRelease"]
         prepared.base_id = approved["baseId"]
         prepared.catalog_lock, prepared.artifacts = catalog, archives
+        prepared.require_defaults = True
         prepared.pack_estimate_identity = None
         pack_paths: list[Path] = []
         for lock in locks.values():

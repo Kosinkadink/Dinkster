@@ -8,11 +8,11 @@ save targets for the engine, workers and server.
 From the repository root, use the contributor runtime:
 
 ```sh
-python scripts/develop.py setup --yes
+python scripts/develop.py setup --variant linux-nvidia --yes
 python scripts/develop.py run -- python -m pytest -q -n0 tests/test_assets.py tests/test_asset_writer.py tests/test_mounts.py
 ```
 
-See [contributor setup](../../README.md) for prerequisites and
+See [contributor setup](../../docs/install.md#develop-from-source) for prerequisites and
 [testing](../../docs/testing.md) for validation commands.
 
 ## Reference

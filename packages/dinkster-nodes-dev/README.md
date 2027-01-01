@@ -9,13 +9,13 @@ published pack.
 From the repository root, prepare the contributor runtime and run focused tests:
 
 ```sh
-python scripts/develop.py setup --yes
+python scripts/develop.py setup --variant linux-nvidia --yes
 python scripts/develop.py run -- python -m pytest -q -n0 tests/test_compose.py tests/test_isolated.py tests/test_renditions.py
 ```
 
 To serve the pack explicitly and try its starter templates, follow
-[the CPU-only feature guide](../../docs/dev-node-features.md).
-See [contributor setup](../../README.md) and [testing](../../docs/testing.md).
+[the development node guide](../../docs/dev-node-features.md).
+See [contributor setup](../../docs/install.md#develop-from-source) and [testing](../../docs/testing.md).
 
 ## Reference
 

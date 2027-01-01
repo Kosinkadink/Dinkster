@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from contextlib import ExitStack
 from dataclasses import replace
@@ -23,11 +24,13 @@ from dinkster_assets import (
 from dinkster_library import LibraryClient, LibraryError
 from dinkster_registry.artifact import unpack_artifact
 from dinkster_registry.install import Lockfile
-from dinkster_schema import canonical_name
+from dinkster_schema import NodeSchema, canonical_name, claim_covers
 from dinkster_store import pack_archive_path
 from dinkster_store.library_paths import default_library_root
 from dinkster_store.primitives import read_text
 from dinkster_workers import PackManifest, load_manifest
+from dinkster_workers.catalog import read_catalog
+from dinkster_workers.pack_wheel import pack_manifest_path
 
 from .workflow_requirements import (
     VARIANTS,
@@ -37,6 +40,7 @@ from .workflow_requirements import (
     _object,
     generation_device,
     manifest_unavailability,
+    node_problems,
     plan_workflow_requirements,
     project_requirements,
 )
@@ -44,6 +48,8 @@ from .workflow_requirements import (
 
 def load_project_requirements(
     root: Path,
+    *,
+    manifests: tuple[PackManifest, ...] = (),
 ) -> tuple[WorkflowRequirements, tuple[dict[str, object], ...]]:
     """Snapshot explicitly registered scoped records and verified local bytes.
 
@@ -107,7 +113,19 @@ def load_project_requirements(
                 ).read_bytes()
                 documents.append(json.loads(data))
                 records.append(record)
-            requirements = project_requirements(documents, additions=explicit)
+
+            def provider(node: str) -> str | None:
+                owners = {
+                    canonical_name(manifest.name)
+                    for manifest in manifests
+                    for part in (manifest, *manifest.parts)
+                    if any(claim_covers(claim, node) for claim in part.namespaces)
+                }
+                if len(owners) > 1:
+                    raise RequirementError(f"ambiguous target providers for node {node}")
+                return next(iter(owners), None)
+
+            requirements = project_requirements(documents, additions=explicit, provider=provider)
             for record in records:
                 raw = helper.call("workflows.read", scope=record["scope"], id=record["id"])[
                     "record"
@@ -160,14 +178,11 @@ def plan_project_requirements(
         if selected is None:
             raise RequirementError("custom workflow target requires a snapshot")
         device = generation_device(selected, variant)
-    requirements, inputs = load_project_requirements(root)
     installed = (
         Lockfile.from_record_json(read_text(source_generation / "dinkster.lock", "utf-8"))
         if source_generation is not None
         else Lockfile()
     )
-    if requirements.packs and catalog_lock is None:
-        raise RequirementError("trusted target pack catalog is unavailable; supply --catalog-lock")
     target = (
         Lockfile.from_record_json(read_text(catalog_lock, "utf-8"))
         if catalog_lock is not None
@@ -183,12 +198,15 @@ def plan_project_requirements(
                 extracted = unpack_artifact(
                     archive, Path(scratch) / pack.pack, pack.artifact_digest
                 )
-                manifest = load_manifest(extracted / "dinkster-pack.toml")
+                manifest = load_manifest(pack_manifest_path(extracted))
                 if canonical_name(manifest.name) != pack.pack:
                     raise RequirementError(
                         f"target manifest identity does not match pack {pack.pack}"
                     )
                 manifests[pack.pack] = manifest
+    requirements, inputs = load_project_requirements(root, manifests=tuple(manifests.values()))
+    if requirements.packs and catalog_lock is None:
+        raise RequirementError("trusted target pack catalog is unavailable; supply --catalog-lock")
     declared = PackAssetCatalog()
     declared.replace_all((pack, None, manifest.assets) for pack, manifest in manifests.items())
     library = project_library(root)
@@ -216,9 +234,19 @@ def plan_project_requirements(
 
     def unavailable(pack: PackRequirement) -> str | None:
         entry = target.get(pack.pack)
-        if entry is None or entry.version != pack.version:
-            return "saved version is unavailable in the selected target release"
-        return manifest_unavailability(pack, manifests[entry.pack], variant, device=device)
+        if entry is None:
+            return f"select a trusted release providing {', '.join(pack.node_types) or pack.pack}"
+        if pack.version is not None and entry.version != pack.version:
+            return f"explicit version {pack.version} is unavailable in the selected target release"
+        manifest = manifests[entry.pack]
+        for node in pack.node_types:
+            if not any(
+                claim_covers(claim, node)
+                for part in (manifest, *manifest.parts)
+                for claim in part.namespaces
+            ):
+                return f"select a trusted provider of node {node}"
+        return manifest_unavailability(pack, manifest, variant, device=device)
 
     with ExitStack() as stack:
         provenance = (
@@ -233,7 +261,14 @@ def plan_project_requirements(
             sources_for=leads,
             pack_unavailable=unavailable,
         )
-    return {"requirements": requirements.to_wire(), "plan": plan.to_wire(), "inputs": list(inputs)}
+    result: dict[str, object] = {
+        "requirements": requirements.to_wire(),
+        "plan": plan.to_wire(),
+        "inputs": list(inputs),
+    }
+    if catalog_lock is not None:
+        result["catalogDigest"] = hashlib.sha256(target.record_json().encode()).hexdigest()
+    return result
 
 
 def apply_project_requirements(
@@ -271,14 +306,47 @@ def apply_project_requirements(
         if catalog_lock is not None
         else Lockfile()
     )
-    required = _object(current["requirements"], "project requirements")
-    for raw in cast("list[object]", required["packs"]):
-        pack = _object(raw, "required pack")
-        installed = target.get(cast(str, pack["pack"]))
-        if installed is None or installed.version != pack["version"]:
-            raise RequirementError(f"target snapshot lacks approved pack {pack['pack']}")
+    if (
+        catalog_lock is not None
+        and hashlib.sha256(selected.record_json().encode()).hexdigest() != current["catalogDigest"]
+    ):
+        raise RequirementError("target catalog changed; request a new plan")
+
+    manifests = tuple(
+        load_manifest(path) for path in dict.fromkeys(spec.manifest for spec in specs)
+    )
+
+    def checked_requirements() -> WorkflowRequirements:
+        requirements, inputs = load_project_requirements(root, manifests=manifests)
+        if requirements.to_wire() != current["requirements"] or list(inputs) != current["inputs"]:
+            raise RequirementError("project workflow inputs changed; request a new plan")
+        return requirements
+
+    requirements = checked_requirements()
+    for pack in requirements.packs:
+        installed = target.get(pack.pack)
+        if installed is None or (pack.version is not None and installed.version != pack.version):
+            raise RequirementError(f"target snapshot lacks approved pack {pack.pack}")
         if installed != selected.get(installed.pack):
             raise RequirementError(f"target pack {installed.pack} differs from selected catalog")
+    # Source archives exclude generated catalogs. Check the sealed candidate before
+    # acquiring assets, without importing code from a workflow or its pack hints.
+    if requirements.instances:
+        schemas: dict[str, NodeSchema] = {}
+        owners: dict[str, str] = {}
+        choices: dict[str, tuple[str, ...]] = {}
+        unavailable: dict[str, str] = {}
+        for spec in specs:
+            manifest = load_manifest(spec.manifest, part=spec.part)
+            catalog = read_catalog(manifest)
+            if catalog is not None:
+                schemas.update(catalog.schemas)
+                owners.update(dict.fromkeys(catalog.schemas, canonical_name(manifest.name)))
+                choices.update(catalog.combo_choices)
+            unavailable.update(spec.node_unavailability)
+        problems = node_problems(requirements, schemas, owners, choices, unavailable)
+        if problems:
+            raise RequirementError("; ".join(problems))
     for raw in cast("list[object]", actions["assets"]):
         action = _object(raw, "asset action")
         for name in cast("list[str]", action.get("packagedFrom", [])):
@@ -287,14 +355,11 @@ def apply_project_requirements(
     declared = PackAssetCatalog()
     declared.replace_all(
         (canonical_name(manifest.name), manifest.path.parent, manifest.assets)
-        for spec in specs
-        for manifest in (load_manifest(spec.manifest),)
+        for manifest in manifests
     )
 
     def revalidate(_source: AssetSource | None = None, _size: int = 0) -> None:
-        requirements, inputs = load_project_requirements(root)
-        if requirements.to_wire() != current["requirements"] or list(inputs) != current["inputs"]:
-            raise RequirementError("project workflow inputs changed; request a new plan")
+        checked_requirements()
 
     vault = AssetVault(project_library(root) / "vault")
     for raw in cast("list[object]", actions["assets"]):
@@ -325,7 +390,7 @@ def apply_project_requirements(
             before_publish=revalidate,
         )
         if not result.ok:
-            raise RequirementError(f"asset {ref.digest}: {result.detail}")
+            raise RequirementError(f"asset {ref.name} ({ref.digest}): {result.detail}")
     after = plan_project_requirements(
         root,
         variant=variant,
@@ -333,7 +398,9 @@ def apply_project_requirements(
         catalog_lock=catalog_lock,
         artifacts=artifacts,
     )
-    if any(after[key] != current[key] for key in ("requirements", "inputs")):
+    if any(
+        after.get(key) != current.get(key) for key in ("requirements", "inputs", "catalogDigest")
+    ):
         raise RequirementError("project workflow inputs changed; request a new plan")
     if any(_object(after["plan"], "project plan").values()):
         raise RequirementError("target snapshot does not satisfy the approved requirements")

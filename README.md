@@ -1,219 +1,204 @@
 # Dinkster
 
-Dinkster is a pre-release local engine and browser editor for image, video,
-audio, and model-training workflows. Workflows are node graphs executed by
-isolated packs, with typed values, content-addressed caching, managed memory,
-and optional remote workers. Model execution is supplied by the pinned
-`dinkster_inference` package. Dinkster can import existing ComfyUI workflows; an
-optional ComfyUI checkout adds compatibility for node packs that have not been
-ported.
+Build and run image, video and audio workflows on your GPU. Start with
+[Dinkster Desktop](https://github.com/Kosinkadink/Dinkster-Desktop#install-and-open-desktop)
+and [make a 512 x 512 PNG](#make-your-first-image) with Stable Diffusion 1.5.
+You don't need a terminal, Python, ComfyUI or an account for this Desktop workflow.
 
-## Install and start
+## Choose how to install
 
-For a local browser editor, follow the [pip installation guide](docs/install.md#install-from-pip).
-Use an activated Python 3.12 or newer virtual environment. Install both
-`dinkster` and `uv` there. Setup uses `uv` to build the managed runtime.
-This example selects Stable on Linux x86-64 without a GPU:
+- **Windows or Linux:** download [Desktop Stable 0.2.9](https://github.com/Kosinkadink/Dinkster-Desktop/releases/tag/desktop-v0.2.9).
+   Verify the SHA256, then run `Setup.exe` or mark the AppImage executable and open it.
+   In **Projects > Manage a local installation**, enter a name and full installation
+   path. Enter `0` for the first card in **Assigned NVIDIA devices**.
+   Choose **Inspect hardware and variants**, select your GPU build below,
+   then **Review environment plan > Confirm and apply**.
+- **Mac:** use the [CLI](#install-and-start-with-the-cli) or opt into the
+   [signed Desktop 0.2.10-rc.4 preview](https://github.com/Kosinkadink/Dinkster-Desktop/releases/tag/desktop-v0.2.10-rc.4).
+   The Stable 0.2.9 Mac ZIP is unsigned. Follow the [Mac installation steps](docs/install.md#desktop-app).
+   On all platforms the preview starts in Home: review **Set up Dinkster** and choose **Set up**.
+
+Stay online while setup downloads the engine, GPU runtime and node packs.
+Add `--plan` to a [CLI setup command](#install-and-start-with-the-cli) to see
+the missing runtime bytes and an upper bound on pack downloads without
+installing. On Linux NVIDIA, allow about 25 GB for downloads, unpacking and
+caches, plus 2.13 GB for the example model. Open a local project in
+**Projects** and [run the example](#make-your-first-image).
+
+### Choose your GPU
+
+| Computer | Graphics and driver | Variant |
+| --- | --- | --- |
+| Windows x64 | NVIDIA CUDA 13.2, driver 580+, Turing or newer | `win-nvidia` |
+| Linux x86-64 | NVIDIA CUDA 13.2, driver 580+, Turing or newer | `linux-nvidia` |
+| Windows x64, older GPU or driver | NVIDIA CUDA 12.6, driver 525+, compute capability 5.0 to below 10.0 | `win-nvidia-cu126` |
+| Apple Silicon, macOS 14+ | Metal (MPS) | `mac-arm64` |
+
+Use CUDA 13.2 for RTX 50 series. The older Windows build cannot run on
+those cards. Check [NVIDIA compatibility](docs/environments-and-updates.md#choosing-the-nvidia-variant)
+or the [release manifest](https://github.com/Kosinkadink/Dinkster/releases) for other builds, including AMD and Intel.
+
+## Install and start with the CLI
+
+Use Python 3.12 or newer with `venv` and pip. In a writable folder, create
+and activate a virtual environment for the launcher.
+
+Linux or macOS:
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+```
+
+Windows PowerShell:
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+```
+
+Install the launcher and `uv` in that environment. No Desktop, Git or Node.js required.
 
 ```sh
 python -m pip install dinkster uv
-dinkster setup --variant linux-cpu
-dinkster
 ```
 
-Use `win-cpu` on Windows x64 or `mac-arm64` on Apple Silicon. Keep the
-environment active when running `dinkster update --plan` or `dinkster update`.
+Run **one** setup command. On NVIDIA, `nvidia-smi` shows the GPU index
+and driver. Replace `0` with your card's index if different. The variant
+selects the CUDA build; `--gpu` assigns the card to the engine.
+
+| Platform | Command |
+| --- | --- |
+| Windows NVIDIA | `dinkster setup --variant win-nvidia --gpu 0` |
+| Linux NVIDIA | `dinkster setup --variant linux-nvidia --gpu 0` |
+| Windows NVIDIA, CUDA 12.6 | `dinkster setup --variant win-nvidia-cu126 --gpu 0` |
+| Apple Silicon | `dinkster setup --variant mac-arm64` |
+
+Review and confirm the Stable plan. Run `dinkster` to open the browser editor.
+Open the local address printed in the terminal if the browser doesn't open.
+The page can appear before the engine is ready. Wait for the nodes to load.
+Next time, reactivate the same environment and run `dinkster` again.
+See [installation](docs/install.md) for custom locations and offline setup.
+
+## Make your first image
+
+1. In **Projects**, select **Default** and choose **Open**. If the editor
+   shows **Select run target** instead of **Run**, click it. Under **Runs on**,
+   choose **Remember here**, select your local installation (`project` for
+   the default CLI setup), then choose **Open** again.
+2. Save [quickstart-sd15.json](docs/quickstart-sd15.json) with GitHub's
+   **Download raw file** button. In **Search Dinkster** (`Ctrl+K`), search for
+   `Import workflow`. Under **Commands**, choose **Import workflow from file**
+   and select the JSON.
+   The graph loads Stable Diffusion 1.5, encodes two prompts, samples an
+   empty latent for 20 steps, decodes it and passes it to **Save Image**.
+3. Already have `v1-5-pruned-emaonly-fp16.safetensors`? Choose
+   **Storage > Add > Add a model folder** and select the folder containing
+   the file. If asked what the files are, choose **Checkpoints**. Leave
+   downloads off for read-only access, check **Used by** for your project
+   and choose **Add folder**. Wait for the scan to finish.
+4. Choose **Run**. If **Download models** opens, review the Hugging Face
+   source, size and destination before choosing **Download 1 model**.
+   The default destination is `~/Dinkster/Models/checkpoints`.
+   Once it finishes, choose **Run** again if the job hasn't started.
+   If no destination is available, configure a writable
+   [model download folder](docs/install.md#model-folders).
+5. In **Runs > Finished**, click a thumbnail to see the image. Look for
+   `sd15_00001.png` in your output folder (normally `~/.dinkster/library/output`
+   for the CLI). Save the workflow too (`Ctrl+S`). Edit the positive prompt,
+   `a cinematic landscape, detailed lighting`, to try a different scene.
+
+If Dinkster offers to download a file you have, close the prompt and click
+**1 model missing > Details** to check which filename the workflow expects.
+If nodes are missing, check the installed packs against the
+[workflow walkthrough](docs/quickstart.md#generate-a-first-image).
+
+Prefer the terminal? Once the model is available, run these commands in
+the folder containing the downloaded JSON. This uses the default local
+project and the engine address from setup. `check` validates without
+queueing; `run` submits a new job and reports the saved file.
+
+```sh
+dinkster workflow check quickstart-sd15.json --engine http://127.0.0.1:3639 --project default
+dinkster workflow run quickstart-sd15.json --engine http://127.0.0.1:3639 --project default
+```
+
+## Update or recover
+
+Save your work and let jobs finish first. Updating the Desktop app is
+separate from updating the engine and packs.
+
+- Desktop 0.2.9: in **Projects > Manage a local installation**, select your
+  saved project. Set **Operation** to **Update / change variant**, then
+  **Review environment plan > Confirm and apply**. For the app itself, use
+  **Desktop updates > Check for updates**.
+- Desktop RC4: open **Updates**, review changes and restart when prompted.
+- CLI: reactivate your environment and review the plan before applying it.
+
+| Task | Preview | Apply |
+| --- | --- | --- |
+| Update the managed runtime | `dinkster update --plan` | `dinkster update` |
+| Return to a previous snapshot, if available | `dinkster restore-previous --plan` | `dinkster restore-previous` |
+
+`restore-previous` needs a previous successful snapshot. A fresh install
+has none until its first update. If setup fails, correct the problem and
+retry setup. Keep your library. Restoring software does not restore deleted
+workflows or outputs. Review any proposed substitutions before approving
+an approximate restore. See [environment recovery](docs/environments-and-updates.md).
+To update the launcher itself, [stop Dinkster, upgrade with pip and restart](docs/install.md#upgrade-the-pip-launcher).
+
+## Explore the project
+
+Dinkster is pre-release software. `main` can be ahead of Stable. Check
+[model, training and ComfyUI support](SUPPORTED.md) before importing a workflow.
+This repository contains the engine, CLI and [process supervisor](packages/dinkster-supervisor/README.md).
+You can use the installed app without cloning its companion repositories:
+
+- [Desktop](https://github.com/Kosinkadink/Dinkster-Desktop) hosts the [editor](https://github.com/Kosinkadink/Dinkster-Frontend).
+- [Official node packs](https://github.com/Kosinkadink/dinkster-nodes) use the [inference runtime](https://github.com/Kosinkadink/dinkster-inference) to run models.
+- [Environments](https://github.com/Kosinkadink/Dinkster-Environments) supplies hardware-specific Python bundles. The [registry](https://github.com/Kosinkadink/dinkster-registry-service) supplies packs and dependency locks.
+
+For hosting, start with [authentication](docs/auth.md), [server options](docs/serve-cli.md),
+[worker isolation](docs/worker-operations.md#serving-sandbox) and [multi-GPU setup](docs/multigpu-hosting.md).
 
 ## Run from source
 
-To run Dinkster from a source checkout, use the launcher. It installs the pinned
-frontend and creates a contributor development snapshot with a live engine:
+For contributors, use a full Git clone (`git fetch --unshallow` if needed).
+Follow [contributor setup](docs/install.md#develop-from-source) to choose
+your GPU build. The development editor starts **without packs**. Select
+[local pack sources](docs/install.md#development-packs-from-local-folders)
+before trying the example. For a new pack, see [pack authoring](docs/pack-authoring.md)
+and the [pack template](https://github.com/Kosinkadink/dinkster-pack-template).
 
-```sh
-./run.sh
-```
+Run the package README's focused checks in the managed snapshot.
+See [testing](docs/testing.md) for full-suite prerequisites,
+[design](DESIGN.md) for package boundaries and [hazards](docs/hazards.md)
+for invariants.
 
-On Windows, use `.\run.ps1`. For setup and tests without opening the editor:
+## Acknowledgements
 
-```sh
-uv run --no-project python scripts/develop.py setup --yes
-python scripts/develop.py run -- python -m pytest
-```
+Thank you to the projects and node authors whose work shaped Dinkster:
 
-The editor opens at `http://127.0.0.1:3639`. See the
-[browser editor quickstart](docs/quickstart.md) for model folders, execution
-environments, and the first-image walkthrough.
-Contributor setup prepares the [verified Windows interpreter](docs/install.md#windows-interpreter)
-automatically. On Linux, use `python3` in place of `python` if your shell does
-not provide the latter command.
+- [ComfyUI](https://github.com/Comfy-Org/ComfyUI) is the basis of our
+  [inference fork](https://github.com/Kosinkadink/dinkster-inference).
+  Dinkster installs Comfy Org's `comfy-kitchen` and `comfy-angle` as published
+  and uses [our fork](https://github.com/Kosinkadink/dinkster-aimdo)
+  of [comfy-aimdo](https://github.com/Comfy-Org/comfy-aimdo) for GPU memory management.
+  Each [release manifest](https://github.com/Kosinkadink/Dinkster/releases) lists the exact versions.
+- [pyisolate](https://github.com/Comfy-Org/pyisolate) informed the Linux worker
+  sandbox. [kijai's ComfyUI-MemoryVisualization](https://github.com/kijai/ComfyUI-MemoryVisualization)
+  helped define which memory details Dinkster reports.
+- Studying [RES4LYF](https://github.com/ClownsharkBatwing/RES4LYF) and other
+  custom nodes shaped the [sampler interfaces](docs/typed-execution-contracts.md).
+  [VideoHelperSuite](https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite)
+  informed [video loading and saving](docs/video-io-design.md).
+- We [package binary builds](https://github.com/Kosinkadink/dinkster-opentimelineio)
+  of [OpenTimelineIO](https://github.com/AcademySoftwareFoundation/OpenTimelineIO)
+  for Dinkster's Python runtime.
 
-Packs are independently installable Python distributions with a
-`dinkster-pack.toml` manifest. A pack declares its schemas, runtime entry
-point, dependencies, and optional frontend module; the server composes those
-contracts and starts a pack worker only when execution needs it. Start with
-the [pack authoring guide](docs/pack-authoring.md) and
-[pack template](https://github.com/Kosinkadink/dinkster-pack-template).
+Please send Dinkster issues and changes to the Dinkster repository that
+owns the feature, including for our forks.
 
-- Launch the browser editor: [docs/quickstart.md](docs/quickstart.md)
-- End-user backend and Desktop installation: [docs/install.md](docs/install.md)
-- What is supported today: [SUPPORTED.md index](SUPPORTED.md)
-- Architecture and design rationale: [DESIGN.md](DESIGN.md)
-- Load-bearing invariants: [docs/hazards.md](docs/hazards.md)
-- Multi-GPU host setup and verification: [docs/multigpu-hosting.md](docs/multigpu-hosting.md)
-- Inbound authentication and capability policy: [docs/auth.md](docs/auth.md)
-- Pack sandbox platform support and security limits:
-  [worker operating guide](docs/worker-operations.md#serving-sandbox)
-- Gateway remote nodes: the default-installed `dinkster-nodes-remote` pack
-  discovers `dinkster.remote.*` schemas from an explicitly configured
-  dinkster-gateway catalog and executes authenticated jobs with verified asset
-  downloads; see [remote nodes](docs/supported/remote-nodes.md).
-- Writing a pack: [docs/pack-authoring.md](docs/pack-authoring.md), starting
-  from [dinkster-pack-template](https://github.com/Kosinkadink/dinkster-pack-template).
-  Its own checks build the wheel, test the installed pack and run doctor
-  against published Dinkster packages.
-- Companion frontend: [Dinkster-Frontend](https://github.com/Kosinkadink/Dinkster-Frontend)
+## License
 
-Status: pre-release. See
-[installation](docs/install.md) for prerequisites and platform limits. Model
-workflows and ComfyUI-compatibility workflows run through the same typed graph,
-server, and worker boundaries. The exact model, node, dtype, training, and
-compatibility coverage is linked from the
-[SUPPORTED.md index](SUPPORTED.md). Run
-`uv run --no-project python scripts/develop.py setup --yes` to build a
-contributor snapshot in the sibling `.<checkout-name>-development` environment.
-CPU is the default on Linux/Windows; `--variant linux-nvidia`, `--variant
-win-nvidia`, or another host-compatible variant explicitly selects another
-torch build. Apple Silicon uses `mac-arm64`; Intel macOS is unsupported.
-The snapshot owns its Python, dependencies and tools. Ordinary `uv run` or
-`uv sync` in the checkout does not target that runtime. Contributor setup uses
-the development release version for the checked-out commit. It needs full Git
-history (`git fetch --unshallow` for a shallow clone). Rerun setup after
-dependency changes or to pick up a new commit's version; source-only engine
-edits need only a stop/start.
-
-Maintainers running the full root suite must first run
-`uv run --no-project python scripts/prepare_validation_inputs.py`. This prepares
-the exact private evidence revision used by hosted full validation; ordinary
-installation and runtime use do not require that checkout. Select its acceptance
-library with `--library-source ../.dinkster-evidence-source/packages/dinkster-acceptance`
-on the contributor setup command.
-
-- `python scripts/develop.py run -- pytest` - test suite (incl. the one-way dependency rule, hazard H6)
-- `python scripts/develop.py run -- pyright` - static type checking (strict for `packages/`, standard
-  for `src/` and `tests/`)
-- `python scripts/develop.py run -- ruff check .` - lint
-- `python -B tools/replay_node_constants.py <ComfyUI checkout> <node test>` -
-  replay explicitly annotated ComfyUI node assertions on demand. A supported
-  assertion has an immediately preceding `# comfy-replay:` JSON object with
-  `class`, `method`, and exact JSON `inputs`; the assertion's right side is
-  the committed Python-literal expected value. For example:
-
-  ```python
-  # ComfyUI provenance: ExampleNode, F bc5f880dbdd43e426077f42ccec53bb577ffee9f, inputs {"value": 2}.
-  # comfy-replay: {"class": "nodes.ExampleNode", "method": "execute", "inputs": {"value": 2}, "result": {"0": "value"}}
-  assert result == {"value": 4}
-  ```
-
-  The tool parses rather than imports the Dinkster test, runs only annotated
-  cases from the supplied checkout, prints matching or mismatching constants,
-  disables bytecode writes, and creates no golden files. Unannotated tests and
-  pytest fixtures are intentionally unsupported. Omit `result` when the
-  source return value already equals the asserted literal. Otherwise `result`
-  explicitly maps each decimal source result slot to an asserted output name;
-  the tool never guesses output names or projections.
-- `python scripts/develop.py run -- dinkster demo` - demo: toy graph through the real engine; shows caching,
-  partial re-execution, non-idempotent nodes, and value interrogation
-- `dinkster-pack prepare-registry-sources` and `prepare-registry-locks` prepare
-  reviewed installation inputs without loading serving composition. Serving specs
-  and pack presentation are loaded only when the installer prepares a serving host.
-- `python scripts/develop.py run -- dinkster-pack prepare-catalogs --defaults` - prepare installed
-  default-pack dependencies and persist their schemas before serving; run it
-  after installation and rerun it after checkout or dependency changes
-- `python scripts/develop.py run -- dinkster-serve` - native protocol server (binds a zero-node diagnostic
-  host, then announces installed catalogs with exact provenance without
-  starting pack workers; workers activate on demand. Each repeatable
-  `--pack path/to/dinkster-pack.toml` runs isolated
-  in its own process and attributes on `/api/nodes`; `--comfy-root <ComfyUI install>`
-  adds the translated core surface as the `comfy` pack on that install's
-  interpreter, and each `--legacy-pack <custom nodes dir>` loads unmodified
-  in the quarantine worker, attributed as `comfy.<pack>` with a shared
-  default legacy badge - a `dinkster-pack.toml` carrying just
-  `[pack.presentation]` in the pack directory overrides it):
-  `GET /api/nodes`, `GET /api/workers`, `POST /api/jobs`,
-  `GET/DELETE /api/jobs/{clientId}/{jobId}`,
-  `GET/DELETE /api/jobs/by-ref/{jobRef}`,
-  `GET /api/jobs/by-ref/{jobRef}/events?after=N` (cursor replay),
-  `GET /api/events` (additive WebSocket delivery), `GET /memory/status`
-
-  `--remote-workers remotes.toml` composes `dinkster_workers.service` daemons
-  on other machines into the same surface, executing their node types
-  remotely; see [docs/remote-workers.md](docs/remote-workers.md).
-
-  Execution results are cached in memory, shed by ComfyUI's available-RAM
-  rule. Pass `--execution-cache-mode layered` to add persistent disk caching
-  under `<library-root>/execution-cache`, so persistable idempotent nodes can
-  hit after a server restart; cache thresholds, budgets and paths are
-  documented in [docs/serve-cli.md](docs/serve-cli.md).
-
-  Memory budgets may be declared as repeatable command-line entries
-  (`--memory-budget ram=24G --memory-budget vram:cuda:0=20G`) or persisted
-  as defaults in `<library-root>/memory.toml`; see
-  [docs/serve-cli.md](docs/serve-cli.md) for the full `memory.toml` format
-  and a complete reference of every `dinkster-serve` argument. Runtime-editable
-  controls and their granular permission gate are documented in
-  [docs/settings-api.md](docs/settings-api.md). Native fp8 matrix
-  multiplication is an explicit `--fp8-matmul` opt-in (or persisted
-  `fp8-matmul` setting); unsupported workers refuse it before model load.
-
-  Mount catalogs support query-first keyset paging with
-  `GET /api/mounts/{mountId}/entries`. Its optional query parameters are
-  `q` (case-insensitive full virtual-path substring), `path` (folder path
-  below the mount root, default `""`), `recursive` (`true` by default,
-  or `false` for immediate children only), `kind` (a namespaced semantic
-  asset-kind filter), `cursor`, and `limit` (default 100, range 1-500).
-  Rows from semantic mounts carry the mount-wide `kind`; recognized image,
-  audio, and video rows on ordinary mounts carry their media kind. A cursor
-  is opaque and bound to the mount and all normalized filters. A first-page
-  immediate-child request such as
-  `GET /api/mounts/models/entries?path=checkpoints&recursive=false&limit=2`
-  returns the unpaged immediate folder names alongside the paged files:
-
-  ```json
-  {
-    "entries": [
-      {
-        "virtualPath": "mounts/models/checkpoints/model.safetensors",
-        "name": "model.safetensors",
-        "digest": "sha256:<digest>",
-        "size": 123,
-        "mediaType": "application/octet-stream"
-      }
-    ],
-    "folders": ["archive", "sdxl"],
-    "cursor": "<opaque>"
-  }
-  ```
-
-  Cursor pages omit `folders`. Invalid/traversing paths and malformed or
-  filter-mismatched cursors return 400; unknown mounts return 404.
-- `python scripts/develop.py run -- dinkster-isolated` - isolation demo: the image pack runs out-of-process
-  behind IsolatedWorker; the parent never imports it (schemas arrive over
-  the wire), image payloads cross via shared memory, and per-edge boundary
-  diagnostics print live (`DINKSTER_SLOW_TESTS=1 python scripts/develop.py run -- pytest` also covers
-  provisioning a real per-pack venv with uv)
-- `python scripts/develop.py run -- dinkster-port <legacy-pack> --name my-pack` - generate a doctor-clean
-  native pack skeleton from a ComfyUI pack (v1 `NODE_CLASS_MAPPINGS`, V3
-  `comfy_entrypoint`, or a mixed pack shipping both): real translated schemas
-  (source names kept as aliases), loud `execute()` stubs carrying the source
-  as reference, tests and README; the pack imports only in a disposable probe
-  subprocess under the ComfyUI install's interpreter (`--comfyui-root` or
-  `DINKSTER_COMFYUI_ROOT`). See docs/pack-authoring.md.
-
-# Fleet ingress
-
-`dinkster-station` can bind an optional stateless ingress port configured by
-`[ingress]` in `installs.toml`. It uses durable SQLite ownership to route job
-keys and job references, fans out honest fleet aggregates, and merges event
-WebSockets. Slice 2a intentionally executes on the configured primary only;
-multi-engine spreading remains gated on fleet homogeneity and shared-library
-proofs. See [supervisor operating notes](docs/supervisor-operations.md).
+See the [GNU General Public License, version 3](LICENSE) in this repository.

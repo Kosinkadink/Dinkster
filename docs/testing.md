@@ -36,6 +36,22 @@ makes, and these rules keep it that way as the codebase grows.
 - **Extension factories have explicit consumers.** The fast CI scanner checks
   extension contribution factories against the committed source baseline.
 
+## Replay ComfyUI node constants
+
+Run `python -B tools/replay_node_constants.py <ComfyUI checkout> <node test>`
+to compare explicit constants without importing the Dinkster test or writing
+golden files. Put the JSON annotation immediately before the assertion:
+
+```python
+# comfy-replay: {"class": "nodes.ExampleNode", "method": "execute", "inputs": {"value": 2}, "result": {"0": "value"}}
+assert result == {"value": 4}
+```
+
+Supply exact JSON inputs and a Python literal on the right of the assertion.
+`result` maps decimal source slots to output names. Omit it when the return
+value already matches the literal. The tool skips unannotated assertions
+and cannot supply pytest fixtures.
+
 ## Test deadlines
 
 `tests.async_scenarios.run_scenario(coroutine, timeout=120)` runs async test
@@ -285,7 +301,7 @@ are clearly labeled, and skip loudly rather than silently not existing:
 - **GPU/multi-GPU** (`test_device_map.py`, placement): device-conditional;
   the two-4090 box is the reference machine.
 - **Headless ANGLE mirror parity** (`test_image_mirror_angle.py`): workspace
-  synchronization installs ANGLE through the image pack dependency on supported
+  synchronization installs ANGLE through the Media pack dependency on supported
   platforms. A core-only checkout can use `uv sync --group angle`. Run the test to
   execute every declared GLSL image mirror against its CPU parity corpus.
   It skips when ANGLE or a float-renderable EGL/GLES 3 context is unavailable.

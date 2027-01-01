@@ -30,7 +30,7 @@ botocore 1.45.7. Run from the repository root.
    `--check-public` needs no credential. Run `python -m unittest
    scripts.staging.test_upload` to exercise the protocol with dummy inputs.
 4. `python -m scripts.staging.restore fresh --cold cache/transfer.json SHA256
-   --variant linux-cpu --python /absolute/path/to/new/venv/bin/python`
+   --variant linux-nvidia --python /absolute/path/to/new/venv/bin/python`
    uses a new cache and disposable Python 3.14 environment. This replaces
    its packages. Repeat with `--offline` instead of `--cold ...` to replay
    retained proofs and verified wheels. Use only the checked `frontend.json`

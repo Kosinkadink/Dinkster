@@ -8,11 +8,11 @@ Dinkster hosts, without a dependency on the scheduler.
 From the repository root:
 
 ```sh
-python scripts/develop.py setup --yes
+python scripts/develop.py setup --variant linux-nvidia --yes
 python scripts/develop.py run -- python -m pytest -q -n0 tests/test_doctor.py
 ```
 
-See [contributor setup](../../README.md) and [testing](../../docs/testing.md).
+See [contributor setup](../../docs/install.md#develop-from-source) and [testing](../../docs/testing.md).
 
 ## Reference
 

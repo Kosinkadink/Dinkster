@@ -68,6 +68,8 @@ def main(argv: list[str] | None = None) -> int:
         "serve",
         "stop",
         "update",
+        "history",
+        "restore",
         "restore-previous",
         "rollback",
         "run",

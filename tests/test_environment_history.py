@@ -2202,7 +2202,8 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
                                 "cancel": "preparation/cancel",
                             }.get(action, action)
                             if action == "prepare":
-                                body["packs"] = [{"pack": "healthy", "version": "1.0.0"}]
+                                version = None if pack_route == "project" else "1.0.0"
+                                body["packs"] = [{"pack": "healthy", "version": version}]
                             response = await client.post(
                                 "/api/packs/install/" + endpoint,
                                 headers={"Authorization": f"Bearer {owner}"},
@@ -2259,6 +2260,8 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
                             job = await settled(job)
                             preparation = job["preparation"]
                             proposal = cast("dict[str, object]", job["result"])
+                            assert "healthy@1.0.0" in str(proposal["review"])
+                            assert "@compatible" not in str(proposal["review"])
                             destination: Path | None = None
                             if pack_route == "project-fork":
                                 plan = cast("dict[str, object]", proposal["plan"])

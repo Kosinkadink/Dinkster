@@ -1405,7 +1405,10 @@ def install_generation(args: argparse.Namespace, result: dict[str, object]) -> i
                             else acquire_pack_locks(catalog, variant, store)
                         )
                     stage_pack_sources(
-                        scratch, catalog_lock=catalog_lock, artifacts=source_artifacts
+                        scratch,
+                        catalog_lock=catalog_lock,
+                        artifacts=source_artifacts,
+                        require_defaults=getattr(args, "require_defaults", False),
                     )
             revalidate()
             target = next_generation(root)
@@ -2691,13 +2694,25 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     selection.add_argument("--yes", action="store_true")
     selection.add_argument("--plan", action="store_true")
     history_command = commands.add_parser("history", help="list durable software history")
+    if operation == "history":
+        history_command.prog = "dinkster history"
     history_actions = history_command.add_subparsers(dest="history_action")
-    history_show = history_actions.add_parser("show", help="show a snapshot and its diff")
+    history_list = history_actions.add_parser(
+        "list", help="list recorded software snapshots", allow_abbrev=False
+    )
+    history_show = history_actions.add_parser(
+        "show", help="show a snapshot and its diff", allow_abbrev=False
+    )
     history_show.add_argument("entry", type=int)
     history_command.add_argument("--json", action="store_true", help="emit one result object")
-    history_show.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    for action in (history_list, history_show):
+        action.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        if operation == "history":
+            action.add_argument(
+                "--root", type=Path, default=argparse.SUPPRESS, help="managed environment root"
+            )
     packs_plan = commands.add_parser("packs-plan", help="retain exact additive software inputs")
-    packs_plan.add_argument("packs", nargs="+", metavar="PACK@VERSION")
+    packs_plan.add_argument("packs", nargs="+", metavar="PACK@VERSION|PACK@compatible")
     packs_plan.add_argument("--output", type=Path, required=True)
     packs_plan.add_argument("--project", help="authoritative library project ID")
     packs_plan.add_argument("--revision", type=int, help="observed library project revision")

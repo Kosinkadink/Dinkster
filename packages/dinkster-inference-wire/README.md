@@ -8,11 +8,11 @@ packs. Model loading, sampling and execution live in `dinkster_inference`.
 This is a workspace library, not a standalone service. From the repository root:
 
 ```sh
-python scripts/develop.py setup --yes
+python scripts/develop.py setup --variant linux-nvidia --yes
 python scripts/develop.py run -- python -m pytest -q -n0 tests/test_geometry_wire.py tests/first_party_runtime/test_sampling_wire_torch.py tests/test_vision_output_codec.py tests/test_api_v1.py
 ```
 
-See [contributor setup](../../README.md) and [testing](../../docs/testing.md).
+See [contributor setup](../../docs/install.md#develop-from-source) and [testing](../../docs/testing.md).
 
 ## Reference
 

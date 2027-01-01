@@ -8,12 +8,12 @@ child-process pipe, with synchronous and asynchronous engine clients.
 From the repository root, use the contributor runtime:
 
 ```sh
-python scripts/develop.py setup --yes
+python scripts/develop.py setup --variant linux-nvidia --yes
 python scripts/develop.py run -- python -m dinkster_library --describe
 python scripts/develop.py run -- python -m pytest -q -n0 tests/test_library_helper.py tests/test_library_migration.py
 ```
 
-See [contributor setup](../../README.md) for prerequisites and
+See [contributor setup](../../docs/install.md#develop-from-source) for prerequisites and
 [testing](../../docs/testing.md) for validation commands.
 
 ## Reference

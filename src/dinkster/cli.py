@@ -43,6 +43,8 @@ _COMMANDS: dict[str, _Command] = {
     "run": _Command("dinkster.launch", True, "run a command in the active snapshot"),
     "stop": _Command("dinkster.launch", True, "stop Dinkster and the engines it started"),
     "update": _Command("dinkster.launch", True, "plan and apply a snapshot update"),
+    "history": _Command("dinkster.launch", True, "list software history or show one entry"),
+    "restore": _Command("dinkster.launch", True, "restore a software snapshot by history ID"),
     "restore-previous": _Command("dinkster.launch", True, "restore the previous software snapshot"),
     "rollback": _Command("dinkster.launch", True, "alias for restore-previous"),
     "setup": _Command(

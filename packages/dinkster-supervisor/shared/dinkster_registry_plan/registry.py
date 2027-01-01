@@ -995,14 +995,16 @@ def registry_source_lock(selected: LockedPack, archive: Path, *, engine_version:
         ) from exc
 
 
-def default_pack_minimums() -> dict[str, str]:
-    """Read default ids and minimum versions, never installation byte identities."""
+def default_pack_selection(declaration: str | None = None) -> tuple[dict[str, str], list[str]]:
+    """Read the target engine's default minimums and required subset together."""
     try:
         document = tomllib.loads(
-            importlib.resources.files("dinkster").joinpath("default-packs.toml").read_text()
+            declaration
+            if declaration is not None
+            else importlib.resources.files("dinkster").joinpath("default-packs.toml").read_text()
         )
         packs = document.get("packs")
-        if set(document) != {"packs"} or not isinstance(packs, dict) or not packs:
+        if set(document) != {"packs", "required"} or not isinstance(packs, dict) or not packs:
             raise ValueError("expected a nonempty packs table")
         minimums: dict[str, str] = {}
         for name, minimum in cast("dict[str, object]", packs).items():
@@ -1011,9 +1013,24 @@ def default_pack_minimums() -> dict[str, str]:
             if not isinstance(minimum, str) or validate_version(minimum):
                 raise ValueError(f"invalid minimum version for {name}")
             minimums[name] = minimum
-        return minimums
+        required = document["required"]
+        if (
+            not isinstance(required, list)
+            or not required
+            or any(
+                not isinstance(name, str) or name not in minimums
+                for name in cast("list[object]", required)
+            )
+            or len(set(cast("list[str]", required))) != len(cast("list[object]", required))
+        ):
+            raise ValueError("required packs must be distinct members of the default selection")
+        return minimums, cast("list[str]", required)
     except (OSError, ValueError) as exc:
         raise InstallError(f"default pack declaration refused: {exc}") from exc
+
+
+def default_pack_minimums() -> dict[str, str]:
+    return default_pack_selection()[0]
 
 
 def prepare_registry_sources(
@@ -1353,7 +1370,7 @@ def plan_registry_changes(
 ) -> tuple[Lockfile, tuple[PackLock, ...]]:
     """Inspect published replacements, retaining every unselected source verbatim."""
     if selections and updates is not None:
-        raise InstallError("exact selections and compatible updates are mutually exclusive")
+        raise InstallError("pack selections and updates are mutually exclusive")
     current = {entry.pack: entry for entry in installed.packs}
     requested: dict[str, str | None] = {}
     if updates is not None:
@@ -1372,15 +1389,19 @@ def plan_registry_changes(
             requested[name] = None
     else:
         for raw in selections:
-            parsed = parse_registry_spec(raw)
-            if parsed is None or raw != f"{parsed[0]}@{parsed[1]}":
-                raise InstallError("installation requires canonical PACK@VERSION selections")
+            parsed = parse_install_selection(raw)
+            if parsed is None:
+                raise InstallError(
+                    "installation requires canonical PACK@VERSION or PACK@compatible"
+                )
             name, version = parsed
+            if version is None and name in current:
+                raise InstallError(f"{name}: already installed; review a replacement explicitly")
             if name in requested:
                 raise InstallError(f"{name}: selections require a distinct pack")
             requested[name] = version
         if not requested:
-            raise InstallError("installation requires at least one exact selection")
+            raise InstallError("installation requires at least one selection")
     replacements: list[LockedPack] = []
     failures: list[str] = []
     for name, version in requested.items():
@@ -1398,11 +1419,10 @@ def plan_registry_changes(
             if selected is not None and registry.endpoint != selected.endpoint:
                 raise InstallError("selection cannot change the installed registry")
             if version is None:
-                assert previous is not None
                 entry = resolve_compatible_release(
                     registry,
                     name,
-                    previous.version,
+                    previous.version if previous is not None else "0.dev0",
                     engine_version,
                     engine_packages=engine_packages,
                     markers=markers,
@@ -1665,6 +1685,16 @@ def browse_templates(
     )
 
 
+def parse_install_selection(raw: str) -> tuple[str, str | None] | None:
+    """Only the reviewed registry planner accepts an unpinned addition."""
+    name, _, version = raw.rpartition("@")
+    if validate_name(name) is not None or canonical_name(name) != name:
+        return None
+    if version == "compatible":
+        return name, None
+    return parse_registry_spec(raw)
+
+
 def parse_registry_spec(raw: str) -> tuple[str, str] | None:
     """``pack@version`` when ``raw`` reads as one, else None (the caller
     falls through to path handling). Both halves must parse - a valid
@@ -1698,7 +1728,9 @@ __all__ = [
     "browse_packs",
     "browse_templates",
     "default_pack_minimums",
+    "default_pack_selection",
     "load_registries",
+    "parse_install_selection",
     "parse_registry_spec",
     "plan_registry_changes",
     "plan_registry_sources",

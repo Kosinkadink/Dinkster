@@ -9,14 +9,17 @@ the station manages multiple configured installations.
 From the repository root, use the contributor runtime:
 
 ```sh
-python scripts/develop.py setup --yes
+python scripts/develop.py setup --variant linux-nvidia --yes
 python scripts/develop.py run -- dinkster-supervisor --help
 python scripts/develop.py run -- dinkster-env --help
 python scripts/develop.py run -- python -m pytest -q -n0 tests/test_supervisor.py tests/test_station.py tests/test_fleet_ingress.py
 ```
 
-See [contributor setup](../../README.md) for prerequisites and
-[testing](../../docs/testing.md) for validation commands.
+See [contributor setup](../../docs/install.md#develop-from-source) for prerequisites and
+[testing](../../docs/testing.md) for validation commands. To manage an installed
+engine, use the [public CLI](../../docs/install.md#install-from-pip). Upgrade
+the [whole launcher](../../docs/install.md#upgrade-the-pip-launcher) to keep
+the supervisor version paired with it.
 
 ## Reference
 

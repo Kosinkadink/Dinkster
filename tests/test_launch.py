@@ -584,6 +584,10 @@ def test_managed_source_registry_plan_uses_target_distribution_versions(tmp_path
         "home",
         "home-cancel",
         "home-changed-lock",
+        "required-missing",
+        "required-publisher",
+        "home-required-missing",
+        "home-required-publisher",
         "offline",
         "offline-archive",
         "offline-missing",
@@ -637,7 +641,17 @@ def test_setup_yes_builds_the_approved_registry_sources_with_the_supervisor(
     def wheel(*args, **kwargs):
         if kwargs.get("engine"):
             kwargs["pack_tools"] = True
-        return original_wheel(*args, **kwargs)
+        path = original_wheel(*args, **kwargs)
+        if kwargs.get("engine"):
+            import zipfile
+
+            required = "missing-nodes" if mode.endswith("required-missing") else "demo-nodes"
+            declaration = f'required = ["{required}"]\n[packs]\ndemo-nodes = "1.2.3"\n' + (
+                'missing-nodes = "1.0.0"\n' if required == "missing-nodes" else ""
+            )
+            with zipfile.ZipFile(path, "a") as archive:
+                archive.writestr("dinkster/default-packs.toml", declaration)
+        return path
 
     monkeypatch.setattr(publisher, "standalone_tree", standalone)
     monkeypatch.setattr(publisher, "canonical_json", canonical_json)
@@ -664,13 +678,16 @@ def test_setup_yes_builds_the_approved_registry_sources_with_the_supervisor(
     source = wheel_pack(tmp_path / "pack")
     (source / "locales/en.json").write_text("{}\n")
     manifest = source / "dinkster-pack.toml"
+    publisher_name = "demo" if mode.endswith("required-publisher") else "dinkster"
     manifest.write_text(
-        manifest.read_text().replace('requires = ["demo-core>=2"]', "requires = []")
+        manifest.read_text()
+        .replace('requires = ["demo-core>=2"]', "requires = []")
+        .replace('publisher = "demo"', f'publisher = "{publisher_name}"')
     )
     build_pack_archive(source, tmp_path / "pack-wheels")
     pack = tmp_path / "pack-wheels/demo_nodes-1.2.3-py3-none-any.whl"
     payload = pack.read_bytes()
-    entry = LockedPack("demo-nodes", "1.2.3", artifact_digest(payload), "demo", ())
+    entry = LockedPack("demo-nodes", "1.2.3", artifact_digest(payload), publisher_name, ())
     row = _static_release(entry, payload)
     row["engine"] = ">=0.0.2"
     dependency = publisher.wheel(tmp_path / "pack-wheels", "demo_dependency", "2.0", 19)
@@ -973,6 +990,13 @@ environment.preparation_progress = progress
                                 cancelled = True
                         await asyncio.sleep(0.05)
                         job = await (await client.get("/supervisor/setup/" + job["id"])).json()
+                    if "required-" in mode:
+                        assert job["state"] == "failed", job
+                        assert "Standard setup requires compatible quickstart packs" in str(job)
+                        assert not (root / "current").exists()
+                        assert not (root / "environment.json").exists()
+                        await home.shutdown()
+                        return plan
                     assert job["state"] == ("cancelled" if cancelled else "completed"), job
                     if mode == "home-cancel":
                         assert cancelled
@@ -982,12 +1006,24 @@ environment.preparation_progress = progress
                     return plan
 
             approved = run_scenario(scenario())
-            if mode in {"home-cancel", "home-changed-lock"}:
+            if mode in {"home-cancel", "home-changed-lock"} or "required-" in mode:
                 return
             code = 0
         else:
             code = cli_main(arguments)
         captured = capfd.readouterr()
+        if mode.startswith("required-"):
+            assert code == 1, captured.out + captured.err
+            refused = json.loads(captured.out)
+            assert refused["status"] == "error"
+            assert "Standard setup requires compatible quickstart packs" in refused["error"]
+            assert ("missing-nodes" if mode.endswith("missing") else "demo-nodes") in refused[
+                "error"
+            ]
+            assert not (root / "current").exists()
+            assert not (root / "environment.json").exists()
+            assert not list((root / "journal").glob("*.json"))
+            return
         assert code == 0, captured.out + captured.err
         assert (root / "current").read_text().strip() == "1"
         selected = json.loads((root / "builds/1/dinkster.lock").read_text())

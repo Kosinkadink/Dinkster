@@ -536,8 +536,12 @@ def test_unsealed_generation_catalog_preparation(
         prepare_pack_catalogs(generation, ("healthy",) if hosted else ())
 
     if problem in {"missing", "tampered", "sealed", "legacy-sealed", "import"}:
-        with pytest.raises(EnvironmentError, match="pack catalog preparation failed"):
+        with pytest.raises(EnvironmentError, match="pack catalog preparation failed") as error:
             invoke()
+        if problem == "import":
+            summary, _, details = str(error.value).partition("Review companion pack updates")
+            assert "healthy" in summary and "catalog import refused" in summary
+            assert "entry.unresolvable" in details
         assert not catalog_path(manifest).exists()
     else:
         with monkeypatch.context() as host:
@@ -2256,6 +2260,26 @@ def test_resolve_release_is_exact_or_refusal(tmp_path: Path) -> None:
         server.shutdown()
 
 
+def test_default_selection_requires_providers_regardless_of_pack_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib.resources
+
+    from dinkster import registries
+
+    defaults = tmp_path / "default-packs.toml"
+    monkeypatch.setattr(importlib.resources, "files", lambda package: tmp_path)
+    minimal = 'required = ["loader"]\n[packs]\nloader = "1.0.0"\n'
+    defaults.write_text(minimal)
+    assert registries.default_pack_selection() == ({"loader": "1.0.0"}, ["loader"])
+    expanded = minimal + 'extra = "2.0.0"\n'
+    defaults.write_text(expanded)
+    assert registries.default_pack_minimums() == {"loader": "1.0.0", "extra": "2.0.0"}
+    defaults.write_text(expanded.replace("loader =", "substitute ="))
+    with pytest.raises(InstallError, match="required packs"):
+        registries.default_pack_selection()
+
+
 @pytest.mark.parametrize(
     ("inference", "numpy", "platform", "expected"),
     [
@@ -2410,6 +2434,27 @@ def test_registry_update_distinguishes_incompatible_and_unavailable_locks(
     try:
         registry = NamedRegistry(name="", endpoint=f"http://127.0.0.1:{server.server_port}")
         installed = Lockfile.of((replace(entries[0], source="registry:" + registry.endpoint),))
+        if condition == "inference":
+
+            def prepare(existing: Lockfile, selection: str) -> Lockfile:
+                return plan_registry_changes(
+                    RegistryConfig(),
+                    existing,
+                    selections=(selection,),
+                    engine_version="0.5",
+                    variant="fixture-cpu",
+                    base_id=base,
+                    selected=registry,
+                    engine_packages={"dinkster-api": "0.5", "dinkster-inference": "0.1"},
+                    markers={"python_full_version": "3.12.1"},
+                    index=StaticPackIndex(),
+                )[0]
+
+            assert prepare(Lockfile(), "demo@compatible") == installed
+            with pytest.raises(InstallError, match="already installed"):
+                prepare(installed, "demo@compatible")
+            with pytest.raises(InstallError, match="dinkster-inference"):
+                prepare(Lockfile(), "demo@2.0")
         errors: list[str] = []
         sources, locks = plan_registry_changes(
             RegistryConfig(),

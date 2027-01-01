@@ -581,7 +581,7 @@ def plan_pack_install(
         and updates is None
         and (not selections or len(selections) > 64)
     ):
-        raise EnvironmentError("pack installation requires 1 to 64 exact selections")
+        raise EnvironmentError("pack installation requires 1 to 64 selections")
     source, generation, store = current_software(
         root, allow_metadata_drift=True, allow_runtime_drift=diagnostic_python is not None
     )
@@ -888,7 +888,11 @@ print(Lockfile.of(entries).record_json())
         "status": "planned",
         "plan": cast("list[str]", metadata["plan"])
         if security_pack is not None or security_all
-        else [f"select {selection}" for selection in selections]
+        else (
+            cast("list[str]", metadata["plan"])
+            if any(s.endswith("@compatible") for s in selections)
+            else [f"select {selection}" for selection in selections]
+        )
         + ["retain engine, base, unselected pack locks and placement; preserve project data"]
         + (
             [

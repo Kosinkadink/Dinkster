@@ -5223,17 +5223,23 @@ def test_confirmed_offline_setup_update_rollback_and_busy_refusal(
         assert (root / "current").read_text() == "1\n"
         (root / "queue.json").write_text('{"running": [], "queued": []}')
         before_registry = {path: path.read_bytes() for path in (root / "journal").glob("*.json")}
-        monkeypatch.setenv("DINKSTER_FIXTURE_REGISTRY_PROBLEM", "refuse")
-        code, refused = _run(root, "update", "--yes")
+        for problem, expected in (
+            ("refuse", "fixture-pack@1.0 declares >=9"),
+            ("version", "inconsistent source inputs"),
+            ("path", "invalid lock paths"),
+            ("required-provider", "required-provider: not selected"),
+        ):
+            monkeypatch.setenv("DINKSTER_FIXTURE_REGISTRY_PROBLEM", problem)
+            code, refused = _run(root, "update", "--yes")
+            assert code == 1 and expected in refused["error"], refused
+            assert (root / "current").read_text() == "1\n"
+            assert (root / "environment.json").read_bytes() == initial_settings
+            assert {
+                path: path.read_bytes() for path in (root / "journal").glob("*.json")
+            } == before_registry
+            assert not (root / "builds/2").exists()
+            assert not list(store.glob(".registry-*"))
         monkeypatch.delenv("DINKSTER_FIXTURE_REGISTRY_PROBLEM")
-        assert code == 1 and "fixture-pack@1.0 declares >=9" in refused["error"]
-        assert (root / "current").read_text() == "1\n"
-        assert (root / "environment.json").read_bytes() == initial_settings
-        assert {
-            path: path.read_bytes() for path in (root / "journal").glob("*.json")
-        } == before_registry
-        assert not (root / "builds/2").exists()
-        assert not list(store.glob(".registry-*"))
         script = """
 import os
 import sys
