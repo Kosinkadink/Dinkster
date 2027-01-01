@@ -996,12 +996,12 @@ def registry_source_lock(selected: LockedPack, archive: Path, *, engine_version:
         ) from exc
 
 
-def default_pack_minimums() -> dict[str, str]:
-    """Read default ids and minimum versions, never installation byte identities."""
+def default_pack_selection() -> tuple[dict[str, str], list[str]]:
+    """Read the target engine's default minimums and required subset together."""
     try:
         document = tomllib.loads(read_text(DEFAULT_PACKS_PATH, encoding="utf-8"))
         packs = document.get("packs")
-        if set(document) != {"packs"} or not isinstance(packs, dict) or not packs:
+        if set(document) != {"packs", "required"} or not isinstance(packs, dict) or not packs:
             raise ValueError("expected a nonempty packs table")
         minimums: dict[str, str] = {}
         for name, minimum in packs.items():
@@ -1010,9 +1010,21 @@ def default_pack_minimums() -> dict[str, str]:
             if not isinstance(minimum, str) or validate_version(minimum):
                 raise ValueError(f"invalid minimum version for {name}")
             minimums[name] = minimum
-        return minimums
+        required = document["required"]
+        if (
+            not isinstance(required, list)
+            or not required
+            or any(not isinstance(name, str) or name not in minimums for name in required)
+            or len(set(required)) != len(required)
+        ):
+            raise ValueError("required packs must be distinct members of the default selection")
+        return minimums, required
     except (OSError, ValueError) as exc:
         raise InstallError(f"default pack declaration refused: {exc}") from exc
+
+
+def default_pack_minimums() -> dict[str, str]:
+    return default_pack_selection()[0]
 
 
 def prepare_registry_sources(
@@ -1708,6 +1720,7 @@ __all__ = [
     "browse_packs",
     "browse_templates",
     "default_pack_minimums",
+    "default_pack_selection",
     "load_registries",
     "parse_registry_spec",
     "prepare_registry_sources",

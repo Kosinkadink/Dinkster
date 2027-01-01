@@ -877,27 +877,28 @@ def prepare_registry_inputs(
             raise EnvironmentError(
                 "target registry preparation returned inconsistent source inputs"
             )
-        required = {
-            "dinkster-models",
-            "dinkster-conditioning",
-            "dinkster-latent",
-            "dinkster-sampling",
-            "dinkster-image",
-        }
+        selected_sources = read_document(catalog)
+        admitted = cast("list[dict[str, str]]", selected_sources["packs"])
+        required = sources.get("requiredPacks", [])
+        if not isinstance(required, list) or not all(
+            isinstance(name, str) for name in cast("list[object]", required)
+        ):
+            raise EnvironmentError("target registry preparation returned invalid required packs")
         unavailable = cast("dict[str, str]", unavailable)
-        missing = required.intersection(unavailable)
+        missing = set(cast("list[str]", required)) - {
+            row["pack"] for row in admitted if row["publisher"] == "dinkster"
+        }
         if missing:
             details = "; ".join(
-                f"{name}: {unavailable[name].removeprefix(name + ': ')}" for name in sorted(missing)
+                f"{name}: {unavailable.get(name, 'not selected').removeprefix(name + ': ')}"
+                for name in sorted(missing)
             )
             raise EnvironmentError(
                 f"Standard setup requires compatible quickstart packs: {details}. "
                 "Check the registry connection and retry setup."
             )
-        selected_sources = read_document(catalog)
         validate_installed_sampling(scratch / "engine", selected_sources)
         if reviewed is not None:
-            admitted = cast("list[dict[str, str]]", selected_sources["packs"])
             # Claims are derived from the digest-checked wheel during admission.
             if [dict(row, claims=[]) for row in admitted] != [
                 dict(row, claims=[]) for row in reviewed
