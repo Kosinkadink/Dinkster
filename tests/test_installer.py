@@ -2413,6 +2413,27 @@ def test_registry_update_distinguishes_incompatible_and_unavailable_locks(
     try:
         registry = NamedRegistry(name="", endpoint=f"http://127.0.0.1:{server.server_port}")
         installed = Lockfile.of((replace(entries[0], source="registry:" + registry.endpoint),))
+        if condition == "inference":
+
+            def prepare(existing: Lockfile, selection: str) -> Lockfile:
+                return plan_registry_changes(
+                    RegistryConfig(),
+                    existing,
+                    selections=(selection,),
+                    engine_version="0.5",
+                    variant="fixture-cpu",
+                    base_id=base,
+                    selected=registry,
+                    engine_packages={"dinkster-api": "0.5", "dinkster-inference": "0.1"},
+                    markers={"python_full_version": "3.12.1"},
+                    index=StaticPackIndex(),
+                )[0]
+
+            assert prepare(Lockfile(), "demo@compatible") == installed
+            with pytest.raises(InstallError, match="already installed"):
+                prepare(installed, "demo@compatible")
+            with pytest.raises(InstallError, match="dinkster-inference"):
+                prepare(Lockfile(), "demo@2.0")
         errors: list[str] = []
         sources, locks = plan_registry_changes(
             RegistryConfig(),
