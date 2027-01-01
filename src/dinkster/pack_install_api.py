@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import argparse
+import asyncio
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from aiohttp import web
+from dinkster_registry import InstallError
+from dinkster_registry_plan.command import registry_config
 from dinkster_server import PathRedactor, principal_for
+from dinkster_server.routes.packs import PROVIDERS_KEY, provider_routes
 from dinkster_shared_routes.pack_jobs import (
     INSTALL_KEY,
     PACK_REVOKE_KEY,
@@ -31,7 +36,8 @@ from dinkster_store.machine_authority import (
     require_software_authority,
 )
 
-from .registries import parse_install_selection
+from . import __version__
+from .registries import node_providers, parse_install_selection, select_registry
 
 
 def add_pack_install_routes(
@@ -39,6 +45,7 @@ def add_pack_install_routes(
     *,
     redactor: PathRedactor,
     manager_path: Path | None,
+    root: Path | None = None,
 ) -> None:
     install_machine_receiver(app, os.environ.get(SUPERVISOR_KEY_ENV))
     registered: set[tuple[str, str]] = set()
@@ -46,6 +53,29 @@ def add_pack_install_routes(
     async def authority_guard(request: web.Request, decode: Handler) -> web.StreamResponse:
         require_software_authority(request)
         return await decode(request)
+
+    def discover(node: str) -> list[dict[str, str]]:
+        config = registry_config(
+            argparse.Namespace(root=root, registries=os.environ.get("DINKSTER_REGISTRIES"))
+        )
+        selector = os.environ.get("DINKSTER_REGISTRY") or (
+            "" if config.registries else "https://registry.dinkster.org"
+        )
+        return node_providers(select_registry(config, selector), node, __version__)
+
+    async def providers(node: str) -> web.Response:
+        try:
+            rows = await asyncio.to_thread(discover, node)
+        except (InstallError, OSError, ValueError) as exc:
+            raise EndpointError(
+                503, "registry-unavailable", "Cannot verify providers with the configured registry."
+            ) from exc
+        return web.json_response(
+            {"nodeType": node, "providers": rows}, headers={"Cache-Control": "no-store"}
+        )
+
+    app[PROVIDERS_KEY] = providers
+    install_routes(app, provider_routes, guard=authority_guard)
 
     async def call(body: PackJobRequest | PackRevocation) -> web.Response:
         status, result = await call_pack_manager(manager_path, body)

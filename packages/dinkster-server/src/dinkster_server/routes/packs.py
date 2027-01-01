@@ -16,6 +16,7 @@ from dinkster_store.http_endpoints import EndpointError, JsonBody, Routes
 from ..app import PACK_SETTINGS_KEY, STATE_KEY, PackInfo
 
 routes = Routes("packs", error_headers={"Cache-Control": "no-store"})
+provider_routes = Routes("packs", error_headers={"Cache-Control": "no-store"})
 activation_routes = Routes("packs", error_headers={"Cache-Control": "no-store"})
 reload_routes = Routes("packs", error_headers={"Cache-Control": "no-store"})
 
@@ -23,6 +24,38 @@ reload_routes = Routes("packs", error_headers={"Cache-Control": "no-store"})
 @dataclass(frozen=True)
 class PackParams:
     pack_id: str
+
+
+@dataclass(frozen=True)
+class ProviderBody:
+    node_type: str
+
+    def __post_init__(self) -> None:
+        if (
+            not self.node_type.strip()
+            or len(self.node_type) > 512
+            or self.node_type in {".", ".."}
+            or not self.node_type.isprintable()
+            or "/" in self.node_type
+            or "\\" in self.node_type
+        ):
+            raise ValueError("Supply one node type")
+
+
+PROVIDERS_KEY: web.AppKey[Callable[[str], Awaitable[web.Response]]] = web.AppKey("pack_providers")
+
+
+@provider_routes.post(
+    "/api/packs/install/providers",
+    audience={"frontend"},
+    capability="settings:write",
+    operator=True,
+    person_only=True,
+    body=ProviderBody,
+    strict=True,
+)
+async def providers(request: web.Request, *, body: ProviderBody) -> web.Response:
+    return await request.app[PROVIDERS_KEY](body.node_type)
 
 
 @dataclass(frozen=True)
