@@ -1084,8 +1084,13 @@
   the author's installation. Different stamps can coexist in one project.
   When a node moves between packs, project needs follow the live provider of
   its ID. Provisioning checks trusted target claims and then the actual catalog.
-  Missing workflow packs have `version: null`. Check the named node in a trusted
-  pack before installing. The live plan checks node ownership, availability,
+  Missing workflow packs have `version: null`. A saved pack name may be obsolete.
+  A local operator can explicitly POST `{"nodeType":"models.load"}` to
+  `/api/packs/install/providers` on a managed installation. Only the node ID and
+  engine version go to the configured registry for discovery. The response lists
+  `providers` by pack name with exact `pack` and `version` strings. No result
+  is selected or installed. Choose a release to prepare for review, then recheck
+  the live node after activation. The live plan checks node ownership, availability,
   static input and output names and published combo choices. An older provider can work;
   a newer one can lack a required sampler. Review unavailable choices in the
   editor. Planning never substitutes a value. Graph compilation and live dynamic

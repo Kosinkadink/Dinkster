@@ -1551,6 +1551,35 @@ def _page_cursor(
     return cursor
 
 
+def node_providers(registry: NamedRegistry, node: str, engine_version: str) -> list[dict[str, str]]:
+    """Discover advertised releases without selecting or acquiring any of them."""
+    query = urllib.parse.urlencode({"dinksterVersion": engine_version})
+    document = _index_get(
+        registry,
+        f"/v1/nodes/{urllib.parse.quote(node, safe='')}/providers?{query}",
+        action="looking up node providers",
+        subject="node providers",
+    )
+    rows = document.get("providers")
+    if document.get("nodeType") != node or not isinstance(rows, list):
+        raise InstallError("registry returned an invalid node provider response")
+    candidates: dict[str, str] = {}
+    for raw in cast("list[object]", rows):
+        if not isinstance(raw, dict):
+            raise InstallError("invalid node provider")
+        row = cast("dict[str, object]", raw)
+        pack, version = row.get("packName"), row.get("version")
+        if (
+            not isinstance(pack, str)
+            or not isinstance(version, str)
+            or parse_registry_spec(f"{pack}@{version}") != (pack, version)
+            or pack in candidates
+        ):
+            raise InstallError("invalid or duplicate node provider")
+        candidates[pack] = version
+    return [{"pack": pack, "version": candidates[pack]} for pack in sorted(candidates)]
+
+
 def browse_packs(
     registry: NamedRegistry,
     *,
@@ -1730,6 +1759,7 @@ __all__ = [
     "default_pack_minimums",
     "default_pack_selection",
     "load_registries",
+    "node_providers",
     "parse_install_selection",
     "parse_registry_spec",
     "plan_registry_changes",

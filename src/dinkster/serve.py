@@ -3086,6 +3086,7 @@ def _serve(
                 app,
                 redactor=redactor,
                 manager_path=Path(pack_manager_path) if pack_manager_path else None,
+                root=args.generation.parent.parent,
             )
         watcher: PackWatcher | None = None
         if args.watch_packs:
