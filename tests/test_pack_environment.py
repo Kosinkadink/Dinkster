@@ -984,6 +984,21 @@ def test_helper_and_consumer_locks_layer_on_later_compatible_engine(
     assert {path.name: path.read_bytes() for path in wheels.iterdir()} == artifacts
 
 
+def test_locked_inference_wheel_cannot_supply_a_missing_engine_runtime(tmp_path: Path) -> None:
+    wheel = _wheel(tmp_path, "dinkster-inference", "0.1.22", "dinkster_inference", "")
+    lock = PackLock(
+        "example",
+        "linux-cpu",
+        ">=3.12",
+        ("dinkster-inference>=0.1.22",),
+        (),
+        (LockedDistribution("dinkster-inference", "0.1.22", (wheel,)),),
+    )
+    facts = GenerationPackages({}, "3.12.0", frozenset({Tag("py3", "none", "any")}), {})
+    plan = plan_pack(lock, facts, variant="linux-cpu", own_environment_size=100)
+    assert any("dinkster-inference==absent" in conflict for conflict in plan.conflicts)
+
+
 def test_transitive_api_constraints_and_legacy_exact_locks_remain_binding(tmp_path: Path) -> None:
     api = _wheel(tmp_path, "dinkster-api", "0.0.3.dev235", "dinkster_api", "value = 235\n")
     _wheel(

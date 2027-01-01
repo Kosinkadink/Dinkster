@@ -30,7 +30,7 @@
   no paint through an optional ASSET with no selected file; text multiline
   metadata does not apply to an ASSET picker. Other requiredness, name, order
   and visibility checks remain exact. Core pack ownership recognizes
-  ImageCompare and GLSLShader in the image pack and rejects other packs
+  ImageCompare and GLSLShader in the Media pack and rejects other packs
   claiming those class ids.
 - The native pack declares bound-file checkpoint, diffusion-model, text
   encoder, vision-encoder, ControlNet, style-model and GLIGEN loader schemas.
@@ -106,13 +106,13 @@
 - Native EmptyMochiLatentVideo creates video latents with the core interface.
   Empty image and Mochi latents honor CPU-only process policy without requiring
   attention discovery or command-line initialization first.
-- The independent `dinkster-text` pack exposes sixteen text nodes under
+- The Utilities pack (`dinkster-utilities`) exposes sixteen text nodes under
   `dinkster.text` IDs. Schema replacement rules preserve old flat graph names;
   dynamic String Format inputs require the frontend replacement planner.
   Save Text preserves its core text, filename prefix, and format inputs while
   writing UTF-8 output through the configured mounted output target. Filename
   variables use 1-by-1 dimensions and local time; unknown variables stay literal.
-- The independent `dinkster-upscale` pack loads single-image upscale checkpoints
+- The Media pack (`dinkster-media`) loads single-image upscale checkpoints
   and applies them with tiled execution under `dinkster.upscale` IDs. The pack
   owns the resident UPSCALE_MODEL value; old flat graph names migrate through
   schema replacement rules.
