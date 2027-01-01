@@ -463,7 +463,11 @@ def test_public_plan_is_read_only_project_filtered_and_verified(
             shared = json.loads(json.dumps(workflow()))
             saved = shared["environment"]["packs"]["tools-b"]
             saved.update(version="0.0.1", source="https://untrusted.invalid")
-            shared["environment"]["nodes"]["b.save"] = {"pack": "retired"}
+            shared["environment"]["nodes"] = {
+                "a.load": {"pack": "models"},
+                "b.save": {"pack": "models"},
+            }
+            shared["environment"]["packs"] = {"models": saved}
             response = await client.post(
                 "/api/workflows/plan", json={**body, "workflows": [shared]}
             )
@@ -903,17 +907,41 @@ def test_managed_project_keeps_older_provider_and_checks_actual_catalog(tmp_path
     archive = tmp_path / "source.zip"
     digest = build_artifact(Path(__file__).parent / "fixtures/pack-testing", archive)
     archive = archive.rename(tmp_path / f"{digest.split(':')[1]}.zip")
-    lock = Lockfile.of([LockedPack(pack, "0.0.1", digest, "example", (pack,))])
-    stage_generation_packs(generation, lock, {pack: archive})
-    manifest = generation / "pack-sources" / pack / "dinkster-pack.toml"
-    report = prepare_catalog(manifest)
-    assert report.ok, report
+    core = tmp_path / "core"
+    core.mkdir()
+    (core / "dinkster-pack.toml").write_text(
+        '[pack]\nname = "example-core"\nnamespaces = ["models"]\npublisher = "dinkster"\n'
+        '[pack.entry]\nnodes = "core_nodes:NODES"\n'
+    )
+    (core / "core_nodes.py").write_text(
+        "from dinkster_api.v1 import Node, NodeSchema\n"
+        "class Load(Node):\n"
+        "    @classmethod\n"
+        '    def define_schema(cls): return NodeSchema(node_type="models.load", body=())\n'
+        "    @classmethod\n"
+        "    def execute(cls): return cls.outputs()\n"
+        "NODES = [Load]\n"
+    )
+    core_archive = tmp_path / "core.zip"
+    core_digest = build_artifact(core, core_archive)
+    core_archive = core_archive.rename(tmp_path / f"{core_digest.split(':')[1]}.zip")
+    lock = Lockfile.of(
+        [
+            LockedPack(pack, "0.0.1", digest, "example", (pack,)),
+            LockedPack("example-core", "0.0.1", core_digest, "dinkster", ("models",)),
+        ]
+    )
+    stage_generation_packs(generation, lock, {pack: archive, "example-core": core_archive})
+    for entry in lock.packs:
+        manifest = generation / "pack-sources" / entry.pack / "dinkster-pack.toml"
+        report = prepare_catalog(manifest)
+        assert report.ok, report
     (generation / "build.json").write_text(
         json.dumps(
             {
                 "format": "dinkster.generation/1",
                 "variant": "linux-cpu",
-                "inProcessPacks": [pack],
+                "inProcessPacks": ["example-core", pack],
             }
         )
     )
@@ -926,15 +954,18 @@ def test_managed_project_keeps_older_provider_and_checks_actual_catalog(tmp_path
         store = LibraryStore(helper)
         for version, kind in (("1.0.0", "shout"), ("2.0.0", "tally"), ("0.0.1", "removed")):
             node = f"{pack}.{kind}"
-            author = "retired" if kind == "shout" else pack
+            author = "models" if kind == "shout" else pack
+            nodes = {"n": {"type": node, "values": {"text": "hi"}}}
+            if kind == "shout":
+                nodes["load"] = {"type": "models.load", "values": {}}
             data = json.dumps(
                 {
                     "format": "dinkster-workflow",
                     "formatVersion": 1,
-                    "graphs": {"main": {"nodes": {"n": {"type": node, "values": {"text": "hi"}}}}},
+                    "graphs": {"main": {"nodes": nodes}},
                     "environment": {
                         "packs": {author: {"version": version}},
-                        "nodes": {node: {"pack": author}},
+                        "nodes": {n["type"]: {"pack": author} for n in nodes.values()},
                     },
                 }
             ).encode()
@@ -955,10 +986,15 @@ def test_managed_project_keeps_older_provider_and_checks_actual_catalog(tmp_path
     )
     settings.write_text(json.dumps({"format": "dinkster.project/1", "workflows": refs[:2]}))
     approved = operation()
-    assert cast(dict, approved["requirements"])["packs"] == [{"pack": pack, "version": None}]
+    assert cast(dict, approved["requirements"])["packs"] == [
+        {"pack": "example-core", "version": None},
+        {"pack": pack, "version": None},
+    ]
     assert approved["plan"] == {"packs": [], "assets": [], "errors": []}
     assert operation(target_generation=generation, approved=approved) == approved
-    catalog.write_text(Lockfile.of([replace(lock.packs[0], version="0.0.2")]).record_json())
+    catalog.write_text(
+        Lockfile.of([replace(lock.packs[0], version="0.0.2"), lock.packs[1]]).record_json()
+    )
     with pytest.raises(EnvironmentError, match="plan changed"):
         operation(target_generation=generation, approved=approved)
     catalog.write_text(lock.record_json())
