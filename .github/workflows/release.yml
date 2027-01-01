@@ -1,318 +1,153 @@
 name: Versioned wheel release
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - .github/workflows/release.yml
-      - scripts/build_release.py
-      - scripts/build_environment_tools.py
-      - scripts/build_native_tools.py
-      - scripts/publish_environment_channel.py
-      - scripts/acquire_engine_bases.py
-      - scripts/base_bundles.json
-      - scripts/download_frontend.py
-      - scripts/release_sources.json
-      - scripts/verify_release_launch.py
-      - scripts/verify_pack_testing.py
-      - packages/dinkster-engine/**
-      - packages/dinkster-api/**
-      - tests/fixtures/pack-testing/**
-      - packages/dinkster-supervisor/**
-      - src/dinkster/frontend.py
-      - tests/test_environment_archives.py
-      - tests/test_environment_tools.py
-      - tests/test_environment_generations.py
-      - tests/test_release_install.py
-      - tests/test_frontend_artifact.py
+  push:
+    branches: [publish-cli-0.0.29]
 
 permissions:
   contents: read
 
 env:
-  DINKSTER_RELEASE_COMMIT: ${{ github.sha }}
-  # Raise only when engine layout or lifecycle needs a newer published Desktop;
-  # publish that Desktop before offering an engine with the new requirement.
-  DINKSTER_MINIMUM_DESKTOP_VERSION: "0.2.9"
+  PACKAGE_SOURCE: 0ceb960b83f6b33249d85f8d46f0166fe20eaf3a
+  PACKAGE_HASHES: |
+    afc61384352f501b652bbde6047c7d3848656438a2ea7a0e0da98d3abaab9dd8  dinkster-0.0.29-py3-none-any.whl
+    f16ddccf1e52db5f801e33eda511a377e5ead78d5318de50d1f35e1993858fba  dinkster_api-0.0.29-py3-none-any.whl
+    5d908f429d2554943f4f5da5064de7848b7e75d5ccda8cc3a923bef8e7541c9f  dinkster_engine-0.0.29-py3-none-any.whl
+    a04802bb587552bdb3ac97dc8c055d18367f77d9e98947bd25fd299e3d62c540  dinkster_supervisor-0.0.30-py3-none-any.whl
 
 concurrency:
   group: wheel-release-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  changes:
-    if: ${{ !github.event.pull_request.draft }}
+  package-build:
+    if: github.repository == 'Kosinkadink/Dinkster' && github.event_name == 'push' && github.ref == 'refs/heads/publish-cli-0.0.29' && github.event.created && !github.event.deleted && github.run_attempt == '1'
     runs-on: ubuntu-latest
-    outputs:
-      engine: ${{ steps.inputs.outputs.engine }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v7
-        with:
-          python-version: "3.12"
-          activate-environment: true
-      - name: Select engine build inputs
-        id: inputs
-        env:
-          BEFORE: ${{ github.event.pull_request.base.sha }}
+      - name: Require the frozen source, landed behavior and workflow-only child
         run: |
-          uv run --no-project --python 3.12 python - <<'PY' >> "$GITHUB_OUTPUT"
-          import os
-          from pathlib import Path
-          from scripts.build_release import inputs_changed
-          changed = inputs_changed(Path.cwd(), os.environ['BEFORE'])
-          print(f'engine={str(changed).lower()}')
-          PY
-
-  build:
-    needs: changes
-    if: needs.changes.outputs.engine == 'true'
-    permissions:
-      actions: read
-      contents: read
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git log -1 --format=%P)" = "$PACKAGE_SOURCE"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/release.yml
+          landed=0347d09b4dafab88df1f3eabb02b983bffa195c2
+          git merge-base --is-ancestor "$landed" origin/main
+          test "$(git diff "$landed^" "$landed" | git patch-id --stable)" = "$(git diff aa9c6b68ccd920470d6013d8ace3bd36ec7d5506 HEAD^^ | git patch-id --stable)"
+          git checkout --detach "$PACKAGE_SOURCE"
+          test "$(git rev-parse 'HEAD^{tree}')" = 1ccbdf3e0867baf065741cd57b6fbc8c1bae8a74
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
         with:
-          clean: true
-          ref: ${{ github.event.pull_request.head.sha || env.DINKSTER_RELEASE_COMMIT }}
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@v7
-        with:
-          python-version: "3.12"
-          activate-environment: true
-          enable-cache: true
-          cache-dependency-glob: uv.lock
-      - name: Download the pinned frontend wheel
-        run: uv run --no-project --python 3.12 scripts/download_frontend.py --output .release/frontend.zip
-      - name: Acquire the selected published base manifests
-        env:
-          GH_TOKEN: ${{ github.token }}
+          version: '0.13.9'
+          python-version: '3.12'
+          enable-cache: false
+      - name: Build only the approved packages
         run: |
+          set -euo pipefail
+          echo 'hatchling==1.33.0' > "$RUNNER_TEMP/build-constraints.txt"
+          export UV_BUILD_CONSTRAINT="$RUNNER_TEMP/build-constraints.txt"
           uv run --no-project --python 3.12 --with packaging==26.2 python - <<'PY'
-          import json
+          import json, subprocess
           from pathlib import Path
-          from scripts.acquire_engine_bases import acquire
+          from scripts.build_release import versioned_sources, validate_engine_wheels, check_pypi_wheels
+          from scripts.download_frontend import download, verify_and_extract
 
           root = Path.cwd()
-          selections = json.loads((root / 'scripts/base_bundles.json').read_text())
-          acquire(root, [f'base-{variant}-{identity}' for variant, identity in selections.items()],
-                  root / '.release/base-manifests')
+          sources = json.loads((root / 'scripts/release_sources.json').read_bytes())
+          editor = root / 'editor.whl'
+          download(sources, editor)
+          output = root / 'wheels'
+          output.mkdir()
+          with versioned_sources(root, '0.0.29', supervisor_version='0.0.30') as staged:
+              verify_and_extract(editor.read_bytes(), sources, staged / 'src/dinkster/frontend_bundle/static')
+              for name in ('dinkster-api', 'dinkster-engine', 'dinkster-supervisor', 'dinkster'):
+                  subprocess.run(['uv', 'build', '--package', name, '--wheel', '--out-dir', str(output)], cwd=staged, check=True)
+          wheels = list(output.glob('*.whl'))
+          validate_engine_wheels(wheels)
+          check_pypi_wheels(wheels, allow_unpublished=True)
           PY
-      - name: Build the complete release contract
-        run: |
-          arguments=()
-          for manifest in .release/base-manifests/*/manifest.json; do
-            arguments+=(--base-manifest "$manifest")
-          done
-          uv run --no-project --python 3.12 --with packaging==26.2 -m scripts.build_release \
-            "${arguments[@]}" \
-            --frontend-artifact .release/frontend.zip
-          uvx twine check dist/*.whl
-          (cd dist && sha256sum -c SHA256SUMS)
-      - name: Test the public pack helper from built wheels without torch
-        run: uv run --no-project --python 3.12 scripts/verify_pack_testing.py dist
-      - uses: actions/upload-artifact@v6
+          cd wheels
+          test "$(find . -type f -name '*.whl' | wc -l)" -eq 4
+          sha256sum --check --strict <<< "$PACKAGE_HASHES"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: wheel-release
-          path: dist/
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v6
-        with:
-          name: selected-base-manifests
-          path: .release/base-manifests/
+          name: desktop-wheels
+          path: wheels/*.whl
           if-no-files-found: error
 
-  finalize:
-    needs: build
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
+  package-api:
+    needs: package-build
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
+    environment: pypi-dinkster-api
+    env:
+      PACKAGE: dinkster_api
+      VERSION: 0.0.29
+    permissions:
+      id-token: write
+    steps: &publish-wheel
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
-          ref: ${{ github.event.pull_request.head.sha || env.DINKSTER_RELEASE_COMMIT }}
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@v7
-        with:
-          python-version: "3.12"
-          activate-environment: true
-      - uses: actions/download-artifact@v7
-        with:
-          name: wheel-release
-          path: dist
-      - uses: actions/download-artifact@v7
-        with:
-          name: selected-base-manifests
-          path: .release/bases
-      - name: Enforce finalized release contents and size
+          name: desktop-wheels
+          path: wheels
+      - name: Isolate one exact wheel for this publisher
         run: |
-          uv sync --locked --no-dev --package dinkster-supervisor
-          uv run --no-project --python .venv python -m scripts.build_release --check --max-bytes 100000000
-          (cd dist && sha256sum -c SHA256SUMS)
-      - uses: actions/upload-artifact@v6
+          set -euo pipefail
+          test "$(find wheels -type f | wc -l)" -eq 4
+          (cd wheels && sha256sum --check --strict <<< "$PACKAGE_HASHES")
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$(curl -fsS https://api.github.com/repos/Kosinkadink/Dinkster/commits/refs/heads/publish-cli-0.0.29 | jq -r .sha)" = "$GITHUB_SHA"
+          test "$(curl -sS -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/${PACKAGE//_/-}/$VERSION/json")" = 404
+          mkdir publish
+          cp "wheels/$PACKAGE-$VERSION-py3-none-any.whl" publish/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
         with:
-          name: engine-release
-          path: dist/
-          if-no-files-found: error
-      - name: Validate the channel against the finalized release
-        env:
-          CHANNEL: ${{ startsWith(github.ref, 'refs/tags/v') && 'stable' || 'nightly' }}
+          packages-dir: publish/
+      - name: Verify the dependency is available before publishing its consumer
         run: |
-          arguments=()
-          for manifest in .release/bases/*/manifest.json; do arguments+=(--base-manifest "$manifest"); done
-          uv run --no-project --python .venv python -m dinkster_supervisor.environment_channels \
-            --release dist "${arguments[@]}" --channel "$CHANNEL" \
-            --output-root .release/channel --minimum-desktop-version "$DINKSTER_MINIMUM_DESKTOP_VERSION"
-      - uses: actions/upload-artifact@v6
-        with:
-          name: environment-channel
-          path: .release/channel/channels/*.json
-          if-no-files-found: error
+          set -euo pipefail
+          wheel="$PACKAGE-$VERSION-py3-none-any.whl"
+          curl -fsS --retry 8 --retry-all-errors "https://pypi.org/pypi/${PACKAGE//_/-}/$VERSION/json" -o metadata.json
+          hash=$(sha256sum "publish/$wheel" | cut -d' ' -f1)
+          path=$(b2sum -l 256 "publish/$wheel" | cut -d' ' -f1)
+          jq -e --arg name "$wheel" --arg hash "$hash" --argjson size "$(stat -c%s "publish/$wheel")" \
+            '.urls | length == 1 and .[0].filename == $name and .[0].size == $size and .[0].digests.sha256 == $hash and .[0].yanked == false' metadata.json
+          url=$(jq -er '.urls[0].url' metadata.json)
+          test "$url" = "https://files.pythonhosted.org/packages/${path:0:2}/${path:2:2}/${path:4}/$wheel"
+          curl -fsS --retry 8 --retry-all-errors "$url" -o downloaded.whl
+          cmp "publish/$wheel" downloaded.whl
 
-  install:
-    needs: finalize
-    if: ${{ !cancelled() && needs.finalize.result == 'success' }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: linux
-            runner: ubuntu-latest
-            python: "3.14.10"
-          - os: windows
-            runner: windows-latest
-            python: "3.14.10"
-          - os: macos
-            runner: macos-latest
-            python: "3.14.10"
-    steps:
-      - name: Expose Git Bash on Windows
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $bashDirectory = Join-Path $env:ProgramFiles 'Git/bin'
-          if (-not (Test-Path (Join-Path $bashDirectory 'bash.exe') -PathType Leaf)) {
-            throw 'Git Bash is required for the release install check'
-          }
-          $bashDirectory >> $env:GITHUB_PATH
-      - uses: actions/checkout@v5
-        with:
-          clean: true
-          ref: ${{ github.event.pull_request.head.sha || env.DINKSTER_RELEASE_COMMIT }}
-          persist-credentials: false
-      - uses: actions/download-artifact@v7
-        with:
-          name: engine-release
-          path: ${{ runner.temp }}/dinkster-release
-      - uses: astral-sh/setup-uv@v7
-        with:
-          python-version: ${{ matrix.python }}
-          activate-environment: true
-          enable-cache: true
-          cache-dependency-glob: uv.lock
-      - uses: ./.github/actions/windows-python
-        if: runner.os == 'Windows'
-      - name: Install and launch from wheels
-        shell: bash
-        env:
-          RELEASE_PYTHON: ${{ matrix.python }}
-        run: |
-          if [ "$RUNNER_OS" = Windows ]; then RELEASE_PYTHON="$UV_PYTHON"; fi
-          uv venv --seed --python "$RELEASE_PYTHON" "$RUNNER_TEMP/dinkster-release-venv"
-          python="$RUNNER_TEMP/dinkster-release-venv/bin/python"
-          if [ "$RUNNER_OS" = Windows ]; then
-            python="$RUNNER_TEMP/dinkster-release-venv/Scripts/python.exe"
-          fi
-          uv pip install --python "$python" \
-            --require-hashes \
-            --find-links "$RUNNER_TEMP/dinkster-release" \
-            --requirement "$RUNNER_TEMP/dinkster-release/constraints.txt"
-          "$python" -m pip check
-          "$python" -m dinkster.cli --help
-          "$python" -c "from dinkster.frontend import discover_frontend_bundle; assert discover_frontend_bundle() is not None"
-          "$python" scripts/verify_release_launch.py "$GITHUB_WORKSPACE" --python "$python" --require-frontend
-      - name: Verify streaming base extraction on the host filesystem
-        shell: bash
-        run: |
-          uv sync --locked --all-packages
-          uv run --locked python -m pytest -q tests/test_environment_archives.py
-      - name: Observe local development wheel paths without blocking publication
-        continue-on-error: true
-        shell: bash
-        # Environment-generation cases remain nonblocking under issue 867.
-        run: GITHUB_ACTIONS=false uv run --locked python -m pytest -q tests/test_environment_generations.py -k development_inference_override -rs
-
-  publication-preflight:
-    needs: [changes, finalize, supervisor-wheel]
-    if: ${{ !cancelled() && needs.supervisor-wheel.result == 'success' && (needs.finalize.result == 'success' || needs.changes.outputs.engine == 'false') }}
+  package-engine:
+    needs: package-api
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event.pull_request.head.sha || env.DINKSTER_RELEASE_COMMIT }}
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@v7
-        with:
-          python-version: "3.12"
-          activate-environment: true
-      - uses: actions/download-artifact@v7
-        if: needs.finalize.result == 'success'
-        with:
-          name: engine-release
-          path: .release/engine
-      - uses: actions/download-artifact@v7
-        with:
-          name: supervisor-pypi-wheel
-          path: .release/supervisor
-      - name: Validate the wheel set and reject publication collisions
-        env:
-          ENGINE_RELEASE: ${{ needs.finalize.result == 'success' }}
-        run: |
-          uv run --no-project --python 3.12 python - <<'PY'
-          import os
-          from pathlib import Path
-          from scripts.build_release import PUBLISHED_PROJECTS, check_pypi_wheels, wheel_metadata
+    environment: pypi-dinkster-engine
+    env:
+      PACKAGE: dinkster_engine
+      VERSION: 0.0.29
+    permissions:
+      id-token: write
+    steps: *publish-wheel
 
-          wheels = list(Path('.release').glob('*/*.whl'))
-          expected = set(PUBLISHED_PROJECTS) if os.environ['ENGINE_RELEASE'] == 'true' else {'dinkster-supervisor'}
-          if {wheel_metadata(path)[0] for path in wheels} != expected:
-              raise SystemExit('Publication wheel set is incomplete or unexpected')
-          # PR artifacts are never uploaded; their branch-local versions can overlap main.
-          if os.environ['GITHUB_EVENT_NAME'] != 'pull_request':
-              check_pypi_wheels(wheels, allow_unpublished=True)
-          PY
-
-  supervisor-wheel:
-    needs: changes
+  package-supervisor:
+    needs: package-engine
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event.pull_request.head.sha || env.DINKSTER_RELEASE_COMMIT }}
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@v7
-        with:
-          version: '0.11.29'
-          python-version: '3.12'
-          activate-environment: true
-      - name: Build the independent supervisor wheel with exact source metadata
-        run: |
-          uv run --no-project --python 3.12 --with packaging==26.2 -m scripts.build_release \
-            --supervisor-only --output .release/supervisor
-          uvx twine check --strict .release/supervisor/*.whl
-      - uses: actions/upload-artifact@v6
-        with:
-          name: supervisor-pypi-wheel
-          path: |
-            .release/supervisor/*.whl
-            .release/supervisor/release-provenance.json
-          if-no-files-found: error
+    environment: pypi-dinkster-supervisor
+    env:
+      PACKAGE: dinkster_supervisor
+      VERSION: 0.0.30
+    permissions:
+      id-token: write
+    steps: *publish-wheel
+
+  package-root:
+    needs: package-supervisor
+    runs-on: ubuntu-latest
+    environment: pypi
+    env:
+      PACKAGE: dinkster
+      VERSION: 0.0.29
+    permissions:
+      id-token: write
+    steps: *publish-wheel
