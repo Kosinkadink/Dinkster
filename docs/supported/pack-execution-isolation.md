@@ -81,9 +81,11 @@
   recorded shared environment and membership. The remote pack
   remains separate because it requires an asset-vault write grant. Packs requesting
   network access stay separate. A sandboxed worker can share already writable
-  folders when all candidates and their pack dependencies are verified `dinkster`
-  releases from `https://registry.dinkster.org`. Mixed environments keep writers
-  separate when sandboxed. Setup, update and develop accept
+  folders when all members and their pack dependencies are verified `dinkster`
+  releases from `https://registry.dinkster.org`. When an eligible writer needs
+  these folders, other publishers' packs stay isolated. Their nodes that need
+  shared resident values are unavailable; their other nodes still run. Setup,
+  update and develop accept
   `--inference-pack PACK=isolated` to persist a per-pack exclusion;
   `--inference-pack PACK=auto` restores automatic placement. Repair, relocation and
   software snapshots preserve these exclusions. Newly prepared snapshots retain

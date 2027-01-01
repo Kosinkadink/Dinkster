@@ -95,6 +95,8 @@ class PackSpec:
     """All manifests in worker_group, supplied by generation topology."""
     shared_write_manifests: frozenset[Path] = frozenset()
     """Verified local manifests allowed to share the host's writable mounts."""
+    shared_write_required: bool = False
+    """An eligible writer needs this environment, including its installed wheels."""
     group_parts: tuple[str | None, ...] = ()
     """Execution selector per group manifest; omitted selects all main entries."""
     in_process: bool = False
@@ -173,6 +175,11 @@ def shared_process_refusal(
         return "requests asset-vault write authority"
     if manifest.sandbox.network:
         return "requests pack.sandbox.network"
+    if spec.shared_write_required and manifest.path not in spec.shared_write_manifests:
+        return (
+            "resident operations would share writable folders with verified first-party packs; "
+            "other operations run in an isolated worker"
+        )
     if (
         sandbox_packs
         and manifest.sandbox.writable_mounts
