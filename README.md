@@ -63,15 +63,16 @@ Install the launcher and `uv` in that environment. No Desktop, Git or Node.js re
 python -m pip install dinkster uv
 ```
 
-Run **one** setup command. On NVIDIA, `nvidia-smi` shows the GPU index
-and driver. Replace `0` with your card's index if different. The variant
-selects the CUDA build; `--gpu` assigns the card to the engine.
+Run **one** setup command. The variant selects the CUDA build. Setup assigns
+its compatible, host-visible cards automatically, using the same checks as
+Home. To restrict the engine to a card, add `--gpu 0` with its `nvidia-smi`
+index (or GPU UUID); repeat `--gpu` for several cards.
 
 | Platform | Command |
 | --- | --- |
-| Windows NVIDIA | `dinkster setup --variant win-nvidia --gpu 0` |
-| Linux NVIDIA | `dinkster setup --variant linux-nvidia --gpu 0` |
-| Windows NVIDIA, CUDA 12.6 | `dinkster setup --variant win-nvidia-cu126 --gpu 0` |
+| Windows NVIDIA | `dinkster setup --variant win-nvidia` |
+| Linux NVIDIA | `dinkster setup --variant linux-nvidia` |
+| Windows NVIDIA, CUDA 12.6 | `dinkster setup --variant win-nvidia-cu126` |
 | Apple Silicon | `dinkster setup --variant mac-arm64` |
 
 Review and confirm the Stable plan. Run `dinkster` to open the browser editor.

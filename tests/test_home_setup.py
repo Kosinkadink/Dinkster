@@ -2602,6 +2602,8 @@ def test_repairable_card_requires_a_build_choice_before_setup(
 ) -> None:
     from dinkster_supervisor import environment_hardware
 
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("NVIDIA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(environment_hardware, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(environment_hardware.platform, "machine", lambda: "x86_64")
     cpu = {"platform": {"os": "linux", "arch": "x86_64"}, "nvidia": None}

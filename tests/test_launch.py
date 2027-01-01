@@ -71,6 +71,7 @@ def test_library_initialization_creates_default_mounts(tmp_path: Path) -> None:
         "nonterminal",
         "changed-lock",
         "missing-uv",
+        "hardware",
     ],
 )
 def test_setup_plan_uses_target_defaults_and_bound_locks_without_acquiring_payloads(
@@ -80,6 +81,7 @@ def test_setup_plan_uses_target_defaults_and_bound_locks_without_acquiring_paylo
 
     from dinkster_registry import LockedPack, artifact_digest
     from dinkster_store import object_path
+    from dinkster_supervisor import environment_hardware as hardware
     from dinkster_supervisor.environment_artifacts import acquire, discover
     from dinkster_workers.pack_lock import LockedDistribution, LockedWheel, PackLock
     from test_environment_artifacts import _artifact, _json, _mirror
@@ -99,6 +101,38 @@ def test_setup_plan_uses_target_defaults_and_bound_locks_without_acquiring_paylo
     monkeypatch.delenv("DINKSTER_REGISTRY", raising=False)
     monkeypatch.delenv("DINKSTER_REGISTRIES", raising=False)
     base, engine, channel = _mirror(mirror)
+    cards: list[hardware.GraphicsCard] = []
+    if mode == "hardware":
+        base["nvidia"] = {
+            "minimumDriver": "580.82",
+            "minimumComputeCapability": "8.0",
+            "maximumExclusiveComputeCapability": None,
+        }
+        payload = {key: value for key, value in base.items() if key not in {"id", "signature"}}
+        payload["archive"] = {"format": "tar+zstd"}
+        previous_base = mirror / "base/fixture-cpu" / base["id"][7:]
+        base["id"] = "sha256:" + hashlib.sha256(_json(payload)).hexdigest()
+        previous_base.rename(previous_base.with_name(base["id"][7:]))
+        path = previous_base.with_name(base["id"][7:]) / "manifest.json"
+        path.write_bytes(_json(base))
+        channel["base"]["fixture-cpu"] = {
+            "id": base["id"],
+            "locations": [{"type": "mirror", "path": path.relative_to(mirror).as_posix()}],
+        }
+        cards = [
+            {
+                "id": str(index),
+                "uuid": f"GPU-{index}abc",
+                "name": f"NVIDIA card {index}",
+                "driver": "580.82",
+                "computeCapability": "8.9",
+                "memoryMiB": 24576,
+            }
+            for index in range(2)
+        ]
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        monkeypatch.delenv("NVIDIA_VISIBLE_DEVICES", raising=False)
+        monkeypatch.setattr(hardware, "detect_graphics_cards", lambda: cards)
     defaults = {"example-pack": "1.2.0", "other-pack": "1.2.3"}
     if mode in {"newer-inference", "newer-variant-inference"}:
         engine["artifacts"].append(
@@ -332,6 +366,7 @@ def test_setup_plan_uses_target_defaults_and_bound_locks_without_acquiring_paylo
                     "corrupt-cache",
                     "cached-pack",
                     "locked-alternatives",
+                    "hardware",
                 }:
                     from dinkster_supervisor import environment
 
@@ -365,6 +400,49 @@ def test_setup_plan_uses_target_defaults_and_bound_locks_without_acquiring_paylo
                         bounded["runtimeDownloadBytes"] + expected_pack_bytes
                     )
                     assert "Not expanded installation size" in bounded["downloadEstimate"]["reason"]
+                    if mode == "hardware":
+                        from dinkster_supervisor import home_setup
+
+                        monkeypatch.setattr(home_setup, "RELEASE_MIRROR", str(mirror))
+                        monkeypatch.setattr(home_setup, "detect_graphics_cards", lambda: cards)
+                        assert result["gpus"] == ["0", "1"]
+                        assert home_setup.setup_facts(root, "nightly", "fixture-cpu")["gpus"] == [
+                            "0",
+                            "1",
+                        ]
+                        assert cli_main([*arguments, "--gpu", "1"]) == 0
+                        explicit = json.loads(capsys.readouterr().out)
+                        assert explicit["gpus"] == ["1"]
+                        for visible in ("1", "GPU-1abc"):
+                            monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
+                            assert cli_main(arguments) == 0
+                            limited = json.loads(capsys.readouterr().out)
+                            assert limited["gpus"] == ["1"]
+                            assert limited["approval"] == explicit["approval"]
+                            assert home_setup.setup_facts(root, "nightly", "fixture-cpu")[
+                                "gpus"
+                            ] == ["1"]
+                        monkeypatch.delenv("CUDA_VISIBLE_DEVICES")
+                        monkeypatch.setenv("NVIDIA_VISIBLE_DEVICES", "GPU-1abc")
+                        assert cli_main(arguments) == 0
+                        assert json.loads(capsys.readouterr().out)["gpus"] == ["1"]
+                        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+                        assert cli_main(arguments) == 1
+                        assert "not supported" in capsys.readouterr().err
+                        monkeypatch.delenv("CUDA_VISIBLE_DEVICES")
+                        monkeypatch.delenv("NVIDIA_VISIBLE_DEVICES")
+                        for unusable in ([], [{**cards[0], "driver": "500.0"}]):
+                            monkeypatch.setattr(
+                                hardware,
+                                "detect_graphics_cards",
+                                lambda unusable=unusable: unusable,
+                            )
+                            assert cli_main(arguments) == 1
+                            assert "not supported" in capsys.readouterr().err
+                        monkeypatch.setattr(hardware, "detect_graphics_cards", lambda: cards)
+                        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+                        assert cli_main(arguments) == 1
+                        assert "not supported" in capsys.readouterr().err
                     if mode == "json":
                         intact = dict(files)
                         for malformed in (

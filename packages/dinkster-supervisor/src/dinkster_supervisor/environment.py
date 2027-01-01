@@ -66,7 +66,7 @@ from .environment_generations import (
     stage_pack_sources,
     verify_base_inputs,
 )
-from .environment_hardware import detect_graphics_cards, hardware_selection
+from .environment_hardware import detect_graphics_cards, hardware_selection, setup_gpus
 from .environment_history import activation_entries, attempts, history, import_generation
 from .environment_library import library_api_impact, library_list, library_plan, project_environment
 from .environment_listener import PublicListener, read_response_compression, read_runtime_offline
@@ -902,6 +902,8 @@ def install_generation(args: argparse.Namespace, result: dict[str, object]) -> i
         else:
             base_id = catalog.channel.base_for(variant)
             base = catalog.bases[variant]
+        if args.operation == "setup" and not args.gpu and custom is None and selection is None:
+            args.gpu = setup_gpus(base, variant)
         parts = cast("list[dict[str, object]]", cast("dict[str, object]", base["archive"])["parts"])
         artifacts = cast("list[dict[str, object]]", catalog.engine["artifacts"])
         size = sum(cast("int", row["size"]) for row in (*parts, *artifacts))
@@ -2196,19 +2198,19 @@ def _runtime(args: argparse.Namespace, result: dict[str, object]) -> int:
     generation = Generation.read(root / "builds" / str(current) / "build.json")
     if generation.number != current:
         raise EnvironmentError("snapshot directory and recorded number disagree")
+    bindings = engine_assignments(root, current) if args.operation == "start" else []
+    binding = next((row for row in bindings if row["name"] == args.engine), None)
     port = args.port if args.operation == "start" else None
     if port is None:
         port = cast("int", settings["port"])
         if args.operation == "start":
-            binding = next(
-                (row for row in engine_assignments(root, current) if row["name"] == args.engine),
-                None,
-            )
             if binding is not None:
                 port = cast("int", binding["port"])
             elif args.engine != "main":
                 raise EnvironmentError("an additional engine binding requires --port")
     gpus = tuple(args.gpu) if args.operation == "start" else ()
+    if args.operation == "start" and not args.gpu and binding is not None:
+        gpus = tuple(cast("list[str]", binding["gpus"]))
     validate_assignment(current, args.engine, port, gpus)
     plan = [f"{args.operation} engine {args.engine} in snapshot {current}"]
     if args.operation == "start":
@@ -2240,6 +2242,7 @@ def _runtime(args: argparse.Namespace, result: dict[str, object]) -> int:
             read_current(root) != current
             or read_bytes(root / "environment.json") != snapshot
             or _settings(root) != settings
+            or (args.operation == "start" and engine_assignments(root, current) != bindings)
         ):
             raise EnvironmentError("environment changed after planning; request a new plan")
         if args.operation == "start":
