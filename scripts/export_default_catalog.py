@@ -12,10 +12,15 @@ import time
 import tomllib
 import urllib.error
 import urllib.request
+from contextlib import ExitStack
 from importlib.metadata import version
 from pathlib import Path
 
-from verify_release_launch import available_port, stop
+from scripts.build_release import versioned_sources
+from scripts.verify_release_launch import available_port, stop
+
+# Release candidate paired with DEFAULT_PACKS_REF, independent of contributor builds.
+CATALOG_VERSION = "0.0.28"
 
 
 def export_catalog(output: Path, pack_sources: Path | None = None) -> None:
@@ -31,7 +36,7 @@ def export_catalog(output: Path, pack_sources: Path | None = None) -> None:
             if name not in available:
                 raise ValueError(f"default pack source missing: {name}")
             sources.append(available[name])
-    with tempfile.TemporaryDirectory(prefix="dinkster-catalog-") as directory:
+    with tempfile.TemporaryDirectory(prefix="dinkster-catalog-") as directory, ExitStack() as stack:
         root = Path(directory)
         environment = {
             **os.environ,
@@ -48,6 +53,7 @@ def export_catalog(output: Path, pack_sources: Path | None = None) -> None:
             for key, value in environment.items()
             if key
             not in {
+                "DINKSTER_LIBRARY_ROOT",
                 "VIRTUAL_ENV",
                 "PYTHONPATH",
                 "PYTHONHOME",
@@ -56,6 +62,15 @@ def export_catalog(output: Path, pack_sources: Path | None = None) -> None:
             }
         }
         project = root / "project"
+        engine = Path(__file__).resolve().parents[1]
+        if pack_sources is not None:
+            engine = stack.enter_context(versioned_sources(engine, CATALOG_VERSION))
+            subprocess.run(
+                ["uv", "lock", "--python", sys.executable],
+                cwd=engine,
+                env=management_environment,
+                check=True,
+            )
         port = available_port()
         setup = subprocess.run(
             [
@@ -64,7 +79,7 @@ def export_catalog(output: Path, pack_sources: Path | None = None) -> None:
                 str(project),
                 *(["develop"] if pack_sources is not None else ["setup", "--from-scratch"]),
                 "--source",
-                str(Path(__file__).resolve().parents[1]),
+                str(engine),
                 *[argument for source in sources for argument in ("--pack-source", str(source))],
                 *(
                     [
@@ -112,11 +127,27 @@ def export_catalog(output: Path, pack_sources: Path | None = None) -> None:
         if result["status"] != "applied" or result.get("unavailablePacks"):
             raise RuntimeError(f"default snapshot setup incomplete: {result}")
         generation = project / "builds" / str(result["current"])
+        python = generation / "python/bin/python3"
+        if pack_sources is not None:
+            installed = subprocess.check_output(
+                [
+                    str(python),
+                    "-I",
+                    "-c",
+                    "from importlib.metadata import version; "
+                    "print(version('dinkster'), version('dinkster-api'), "
+                    "version('dinkster-engine'))",
+                ],
+                text=True,
+            ).split()
+            if installed != [CATALOG_VERSION] * 3:
+                raise RuntimeError(f"unexpected catalog engine versions: {installed}")
         url = f"http://127.0.0.1:{port}/api/nodes"
         with tempfile.TemporaryFile(mode="w+") as log:
             backend = subprocess.Popen(
                 [
-                    sys.executable,
+                    str(python),
+                    "-I",
                     "-B",
                     "-m",
                     "dinkster.serve",
@@ -130,7 +161,7 @@ def export_catalog(output: Path, pack_sources: Path | None = None) -> None:
                     "",
                     "--strict-packs",
                 ],
-                env=environment,
+                env=management_environment,
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 text=True,
