@@ -78,8 +78,8 @@ Review a channel update with `dinkster update --plan`, then apply it with
 then `dinkster restore-previous` (alias `dinkster rollback`) to restore it.
 
 Fresh installations have no previous snapshot to restore. The commands below
-for choosing an older snapshot by ID are available on `main`, but the 0.0.27
-launcher does not recognize `history` or `restore`.
+for choosing an older snapshot by ID require launcher 0.0.28 or newer. If
+`dinkster history` reports an unknown command, [upgrade the pip launcher](#upgrade-the-pip-launcher).
 
 For an older snapshot, run `dinkster history list` and `dinkster history show ID`.
 Review `dinkster restore ID --plan`, then run `dinkster restore ID` to confirm.
