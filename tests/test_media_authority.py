@@ -1798,6 +1798,7 @@ def test_project_facts_require_scopes_and_skip_unreadable_workflows(tmp_path: Pa
                 needs = await (await client.get("/api/projects/default/needs", headers=both)).json()
                 assert needs["packs"] == []
                 assert needs["nodeNeeds"] == []
+                assert needs["unreadable"] == needs["unknown"]
                 assert {(entry["scope"], entry["id"]) for entry in needs["unknown"]} == {
                     ("a", private.id),
                     ("b", record.id),

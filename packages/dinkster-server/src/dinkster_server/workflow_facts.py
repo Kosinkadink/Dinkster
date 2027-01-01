@@ -147,10 +147,12 @@ def workflow_facts(
                 and (not include_models or pack is None)
             ):
                 pack = node_packs.get(node_type, "core")
-            if uses is not None and node_type.strip():
+            if uses is not None:
+                if not node_type.strip():
+                    return None
                 uses.append((node_type, cast("dict[str, object]", values), ports.get(node_id, [])))
             if not isinstance(pack, str) or not pack:
-                if uses is not None:
+                if uses is not None and pack is None:
                     unattributed = True
                     continue
                 return None
@@ -206,8 +208,6 @@ def workflow_facts(
                             "digest": identity,
                         }
                     )
-    if unattributed:
-        return None
     packs: list[dict[str, object]] = []
     for pack in sorted(used_packs - {"core"}):
         raw = cast("dict[str, object]", stamps).get(pack, {})
@@ -230,6 +230,9 @@ def workflow_facts(
                 },
             }
         )
+    if unattributed:
+        # Preserve the legacy unknown record, but only after validating every stamp.
+        return {"unattributed": True}
     pending: list[object] = [document]
     machine_paths = False
     while pending:

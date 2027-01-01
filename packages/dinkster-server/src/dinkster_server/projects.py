@@ -342,10 +342,13 @@ async def project_needs(
     def compute() -> dict[str, object]:
         packs: dict[str, dict[str, object]] = {}
         unknown: list[dict[str, object]] = []
+        blocked: list[dict[str, object]] = []
         problems: dict[str, set[str]] = {}
         for record in workflows:
+            identity: dict[str, object] = {"scope": record["scope"], "id": record["id"]}
             if (record["scope"], record["id"]) in unreadable:
-                unknown.append({"scope": record["scope"], "id": record["id"]})
+                unknown.append(identity)
+                blocked.append(identity)
                 continue
             uses: list[NodeUse] = []
             try:
@@ -364,7 +367,11 @@ async def project_needs(
             except (AssetError, OSError):
                 facts = None
             if facts is None:
-                unknown.append({"scope": record["scope"], "id": record["id"]})
+                unknown.append(identity)
+                blocked.append(identity)
+                continue
+            if facts.get("unattributed"):
+                unknown.append(identity)
             else:
                 for pack in cast("list[dict[str, object]]", facts["packs"]):
                     packs[json.dumps(pack, sort_keys=True)] = pack
@@ -394,7 +401,7 @@ async def project_needs(
                 {"pack": owner, "node": node, "status": status, "reasons": sorted(reasons)}
             )
         return {
-            **({"nodeNeeds": needs} if include_nodes else {}),
+            **({"nodeNeeds": needs, "unreadable": blocked} if include_nodes else {}),
             "packs": [packs[key] for key in sorted(packs)],
             "extra": (
                 sorted(

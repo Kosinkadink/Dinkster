@@ -2392,8 +2392,8 @@ def test_project_node_catalog_defaults_to_installed_packs_and_preserves_explicit
             )
             invalid = await (await client.get("/api/projects/film/needs")).json()
             assert invalid["unknown"] == [{"scope": "local", "id": invalid_record["id"]}]
-            assert invalid["nodeNeeds"][0]["status"] == "unknown"
-            assert invalid["nodeNeeds"][0]["pack"] is None
+            assert invalid["unreadable"] == invalid["unknown"]
+            assert invalid["nodeNeeds"] == moved["nodeNeeds"]
             assert [pack["pack"] for pack in invalid["packs"]] == ["tools"]
             assert (await client.get("/api/nodes?project=missing")).status == 404
             restored = await client.patch(
@@ -2487,6 +2487,7 @@ def test_saved_node_needs_keep_incompatible_uses_and_distinguish_provider_gaps(
                 library.store.create("local", version, digest, WORKFLOW_MEDIA_TYPE)
             needs = await (await client.get("/api/projects/default/needs")).json()
             rows = {row["node"]: row for row in needs["nodeNeeds"]}
+            assert needs["unreadable"] == needs["unknown"] == []
             assert len(needs["nodeNeeds"]) == 3
             assert rows["gone"]["status"] == "unknown" and rows["gone"]["pack"] is None
             assert rows["unsafe"]["status"] == "unknown" and rows["unsafe"]["pack"] is None
@@ -2494,6 +2495,41 @@ def test_saved_node_needs_keep_incompatible_uses_and_distinguish_provider_gaps(
             reasons = rows["test.sample"]["reasons"]
             assert any("sampler" in reason for reason in reasons)
             assert any("removed_output" in reason for reason in reasons)
+
+            # An unstamped ID is reviewable even when another record cannot be read.
+            unstamped = {
+                "format": "dinkster-workflow",
+                "formatVersion": 1,
+                "graphs": {
+                    "root": {
+                        "nodes": {"a": {"type": "missing.first"}, "b": {"type": "missing.second"}}
+                    }
+                },
+            }
+            digest = (
+                await (await client.post("/api/assets", data=json.dumps(unstamped).encode())).json()
+            )["digest"]
+            saved = library.store.create("local", "Unstamped", digest, WORKFLOW_MEDIA_TYPE)
+            needs = await (await client.get("/api/projects/default/needs")).json()
+            assert needs["unknown"] == [{"scope": "local", "id": saved.id}]
+            assert needs["unreadable"] == []
+            assert [
+                (row["node"], row["pack"])
+                for row in needs["nodeNeeds"]
+                if row["status"] == "unknown"
+            ] == [
+                ("gone", None),
+                ("missing.first", None),
+                ("missing.second", None),
+                ("unsafe", None),
+            ]
+            bad = (await (await client.post("/api/assets", data=b"not a workflow")).json())[
+                "digest"
+            ]
+            invalid = library.store.create("local", "Invalid", bad, WORKFLOW_MEDIA_TYPE)
+            blocked = await (await client.get("/api/projects/default/needs")).json()
+            assert blocked["unreadable"] == [{"scope": "local", "id": invalid.id}]
+            assert blocked["nodeNeeds"] == needs["nodeNeeds"]
 
     with LibraryClient(tmp_path / "library") as helper:
         run_scenario(scenario())
@@ -3788,6 +3824,7 @@ def test_saved_workflow_updates_project_needs(tmp_path: Path) -> None:
             needs = await (await client.get("/api/projects/default/needs")).json()
             assert needs == {
                 # The live core provider owns test.echo despite the saved tools stamp.
+                "unreadable": [],
                 "nodeNeeds": [
                     {"pack": "core", "node": "test.echo", "status": "available", "reasons": []}
                 ],
@@ -3886,6 +3923,7 @@ def test_saved_workflow_updates_project_needs(tmp_path: Path) -> None:
             assert needs == {
                 "packs": [],
                 "nodeNeeds": [],
+                "unreadable": [{"scope": "local", "id": record["id"]}],
                 "extra": ["core"],
                 "unknown": [{"scope": "local", "id": record["id"]}],
                 "installed": [{"pack": "core", "version": None}],

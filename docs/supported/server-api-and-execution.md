@@ -209,8 +209,12 @@
   `pack`, `node`, `status` and `reasons`. An absent node reports `unknown` with
   `pack: null`. The saved pack may be obsolete. Look up providers explicitly by
   node ID; GET does not query a registry or recommend installs based on `packs`.
-  Any `incompatible` saved use wins over an
-  `available` use of the same node. Published options and static ports are checked;
+  Each distinct node ID has one row. Choosing a provider for one ID leaves other
+  missing IDs unresolved. `unreadable` lists `{scope, id}` records whose bytes or
+  facts cannot be read and blocks preparation even after a choice. Older clients
+  still see these records and unstamped missing nodes' records in `unknown`.
+  Without both new fields, retain the `unknown` guard. Any `incompatible` saved
+  use wins over an `available` use. Published options and static ports are checked;
   dynamic choices and unsaved edits still need the editor. An absent projection
   does not turn author versions into requirements.
   Project needs also report the running environment's installed pack IDs and
