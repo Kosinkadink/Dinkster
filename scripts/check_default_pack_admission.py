@@ -463,10 +463,7 @@ def check_defaults(
                     lock.write(lock_output / f"{lock.execution_id}.json")
             libraries = selected_library_wheels(catalog, artifacts)
             names = [pack.pack for pack in catalog.packs if pack.pack not in libraries]
-            heavy = ("dinkster-3d", "dinkster-image", "dinkster-video", "dinkster-audio")
-            groups = [[name] for name in heavy if name in names]
-            remaining = [name for name in names if name not in heavy]
-            groups.extend(remaining[index::9] for index in range(9) if remaining[index::9])
+            groups = [[name] for name in names]
             return {"engineVersion": engine_version, "groups": groups}
         if missing := set(test_packs) - {pack.pack for pack in catalog.packs}:
             raise ValueError(f"requested admission packs are not in the catalog: {sorted(missing)}")

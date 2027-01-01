@@ -523,24 +523,26 @@ def restore_pack_sources(
             )
 
 
+SAMPLING_PACKS = {"dinkster-core", "dinkster-sampling"}
+
+
 def validate_sampling(sources: dict[str, object], inference: str | None) -> None:
-    """Older Sampling releases omitted their inference API requirement."""
+    """Core always uses the new inference API. Standalone Sampling varied by version."""
     for row in cast("list[dict[str, str]]", sources["packs"]):
-        if row["pack"] != "dinkster-sampling" or row["publisher"] != "dinkster":
+        if row["pack"] not in SAMPLING_PACKS or row["publisher"] != "dinkster":
             continue
-        modern = Version(row["version"]) >= Version("0.0.36")
+        modern = row["pack"] == "dinkster-core" or Version(row["version"]) >= Version("0.0.36")
         if modern != (inference is not None and Version(inference) >= Version("0.1.22")):
             raise EnvironmentError(
-                f"dinkster-sampling {row['version']} is incompatible with "
+                f"{row['pack']} {row['version']} is incompatible with "
                 f"dinkster-inference {inference or 'absent'}. "
-                "Check the registry and retry with dinkster-sampling >= 0.0.36 "
-                "and dinkster-inference >= 0.1.22 together."
+                "Check the registry and retry with a compatible pack and runtime."
             )
 
 
 def validate_installed_sampling(generation: Path, sources: dict[str, object]) -> None:
     rows = cast("list[dict[str, str]]", sources["packs"])
-    if not any(row["pack"] == "dinkster-sampling" for row in rows):
+    if not any(row["pack"] in SAMPLING_PACKS for row in rows):
         return
     wheels = cast(
         "list[dict[str, str]]", read_document(generation / "installed-wheels.json")["wheels"]
@@ -599,7 +601,7 @@ def stage_pack_sources(generation: Path, *, catalog_lock: Path, artifacts: Path)
         raise EnvironmentError(f"pack source staging refused: {details}")
     if not (generation / "dinkster.lock").is_file():
         raise EnvironmentError("pack source staging did not write the installed source lock")
-    if "dinkster-sampling" in names:
+    if SAMPLING_PACKS.intersection(names):
         validate_installed_sampling(generation, read_document(generation / "dinkster.lock"))
     return tuple(cast("list[str]", names))
 
@@ -877,13 +879,7 @@ def prepare_registry_inputs(
             raise EnvironmentError(
                 "target registry preparation returned inconsistent source inputs"
             )
-        required = {
-            "dinkster-models",
-            "dinkster-conditioning",
-            "dinkster-latent",
-            "dinkster-sampling",
-            "dinkster-image",
-        }
+        required = {"dinkster-core", "dinkster-media"}
         unavailable = cast("dict[str, str]", unavailable)
         missing = required.intersection(unavailable)
         if missing:

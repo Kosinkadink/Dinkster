@@ -21,6 +21,7 @@ from dinkster_supervisor.environment_generations import (
     build_generation,
     prepare_engine_interpreter,
     prepare_registry_inputs,
+    validate_installed_sampling,
 )
 from dinkster_supervisor.environment_state import (
     EnvironmentError,
@@ -33,6 +34,19 @@ from tests.account_model_settings import save_model_settings
 from tests.fixtures.environments.build import channel_json, read_channel
 
 pytestmark = pytest.mark.usefixtures("signed_channels")
+
+
+def test_core_requires_the_sampling_api_even_at_its_first_version(tmp_path: Path) -> None:
+    sources = {"packs": [{"pack": "dinkster-core", "publisher": "dinkster", "version": "0.0.1"}]}
+    inventory = tmp_path / "installed-wheels.json"
+    for version in (None, "0.1.21", "0.1.22"):
+        wheels = [{"filename": f"dinkster_inference-{version}-py3-none-any.whl"}] if version else []
+        inventory.write_text(json.dumps({"wheels": wheels}))
+        if version == "0.1.22":
+            validate_installed_sampling(tmp_path, sources)
+        else:
+            with pytest.raises(EnvironmentError, match="dinkster-core .* incompatible"):
+                validate_installed_sampling(tmp_path, sources)
 
 
 def _wheel(

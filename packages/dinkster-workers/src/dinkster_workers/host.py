@@ -1056,7 +1056,7 @@ async def serve_many(
         from dinkster_inference_wire.process import initialize_inference_process
 
         initialize_inference_process()
-        if any(manifest.name == "dinkster-models" for manifest, *_ in loaded):
+        if any(manifest.name == "dinkster-core" for manifest, *_ in loaded):
             importlib.import_module("dinkster_inference.sd")
 
     registries = [item[1][1] for item in loaded]
