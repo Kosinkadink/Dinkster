@@ -127,6 +127,22 @@ provenance remains historical; restoring it does not relabel it as newly signed
 or silently substitute today's channel. Git refs remain explicit unpublished
 source choices.
 
+## Every Stable promotion
+
+Before switching Stable, Distribution and Desktop stage Desktop's acceptance
+selection against the exact proposed channel payload, including tools-only
+changes. Check the engine, bases, frontend, tools and compatibility bounds.
+Keep Desktop's bundled bootstrap pin independent and check Nightly against its
+own signed selection. Stop if the staged inputs differ from the payload to sign.
+
+After the switch, Distribution verifies the public signature and compares the
+entire signed payload with the staged selection. Desktop checks the live feed
+with the shipped bootstrap and runs full packaged validation on Desktop `main`,
+including update and restore with the selected tools. Record the main commit
+and run link with the promotion. Pre-switch PR checks do not cover the live
+feed. Distribution owns publication discrepancies; Desktop owns acceptance
+pin and packaged failures. Keep acceptance open until both checks pass.
+
 ## Initial publication
 
 The Stable workflow publishes the matching strict tools, signs and self-verifies
