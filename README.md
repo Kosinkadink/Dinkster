@@ -1,42 +1,39 @@
 # Dinkster
 
-Build image, video and audio workflows on your computer. Connect nodes in
-the editor, run the graph locally and save it to use again. For example,
-the [first image](#make-your-first-image) workflow turns a text prompt into
-a 512 x 512 PNG. Change the prompt and run it again to compare results.
-
-Dinkster is pre-release software. **Stable** is the regular release channel.
-This repository's `main` branch can be ahead of [published engines](https://github.com/Kosinkadink/Dinkster/releases).
-Check [supported models, training and ComfyUI compatibility](SUPPORTED.md)
-before bringing over an existing workflow. The example needs neither a
-ComfyUI installation nor a Dinkster account.
+Build and run image, video and audio workflows on your GPU. Start with
+[Dinkster Desktop](https://github.com/Kosinkadink/Dinkster-Desktop#install-and-open-desktop)
+and [make a 512 x 512 PNG](#make-your-first-image) with Stable Diffusion 1.5.
+You don't need a terminal, Python, ComfyUI or an account for this Desktop workflow.
 
 ## Choose how to install
 
-- **Desktop** gives you an app window and guided setup without a terminal
-  or a separate Python installation. Follow the [Desktop download and setup guide](https://github.com/Kosinkadink/Dinkster-Desktop#install-and-open-desktop)
-  for your release. Stable 0.2.9 starts in **Projects > Manage a local installation**;
-  the 0.2.10-rc.4 preview starts in Home. On Mac, use the CLI or a
-  [signed and notarized build](docs/install.md#desktop-app). The 0.2.9 ZIP is unsigned.
-- **CLI** opens the editor in your browser and lets you
-  [run saved workflows from a terminal](docs/install.md#install-from-pip).
-  Use the commands below. You do not need Desktop, Git or Node.js.
+- **Windows or Linux:** download [Desktop Stable 0.2.9](https://github.com/Kosinkadink/Dinkster-Desktop/releases/tag/desktop-v0.2.9).
+   Verify the SHA256, then run `Setup.exe` or mark the AppImage executable and open it.
+   In **Projects > Manage a local installation**, enter a name and full installation
+   path. Enter `0` for the first card in **Assigned NVIDIA devices**.
+   Choose **Inspect hardware and variants**, select your GPU build below,
+   then **Review environment plan > Confirm and apply**.
+- **Mac:** use the [CLI](#install-and-start-with-the-cli) or opt into the
+   [signed Desktop 0.2.10-rc.4 preview](https://github.com/Kosinkadink/Dinkster-Desktop/releases/tag/desktop-v0.2.10-rc.4).
+   The Stable 0.2.9 Mac ZIP is unsigned. Follow the [Mac installation steps](docs/install.md#desktop-app).
+   On all platforms the preview starts in Home: review **Set up Dinkster** and choose **Set up**.
 
-Both paths download an engine and packs (collections of nodes). Stay online
-for setup. Review the download sizes, leave space for unpacking and budget
-separately for models. The example checkpoint takes another 2.13 GB.
+Stay online while setup downloads the engine and node packs. Leave room
+for unpacking and another 2.13 GB for the example model. Open a local
+project in **Projects** and [run the example](#make-your-first-image).
 
-| Computer | CPU or Apple Silicon | GPU variants in engine 0.0.27 |
+### Choose your GPU
+
+| Computer | Graphics and driver | Variant |
 | --- | --- | --- |
-| Windows x64 | `win-cpu` | `win-nvidia`, `win-nvidia-cu126`, `win-amd`, `win-intel` |
-| Linux x86-64 | `linux-cpu` | `linux-nvidia`, `linux-amd`, `linux-intel` |
-| macOS 14+ on Apple Silicon | `mac-arm64` (MPS) | No CUDA or Intel Mac support |
+| Windows x64 | NVIDIA CUDA 13.2, driver 580+, Turing or newer | `win-nvidia` |
+| Linux x86-64 | NVIDIA CUDA 13.2, driver 580+, Turing or newer | `linux-nvidia` |
+| Windows x64, older GPU or driver | NVIDIA CUDA 12.6, driver 525+, compute capability 5.0 to below 10.0 | `win-nvidia-cu126` |
+| Apple Silicon, macOS 14+ | Metal (MPS) | `mac-arm64` |
 
-Choose a variant that matches your device and driver. A published build
-does not mean every model runs on that device. Check the
-[NVIDIA driver requirements](docs/environments-and-updates.md#choosing-the-nvidia-variant)
-and [CPU and Mac limits](docs/supported/cpu-and-apple-silicon-hosts.md).
-If unsure on Windows or Linux, start with CPU. Sampling will be slower.
+Use CUDA 13.2 for RTX 50 series. The older Windows build cannot run on
+those cards. Check [NVIDIA compatibility](docs/environments-and-updates.md#choosing-the-nvidia-variant)
+or the [release manifest](https://github.com/Kosinkadink/Dinkster/releases) for other builds, including AMD and Intel.
 
 ## Install and start with the CLI
 
@@ -57,16 +54,24 @@ py -m venv .venv
 .\.venv\Scripts\Activate.ps1
 ```
 
-Replace `linux-cpu` with your variant above. Setup uses `uv` to install
-the managed runtime separately from the launcher. Review the Stable plan
-and confirm it before starting Dinkster.
+Install the launcher and `uv` in that environment. No Desktop, Git or Node.js required.
 
 ```sh
 python -m pip install dinkster uv
-dinkster setup --variant linux-cpu
-dinkster
 ```
 
+Run **one** setup command. On NVIDIA, `nvidia-smi` shows the GPU index
+and driver. Replace `0` with your card's index if different. The variant
+selects the CUDA build; `--gpu` assigns the card to the engine.
+
+| Platform | Command |
+| --- | --- |
+| Windows NVIDIA | `dinkster setup --variant win-nvidia --gpu 0` |
+| Linux NVIDIA | `dinkster setup --variant linux-nvidia --gpu 0` |
+| Windows NVIDIA, CUDA 12.6 | `dinkster setup --variant win-nvidia-cu126 --gpu 0` |
+| Apple Silicon | `dinkster setup --variant mac-arm64` |
+
+Review and confirm the Stable plan. Run `dinkster` to open the browser editor.
 Open the local address printed in the terminal if the browser doesn't open.
 The page can appear before the engine is ready. Wait for the nodes to load.
 Next time, reactivate the same environment and run `dinkster` again.
@@ -110,9 +115,15 @@ dinkster workflow run quickstart-sd15.json --engine http://127.0.0.1:3639 --proj
 
 ## Update or recover
 
-Save your work and let jobs finish first. Desktop app updates are separate
-from engine and pack changes. Use the controls for your [Desktop version](https://github.com/Kosinkadink/Dinkster-Desktop#readme).
-With the CLI, reactivate your environment and review each plan before applying it:
+Save your work and let jobs finish first. Updating the Desktop app is
+separate from updating the engine and packs.
+
+- Desktop 0.2.9: in **Projects > Manage a local installation**, select your
+  saved project. Set **Operation** to **Update / change variant**, then
+  **Review environment plan > Confirm and apply**. For the app itself, use
+  **Desktop updates > Check for updates**.
+- Desktop RC4: open **Updates**, review changes and restart when prompted.
+- CLI: reactivate your environment and review the plan before applying it.
 
 | Task | Preview | Apply |
 | --- | --- | --- |
@@ -127,6 +138,8 @@ To update the launcher itself, [stop Dinkster, upgrade with pip and restart](doc
 
 ## Explore the project
 
+Dinkster is pre-release software. `main` can be ahead of Stable. Check
+[model, training and ComfyUI support](SUPPORTED.md) before importing a workflow.
 This repository contains the engine, CLI and [process supervisor](packages/dinkster-supervisor/README.md).
 You can use the installed app without cloning its companion repositories:
 
@@ -140,14 +153,13 @@ For hosting, start with [authentication](docs/auth.md), [server options](docs/se
 ## Run from source
 
 For contributors, use a full Git clone (`git fetch --unshallow` if needed).
-Follow the [source quickstart](docs/quickstart.md) to launch with `./run.sh`
-or `.\run.ps1`. The development editor starts **without packs**. Select
+Follow [contributor setup](docs/install.md#develop-from-source) to choose
+your GPU build. The development editor starts **without packs**. Select
 [local pack sources](docs/install.md#development-packs-from-local-folders)
 before trying the example. For a new pack, see [pack authoring](docs/pack-authoring.md)
 and the [pack template](https://github.com/Kosinkadink/dinkster-pack-template).
 
-For package work, follow [contributor setup](docs/install.md#develop-from-source)
-and run the package README's focused checks in the managed snapshot.
-See [testing](docs/testing.md#cpu-checks) for full-suite prerequisites,
+Run the package README's focused checks in the managed snapshot.
+See [testing](docs/testing.md) for full-suite prerequisites,
 [design](DESIGN.md) for package boundaries and [hazards](docs/hazards.md)
 for invariants.
