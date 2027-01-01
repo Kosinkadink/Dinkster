@@ -77,7 +77,15 @@ returns. `dinkster stop` stops the always-on process and every engine it opened;
 Review a channel update with `dinkster update --plan`, then apply it with
 `dinkster update` or `dinkster update --yes`. Use
 `dinkster restore-previous --plan` to review the previous software snapshot,
-then `dinkster restore-previous` to restore it.
+then `dinkster restore-previous` (alias `dinkster rollback`) to restore it.
+
+For an older snapshot, run `dinkster history list` and `dinkster history show ID`.
+Review `dinkster restore ID --plan`, then run `dinkster restore ID` to confirm.
+Use the same `--root PATH` throughout for a non-default installation. To bind
+approval to a review, use `dinkster restore ID --plan --json` and pass the chosen
+alternative's `approval` to `dinkster restore ID --approve DIGEST`. If inputs
+change, review again. For a project-bound in-place restore, include
+`--project PROJECT --revision REVISION --scope every-project` on both commands.
 An approximate restore requires its displayed proposal approval; `--yes` alone
 does not approve substitutions. These operations use the same snapshot
 management as Desktop and leave models, outputs and workflows untouched.

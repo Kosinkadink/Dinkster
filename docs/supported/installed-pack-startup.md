@@ -1158,8 +1158,9 @@
   exit, including isolated and grouped workers blocked during pack import.
   Collection retains legacy or unsupported-platform stopped snapshots when
   descendant exit is unproven; it never stops processes to make them collectible.
-- `dinkster-env history` lists successful software activations in order, and
-  `history show ID` displays the recorded software and changes. History survives
+- `dinkster history` (or `dinkster history list`) lists software history in order.
+  `dinkster history show ID` displays the recorded software and changes.
+  `dinkster restore ID --plan` reviews that entry. History survives
   snapshot-directory collection. Snapshots exclude workflows, models, outputs,
   libraries and mounts. Interrupted activation does not become a successful entry;
   completed activation history publication is recoverable without duplication.

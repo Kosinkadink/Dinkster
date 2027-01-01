@@ -744,6 +744,22 @@ environment.main()
 
     monkeypatch.setattr(home_setup.asyncio, "create_subprocess_exec", process)
 
+    async def cli(*args: str, refused: bool = False) -> dict[str, Any]:
+        child = await launch(
+            sys.executable,
+            "-m",
+            "dinkster.cli",
+            *args,
+            "--root",
+            str(root),
+            "--json",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await child.communicate()
+        assert (child.returncode != 0) == refused, (stdout, stderr)
+        return json.loads(stdout)
+
     async def scenario() -> None:
         assert (
             await home_setup.environment_command(
@@ -834,6 +850,11 @@ environment.main()
             ).json()
             entries = history["history"]
             assert entries[-1]["buildKind"] == "development", entries[-1]
+            listed = (await cli("history", "list"))["history"]
+            assert [row["id"] for row in listed] == [row["id"] for row in entries] == [1, 2]
+            assert (await cli("history", "show", "1"))["entry"]["snapshot"] == entries[0][
+                "snapshot"
+            ]
             metadata = entries[-1]["snapshot"]["metadata"]
             assert json.loads(metadata["development-sources.json"])["frontendRoot"] == str(editor)
             assert (root / "builds/1/build.json").is_file()
@@ -867,6 +888,28 @@ environment.main()
             assert {row["id"]: row["name"] for row in restore["affectedProjects"]}["study"] == (
                 "Color study"
             )
+            review = (await cli("restore", "1", "--plan"))["restorePlan"]
+            approval = review["alternatives"][0]["approval"]
+            assert approval == restore["alternatives"][0]["approval"]
+            assert review["requestedSoftware"] == restore["requestedSoftware"]
+            wrong_scope = await cli(
+                "restore",
+                "1",
+                "--project",
+                "study",
+                "--revision",
+                "1",
+                "--scope",
+                "only-project",
+                "--yes",
+                refused=True,
+            )
+            assert "Every project" in wrong_scope["error"]
+            # Keep a second Home review open across activation to exercise stale consent.
+            pending = await client.get(
+                "/supervisor/installations/restore", params={"root": str(root), "entry": "1"}
+            )
+            stale = (await pending.json())["plan"]["alternatives"][0]["planId"]
             response = await client.post(
                 "/supervisor/installations/restore",
                 json={"planId": restore["alternatives"][0]["planId"]},
@@ -897,6 +940,23 @@ environment.main()
             response = await client.session.get(engine_url + "/api/health")
             assert "source" not in await response.json()
             assert (await client.session.get(engine_url + "/")).status == 404
+            response = await client.post(
+                "/supervisor/installations/restore", json={"planId": stale}
+            )
+            assert response.status == 409 and (await response.json())["error"] == "plan-changed"
+            rejected = await cli("restore", "1", "--approve", approval, refused=True)
+            assert "stale" in rejected["error"] and read_current(root) == 3
+            assert (await cli("rollback", "--plan"))["restoredFrom"] == 2
+            fresh = (await cli("restore", "1", "--plan"))["restorePlan"]
+            applied = await cli("restore", "1", "--approve", fresh["alternatives"][0]["approval"])
+            assert applied["restoredFrom"] == 1 and applied["current"] == 4
+            response = await client.get(
+                "/supervisor/installations/history", params={"root": str(root)}
+            )
+            final = await response.json()
+            assert (
+                final["current"] == 4 and final["history"][-1]["snapshot"] == entries[0]["snapshot"]
+            )
 
     try:
         run_scenario(scenario())
