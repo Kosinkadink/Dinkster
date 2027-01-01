@@ -13,16 +13,23 @@ generation builder. Update, restore, check/repair, cleanup, move, development
 builds, software history, project selection and additive pack reviews already have
 environment CLI adapters.
 
-The remaining Home installation operations without equivalent CLI commands are:
+`dinkster installation list` prints Home's registered roots, names and editor
+details as JSON. Use a listed absolute path for `ROOT` in these commands:
 
-| Home operation | CLI coverage gap |
+| Action | Command |
 | --- | --- |
-| List Home's known installations and their frontend facts | `dinkster-installs list` reads the separate station configuration. |
-| Rename a registered installation | `installation --name` also requires a current-pointer association; there is no standalone rename. |
-| Review and remove managed installation software | `dinkster-installs remove` only unregisters a station entry and keeps its root. |
-| Count/list projects using an installation | `project-get`, `project-check` and `project-select` operate on one project; no installation usage query exists. |
-| Inspect installed pack network grants and persist sandbox policy | `doctor --sandbox` reads readiness and `start --sandbox-packs` sets a launch requirement; no saved sandbox switch or per-pack address editor exists. |
-| Open an installation folder in the system file browser | `dinkster --root ROOT` opens the installation in Home, but has no folder-opening command. |
+| Change the name shown in Home | `dinkster installation rename --root ROOT NAME` |
+| List projects using this installation, including fallback choices | `dinkster installation usage --root ROOT` |
+| Show the folder in the system file manager | `dinkster installation open-folder --root ROOT` |
+| Read installed pack permissions | `dinkster installation packs --root ROOT` |
+| Read sandbox settings or change them for the next start | `dinkster installation sandbox --root ROOT [--set on\|off]` |
+| Read or change a pack's internet addresses | `dinkster installation internet --root ROOT PACK [--allow ADDRESS\|--deny ADDRESS]` |
+| Review software removal and retained files | `dinkster installation remove-software --root ROOT` |
+
+To apply a removal, repeat the review command with `--approve DIGEST` using the
+returned `approval` value. A changed plan requires fresh review. This stops the
+installation's engines and removes managed builds while retaining user files.
+`dinkster installs remove` only unregisters an entry from the station configuration.
 
 Home's retained job IDs and cancellation routes are process-owned HTTP adapters.
 CLI operations expose progress files and sibling cancellation markers instead.

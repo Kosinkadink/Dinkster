@@ -72,6 +72,9 @@ _COMMANDS: dict[str, _Command] = {
         passes_argv=True,
         summary="check or run a saved workflow, or plan its requirements",
     ),
+    "installation": _Command(
+        "dinkster_supervisor.installation_cli", True, "manage installations known to Home"
+    ),
     "installs": _Command(
         "dinkster_supervisor.install_manager",
         passes_argv=False,

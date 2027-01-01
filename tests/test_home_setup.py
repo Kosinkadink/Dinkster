@@ -29,6 +29,42 @@ def environment_script(arguments: tuple[str, ...], script: str) -> tuple[str, ..
     return (*arguments[: module - 1], "-c", script, *arguments[module + 1 :])
 
 
+def test_cli_installed_software_requires_current_review(
+    cleanup_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    from dinkster_supervisor.environment_stores import register_project
+
+    from dinkster.cli import main
+
+    for variable in ("XDG_DATA_HOME", "LOCALAPPDATA", "DINKSTER_HOME"):
+        monkeypatch.setenv(variable, str(tmp_path / "account"))
+    monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
+    root = cleanup_project.resolve()
+    store = root.parent / "store"
+    store.mkdir()
+    (root / "store").write_text(str(store))
+    write_document(root / "environment.json", {"libraryRoot": str(root / "library")})
+    register_project(root, store)
+    target = ["--root", str(root)]
+    assert main(["installation", "rename", *target, "  Film  "]) == 0
+    capsys.readouterr()
+    assert main(["installation", "list"]) == 0
+    (row,) = json.loads(capsys.readouterr().out)["installations"]
+    assert (row["name"], row["root"]) == ("Film", str(root))
+    remove = ["installation", "remove-software", *target]
+    assert main(remove) == 0
+    approval = json.loads(capsys.readouterr().out)["approval"]
+    (root / "notes.txt").write_text("keep")
+    assert main([*remove, "--approve", approval]) == 1
+    assert (root / "builds/3/build.json").exists()
+    assert main(remove) == 0
+    fresh = json.loads(capsys.readouterr().out)["approval"]
+    assert main([*remove, "--approve", fresh]) == 0
+    assert not (root / "builds/3").exists()
+    assert (root / "notes.txt").read_text() == "keep"
+    assert (root / "workflows/sentinel").read_text() == "workflows"
+
+
 @pytest.mark.parametrize(
     "case",
     [
