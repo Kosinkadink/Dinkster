@@ -1080,7 +1080,17 @@ Dinkster selects a versioned `dinkster-frontend` wheel in `scripts/release_sourc
 
 Managed environments install that frontend wheel into the snapshot. A channel may carry a `frontend` reference with the same fields to select a newer frontend without rebuilding the engine. `dinkster_supervisor.environment_channels --frontend reference.json` validates the pair when producing a channel. `scripts/publish_environment_channel.py --frontend reference.json` verifies the selected wheel before publishing a frontend-only change to the same engine channel; ordinary engine publications preserve a compatible channel override. Discovery refuses a pair outside the frontend's inclusive `engineApi.min` through `engineApi.max` range before acquisition. Snapshot preparation also checks the installed frontend against the actual engine's `SCHEMA_WIRE_VERSION` before activation. The API version is the existing schema wire contract, not an engine package version or worker protocol.
 
-The engine serves an independently installed frontend before its embedded fallback. Each snapshot retains its selected frontend in its hashed requirements and wheel inventory, so repair and restore use the selected bytes. Desktop serves whatever application the active snapshot installed; during development the engine can serve a sibling checkout's build (`discover_frontend_bundle`). Pack frontend extension modules are served from the pack's own files and are unaffected.
+The engine serves an independently installed frontend before its embedded fallback. Each snapshot retains its selected frontend in its hashed requirements and wheel inventory, so repair and restore use the selected bytes. During development the engine can serve a sibling checkout's build (`discover_frontend_bundle`). Pack frontend extension modules come from the pack's own files.
+
+The editor a project opens can differ from the frontend in its snapshot.
+Desktop 0.2.10-rc.4 ships Home with frontend 0.1.3. When Home knows the
+installation's frontend settings, it keeps the shared editor if it supports
+the engine's schema wire version and the installation has no explicit
+frontend selection. This check does not compare build identities. An explicit
+version, Git revision, folder or development server, or an unsupported wire
+version, requires the installation's own frontend. If that frontend is
+unavailable, Home cannot open the project. If Home has no installation
+frontend information at all, it tries the shared editor.
 
 ## Publishing the engine
 

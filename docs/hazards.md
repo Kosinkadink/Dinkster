@@ -133,17 +133,11 @@ state - the bookkeeping headache the elaboration step exists to prevent.
 
 ## H11. Legacy compatibility is quarantined
 
-The ComfyUI compat loader is one isolated Worker, purpose-bound to migration and
-quick testing, best-effort by design. Packs that monkey-patch ComfyUI's server,
-executor, or samplers get a diagnostic, not emulation. No parameter, branch, or
-schema feature may exist in dinkster-schema/values/graph/engine because the adapter
-needs it - if the adapter cannot express something, the adapter stays imperfect.
-That core-boundary rule is absolute; narrow bug-for-bug reproductions *inside
-the quarantine* may be granted case by case (each explicit in DESIGN 3.8,
-naming the v1 behavior, rationale, and blast radius, and revocable). Native
-ports (helped by `dinkster-port` codegen) are the destination. Failure mode:
-chasing bug-for-bug compatibility until Dinkster is a second ComfyUI carrying the
-exact tech debt it was created to shed.
+Keep [ComfyUI compatibility](supported/comfyui-compatibility.md) at the import
+boundary. Do not add parameters, branches or schema features to the schema,
+values, graph or engine packages solely to emulate a legacy node. If import
+cannot express the behavior, [port the node](pack-authoring.md#legacy-comfyui-packs)
+instead of running the original pack in the engine.
 
 ## H12. Parallelism is a scheduler property, never a node property
 
