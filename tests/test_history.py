@@ -714,11 +714,11 @@ def test_workflow_history_pages_retained_revisions_across_clients(
         library = ServerLibrary(vault, LibraryStore(tmp_path / "assets.sqlite"))
         helper.call("projects.register", id="film")
 
-        def stamp(lineage: str, revision: int, *, grant: bool = True) -> str:
+        def stamp(lineage: str, revision: int, *, grant: bool = True, version: int = 1) -> str:
             data = json.dumps(
                 {
                     "format": "dinkster-workflow",
-                    "formatVersion": 1,
+                    "formatVersion": version,
                     "lineage": lineage,
                     "revision": revision,
                 }
@@ -763,6 +763,7 @@ def test_workflow_history_pages_retained_revisions_across_clients(
         assert path is not None
         path.write_bytes(b'{"format":"dinkster-workflow","formatVersion":1,"lineage":"portrait"}')
         retain("j", corrupt)
+        retain("k", stamp("portrait", 5, version=True))
         other = stamp("landscape", 1)
         for index in range(51):
             retain(f"z{index}", other)

@@ -484,7 +484,8 @@ async def history(request: web.Request, *, query: HistoryQuery) -> web.Response:
                 matches[digest] = (
                     document is not None
                     and document.get("format") == "dinkster-workflow"
-                    and document.get("formatVersion") == 1
+                    and type(document.get("formatVersion")) is int
+                    and document["formatVersion"] == 1
                     and document.get("lineage") == lineage
                 )
             if matches[digest]:
