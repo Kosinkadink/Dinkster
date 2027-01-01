@@ -536,7 +536,7 @@ def validate_sampling(sources: dict[str, object], inference: str | None) -> None
             raise EnvironmentError(
                 f"{row['pack']} {row['version']} is incompatible with "
                 f"dinkster-inference {inference or 'absent'}. "
-                "Check the registry and retry with a compatible pack and runtime."
+                "Use Core or dinkster-sampling >= 0.0.36 with dinkster-inference >= 0.1.22."
             )
 
 
