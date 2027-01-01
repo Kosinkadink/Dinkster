@@ -300,11 +300,13 @@ async def workflow_record_wire(
     return wire
 
 
-async def project_needs(request: web.Request, identifier: str) -> dict[str, object]:
+async def project_needs(
+    request: web.Request, identifier: str, *, include_nodes: bool = False
+) -> dict[str, object]:
     from .app import STATE_KEY
     from .auth import principal_for, resolve_scope
     from .library import LIBRARY_KEY, require_asset_read
-    from .workflow_facts import workflow_facts
+    from .workflow_facts import NodeUse, input_problems, workflow_facts
 
     if retained_project(request) is not None:
         await validate_project(request, identifier)
@@ -327,6 +329,10 @@ async def project_needs(request: web.Request, identifier: str) -> dict[str, obje
     state = request.app[STATE_KEY]
     library = request.app[LIBRARY_KEY]
     schemas, node_packs = state.schemas, state.node_packs
+    choices = state.choices
+    unavailable: Mapping[str, str] = (
+        state.engine.pin_execution().node_unavailability if include_nodes else {}
+    )
     can_write = principal_for(request).allows("assets:write")
     installed = [
         {"pack": pack, "version": info.version or None}
@@ -336,10 +342,15 @@ async def project_needs(request: web.Request, identifier: str) -> dict[str, obje
     def compute() -> dict[str, object]:
         packs: dict[str, dict[str, object]] = {}
         unknown: list[dict[str, object]] = []
+        blocked: list[dict[str, object]] = []
+        problems: dict[str, set[str]] = {}
         for record in workflows:
+            identity: dict[str, object] = {"scope": record["scope"], "id": record["id"]}
             if (record["scope"], record["id"]) in unreadable:
-                unknown.append({"scope": record["scope"], "id": record["id"]})
+                unknown.append(identity)
+                blocked.append(identity)
                 continue
+            uses: list[NodeUse] = []
             try:
                 data = AssetRef(
                     record["digest"], record["name"], 0, resolver=library.vault
@@ -351,15 +362,46 @@ async def project_needs(request: web.Request, identifier: str) -> dict[str, obje
                     library,
                     node_packs=node_packs,
                     include_models=False,
+                    uses=uses if include_nodes else None,
                 )
             except (AssetError, OSError):
                 facts = None
             if facts is None:
-                unknown.append({"scope": record["scope"], "id": record["id"]})
+                unknown.append(identity)
+                blocked.append(identity)
+                continue
+            if facts.get("unattributed"):
+                unknown.append(identity)
             else:
                 for pack in cast("list[dict[str, object]]", facts["packs"]):
                     packs[json.dumps(pack, sort_keys=True)] = pack
+            for node, values, ports in uses:
+                schema = schemas.get(node)
+                reasons = problems.setdefault(node, set())
+                if schema is None:
+                    continue
+                if node in unavailable:
+                    reasons.add(unavailable[node])
+                reasons.update(input_problems(schema, values, choices))
+                if schema.is_static:
+                    for direction, port in ports:
+                        socket = schema.input(port) if direction == "input" else schema.output(port)
+                        if socket is None:
+                            reasons.add(f"select a provider supporting {direction} {port}")
+        needs: list[dict[str, object]] = []
+        for node, reasons in sorted(problems.items()):
+            # A saved stamp cannot identify the current provider of an absent node.
+            owner = node_packs.get(node, "core") if node in schemas else None
+            if owner is None:
+                status = "unknown"
+                reasons.add("No installed provider. Look up this node in a trusted registry.")
+            else:
+                status = "incompatible" if reasons else "available"
+            needs.append(
+                {"pack": owner, "node": node, "status": status, "reasons": sorted(reasons)}
+            )
         return {
+            **({"nodeNeeds": needs, "unreadable": blocked} if include_nodes else {}),
             "packs": [packs[key] for key in sorted(packs)],
             "extra": (
                 sorted(
@@ -391,7 +433,7 @@ async def call_project(
     if caller is not None and caller.target_person is not None:
         await validate_project(request, arguments.get("project", identifier))
     if operation == "projects.needs":
-        return await project_needs(request, identifier)
+        return await project_needs(request, identifier, include_nodes=True)
     if operation == "projects.removal":
         result = await client.call(operation, **arguments)
         result["runs"] = sum(

@@ -15,6 +15,8 @@ from dinkster_assets.model import NamedAssetResolver
 from dinkster_schema import (
     AssetWidget,
     Choice,
+    ComboOption,
+    ComboWidget,
     Described,
     Group,
     Input,
@@ -33,6 +35,45 @@ if TYPE_CHECKING:
     from .library import ServerLibrary
 
 
+type NodeUse = tuple[str, Mapping[str, object], list[tuple[str, str]]]
+
+
+def input_problems(
+    schema: NodeSchema,
+    values: Mapping[str, object],
+    choices: Mapping[str, Sequence[str]],
+    *,
+    include_values: bool = False,
+) -> list[str]:
+    """Only check published inputs and choices. Lazy lists require the live editor."""
+    errors: list[str] = []
+    inputs = {spec.id: spec for spec in schema.inputs}
+    for key, value in values.items():
+        spec = inputs.get(key)
+        if spec is None:
+            if schema.is_static:
+                errors.append(f"select a provider supporting input {key}")
+            continue
+        widget = spec.widget
+        if not isinstance(widget, ComboWidget) or widget.editable_options:
+            continue
+        options: Sequence[object] | None
+        if widget.remote_route:
+            options = choices.get(widget.remote_route.removeprefix("/api/choices/"))
+            if options is None:
+                continue
+        elif widget.static_options:
+            options = tuple(
+                o.value if isinstance(o, ComboOption) else o for o in widget.static_options
+            )
+        else:
+            continue
+        if value not in options:
+            detail = f" {value!r}" if include_values else ""
+            errors.append(f"{key} choice{detail} unavailable; review the selection")
+    return errors
+
+
 def workflow_facts(
     data: bytes,
     digest: str,
@@ -41,6 +82,7 @@ def workflow_facts(
     *,
     node_packs: Mapping[str, str] | None = None,
     include_models: bool = True,
+    uses: list[NodeUse] | None = None,
 ) -> dict[str, object] | None:
     try:
         value: object = json.loads(data)
@@ -60,6 +102,7 @@ def workflow_facts(
     if not isinstance(stamps, dict) or not isinstance(stamped_nodes, dict):
         return None
     used_packs: set[str] = set()
+    unattributed = False
     models: list[dict[str, object]] = []
     for graph_id, raw_graph in cast("dict[str, object]", graphs).items():
         if not isinstance(raw_graph, dict):
@@ -67,6 +110,20 @@ def workflow_facts(
         nodes = cast("dict[str, object]", raw_graph).get("nodes")
         if not isinstance(nodes, dict):
             return None
+        ports: dict[str, list[tuple[str, str]]] = {}
+        links = cast("dict[str, object]", raw_graph).get("links")
+        if uses is not None and isinstance(links, dict):
+            for link in cast("dict[str, object]", links).values():
+                if not isinstance(link, dict):
+                    continue
+                for end, direction in (("from", "output"), ("to", "input")):
+                    endpoint = cast("dict[str, object]", link).get(end)
+                    if not isinstance(endpoint, dict):
+                        continue
+                    fields = cast("dict[str, object]", endpoint)
+                    key, port = fields.get("node"), fields.get("port")
+                    if isinstance(key, str) and isinstance(port, str):
+                        ports.setdefault(key, []).append((direction, port))
         for node_id, raw_node in cast("dict[str, object]", nodes).items():
             if not isinstance(raw_node, dict):
                 return None
@@ -90,7 +147,14 @@ def workflow_facts(
                 and (not include_models or pack is None)
             ):
                 pack = node_packs.get(node_type, "core")
+            if uses is not None:
+                if not node_type.strip():
+                    return None
+                uses.append((node_type, cast("dict[str, object]", values), ports.get(node_id, [])))
             if not isinstance(pack, str) or not pack:
+                if uses is not None and pack is None:
+                    unattributed = True
+                    continue
                 return None
             used_packs.add(pack)
             if not include_models:
@@ -166,6 +230,9 @@ def workflow_facts(
                 },
             }
         )
+    if unattributed:
+        # Preserve the legacy unknown record, but only after validating every stamp.
+        return {"unattributed": True}
     pending: list[object] = [document]
     machine_paths = False
     while pending:

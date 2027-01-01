@@ -2305,6 +2305,9 @@ def test_project_node_catalog_defaults_to_installed_packs_and_preserves_explicit
             assert saved.status == 201, await saved.text()
             moved = await (await client.get("/api/projects/film/needs")).json()
             assert moved["extra"] == []
+            assert moved["nodeNeeds"] == [
+                {"node": "test.echo", "pack": "tools", "status": "available", "reasons": []}
+            ]
             assert [(row["pack"], row["version"]) for row in moved["packs"]] == [("tools", None)]
             film = await (await client.get("/api/nodes?project=film")).json()
             assert set(film["nodes"]) == {"core.tool", "test.echo"}
@@ -2361,6 +2364,10 @@ def test_project_node_catalog_defaults_to_installed_packs_and_preserves_explicit
             )
             assert missing_pack.status == 201, await missing_pack.text()
             needs = await (await client.get("/api/projects/film/needs")).json()
+            assert [(row["node"], row["pack"], row["status"]) for row in needs["nodeNeeds"]] == [
+                ("absent.tool", None, "unknown"),
+                ("test.echo", "tools", "available"),
+            ]
             assert {(pack["pack"], pack["version"]) for pack in needs["packs"]} == {
                 ("tools", None),
                 ("absent", "2.0"),
@@ -2385,6 +2392,8 @@ def test_project_node_catalog_defaults_to_installed_packs_and_preserves_explicit
             )
             invalid = await (await client.get("/api/projects/film/needs")).json()
             assert invalid["unknown"] == [{"scope": "local", "id": invalid_record["id"]}]
+            assert invalid["unreadable"] == invalid["unknown"]
+            assert invalid["nodeNeeds"] == moved["nodeNeeds"]
             assert [pack["pack"] for pack in invalid["packs"]] == ["tools"]
             assert (await client.get("/api/nodes?project=missing")).status == 404
             restored = await client.patch(
@@ -2407,6 +2416,120 @@ def test_project_node_catalog_defaults_to_installed_packs_and_preserves_explicit
             assert empty["hasInstalledNodes"] is False
             assert empty["canWrite"] is True
         library.store.close()
+
+    with LibraryClient(tmp_path / "library") as helper:
+        run_scenario(scenario())
+
+
+def test_saved_node_needs_keep_incompatible_uses_and_distinguish_provider_gaps(
+    tmp_path: Path,
+) -> None:
+    from dinkster_library import LibraryClient
+    from dinkster_schema import ComboWidget
+    from dinkster_server import PackInfo
+    from dinkster_server.projects import add_project_routes
+    from dinkster_values.builtin_types import CORE_COMBO
+
+    async def scenario() -> None:
+        library = ServerLibrary(AssetVault(tmp_path / "vault"), LibraryStore(helper))
+        schema = NodeSchema(
+            "test.sample",
+            body=(
+                Input(
+                    "sampler", TypeExpr.concrete(CORE_COMBO), widget=ComboWidget(options=("ok",))
+                ),
+            ),
+        )
+        app = create_app(
+            make_engine,
+            {schema.node_type: schema},
+            library=library,
+            packs={"tools": PackInfo("Tools", version="1.0")},
+            node_packs={schema.node_type: "tools"},
+        )
+        add_project_routes(app, helper, engine_version="0.0.15")
+        async with TestClient(TestServer(app)) as client:
+            for version, sampler in (("2.0", "removed"), ("3.0", "ok")):
+                document = {
+                    "format": "dinkster-workflow",
+                    "formatVersion": 1,
+                    "environment": {
+                        "packs": {"tools": {"version": version}},
+                        "nodes": {
+                            "gone": {"pack": "tools"},
+                            "unsafe": {"pack": "https://example.invalid"},
+                        },
+                    },
+                    "graphs": {
+                        "root": {
+                            "nodes": {
+                                "a": {"type": "test.sample", "values": {"sampler": sampler}},
+                                "b": {"type": "test.sample", "values": {"sampler": "ok"}},
+                                "c": {"type": "gone"},
+                                "d": {"type": "unsafe"},
+                            },
+                            "links": {
+                                "edge": {
+                                    "from": {"node": "a", "port": "removed_output"},
+                                    "to": {"node": "b", "port": "sampler"},
+                                }
+                            }
+                            if sampler == "removed"
+                            else {},
+                        }
+                    },
+                }
+                digest = (
+                    await (
+                        await client.post("/api/assets", data=json.dumps(document).encode())
+                    ).json()
+                )["digest"]
+                library.store.create("local", version, digest, WORKFLOW_MEDIA_TYPE)
+            needs = await (await client.get("/api/projects/default/needs")).json()
+            rows = {row["node"]: row for row in needs["nodeNeeds"]}
+            assert needs["unreadable"] == needs["unknown"] == []
+            assert len(needs["nodeNeeds"]) == 3
+            assert rows["gone"]["status"] == "unknown" and rows["gone"]["pack"] is None
+            assert rows["unsafe"]["status"] == "unknown" and rows["unsafe"]["pack"] is None
+            assert rows["test.sample"]["status"] == "incompatible"
+            reasons = rows["test.sample"]["reasons"]
+            assert any("sampler" in reason for reason in reasons)
+            assert any("removed_output" in reason for reason in reasons)
+
+            # An unstamped ID is reviewable even when another record cannot be read.
+            unstamped = {
+                "format": "dinkster-workflow",
+                "formatVersion": 1,
+                "graphs": {
+                    "root": {
+                        "nodes": {"a": {"type": "missing.first"}, "b": {"type": "missing.second"}}
+                    }
+                },
+            }
+            digest = (
+                await (await client.post("/api/assets", data=json.dumps(unstamped).encode())).json()
+            )["digest"]
+            saved = library.store.create("local", "Unstamped", digest, WORKFLOW_MEDIA_TYPE)
+            needs = await (await client.get("/api/projects/default/needs")).json()
+            assert needs["unknown"] == [{"scope": "local", "id": saved.id}]
+            assert needs["unreadable"] == []
+            assert [
+                (row["node"], row["pack"])
+                for row in needs["nodeNeeds"]
+                if row["status"] == "unknown"
+            ] == [
+                ("gone", None),
+                ("missing.first", None),
+                ("missing.second", None),
+                ("unsafe", None),
+            ]
+            bad = (await (await client.post("/api/assets", data=b"not a workflow")).json())[
+                "digest"
+            ]
+            invalid = library.store.create("local", "Invalid", bad, WORKFLOW_MEDIA_TYPE)
+            blocked = await (await client.get("/api/projects/default/needs")).json()
+            assert blocked["unreadable"] == [{"scope": "local", "id": invalid.id}]
+            assert blocked["nodeNeeds"] == needs["nodeNeeds"]
 
     with LibraryClient(tmp_path / "library") as helper:
         run_scenario(scenario())
@@ -3701,6 +3824,10 @@ def test_saved_workflow_updates_project_needs(tmp_path: Path) -> None:
             needs = await (await client.get("/api/projects/default/needs")).json()
             assert needs == {
                 # The live core provider owns test.echo despite the saved tools stamp.
+                "unreadable": [],
+                "nodeNeeds": [
+                    {"pack": "core", "node": "test.echo", "status": "available", "reasons": []}
+                ],
                 "packs": [],
                 "extra": ["core"],
                 "unknown": [],
@@ -3795,6 +3922,8 @@ def test_saved_workflow_updates_project_needs(tmp_path: Path) -> None:
             needs = await (await client.get("/api/projects/default/needs")).json()
             assert needs == {
                 "packs": [],
+                "nodeNeeds": [],
+                "unreadable": [{"scope": "local", "id": record["id"]}],
                 "extra": ["core"],
                 "unknown": [{"scope": "local", "id": record["id"]}],
                 "installed": [{"pack": "core", "version": None}],

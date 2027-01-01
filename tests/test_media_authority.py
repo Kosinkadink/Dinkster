@@ -1741,6 +1741,7 @@ def test_project_facts_require_scopes_and_skip_unreadable_workflows(tmp_path: Pa
                 denied_wire = await denied.json()
                 ungranted = await client.get("/api/library/" + record.id + "?scope=b", headers=b)
                 assert denied.status == 403, denied_wire
+                assert "nodeNeeds" not in denied_wire
                 assert "private-tools" not in json.dumps(denied_wire)
                 assert "former-tools" not in json.dumps(denied_wire)
                 assert (await client.get("/api/nodes?project=default", headers=b)).status == 403
@@ -1796,6 +1797,8 @@ def test_project_facts_require_scopes_and_skip_unreadable_workflows(tmp_path: Pa
                 library.vault.delete(digest)
                 needs = await (await client.get("/api/projects/default/needs", headers=both)).json()
                 assert needs["packs"] == []
+                assert needs["nodeNeeds"] == []
+                assert needs["unreadable"] == needs["unknown"]
                 assert {(entry["scope"], entry["id"]) for entry in needs["unknown"]} == {
                     ("a", private.id),
                     ("b", record.id),
