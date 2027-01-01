@@ -1,0 +1,40 @@
+name: Select the published grouped release on Nightly
+on:
+  push:
+    branches: [select-nightly-grouped-028]
+permissions:
+  contents: read
+jobs:
+  select:
+    if: github.repository == 'Kosinkadink/Dinkster' && github.event.created && !github.event.deleted && github.run_attempt == '1' && github.ref == 'refs/heads/select-nightly-grouped-028'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: Kosinkadink/Dinkster-Environments
+          ref: 3e505bfcef03fa8b263ff92dd06a920ac028f6ed
+          path: .release/retention
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+        with:
+          version: '0.13.9'
+          python-version: '3.12.12'
+          enable-cache: false
+      - run: |
+          test "$(git -C .release/retention rev-parse HEAD)" = 3e505bfcef03fa8b263ff92dd06a920ac028f6ed
+          echo '01446c446c1741dbf323695a886934fa6b6a2155671b32babbe5b54bd80b8827  scripts/publish_environment_channel.py' | sha256sum -c -
+          uv sync --locked --only-group release-publication
+          test "$(gh api repos/Kosinkadink/Dinkster/commits/refs/tags/v0.0.28 --jq .sha)" = 1c0bc07c9e7bfc8e6c44843b6c702de18077e9f1
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: .venv/bin/python -IBu scripts/nightly_switch.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DINKSTER_CHANNEL_SIGNING_KEY: ${{ secrets.DINKSTER_CHANNEL_SIGNING_KEY }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
