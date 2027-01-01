@@ -12,7 +12,8 @@ from typing import cast
 from zipfile import BadZipFile, ZipFile
 
 from dinkster_assets import AssetRef, AssetSource, PackagedSource, RemoteSource
-from dinkster_schema import ComboOption, ComboWidget, NodeSchema
+from dinkster_schema import NodeSchema
+from dinkster_server.workflow_facts import input_problems
 from dinkster_store.primitives import open_read, read_bytes, read_text
 from dinkster_workers import PackManifest
 from packaging.version import Version
@@ -217,31 +218,10 @@ def node_problems(
         schema = schemas.get(node)
         if schema is None:
             continue
-        inputs = {spec.id: spec for spec in schema.inputs}
-        for key, value in values.items():
-            spec = inputs.get(key)
-            if spec is None:
-                if schema.is_static:
-                    errors.append(f"node {node}: select a provider supporting input {key}")
-                continue
-            widget = spec.widget
-            if not isinstance(widget, ComboWidget) or widget.editable_options:
-                continue
-            options: Sequence[object] | None
-            if widget.remote_route:
-                options = choices.get(widget.remote_route.removeprefix("/api/choices/"))
-                if options is None:
-                    continue  # Lazy lists are checked by the live editor.
-            elif widget.static_options:
-                options = tuple(
-                    o.value if isinstance(o, ComboOption) else o for o in widget.static_options
-                )
-            else:
-                continue
-            if value not in options:
-                errors.append(
-                    f"node {node}: {key} choice {value!r} unavailable; review the selection"
-                )
+        errors.extend(
+            f"node {node}: {reason}"
+            for reason in input_problems(schema, values, choices, include_values=True)
+        )
     return list(dict.fromkeys(errors))
 
 

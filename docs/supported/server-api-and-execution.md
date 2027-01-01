@@ -203,8 +203,16 @@
   New and Default projects enable every installed pack unless
   the user explicitly selects a narrower set. Project pack needs combine packs
   actually used by saved workflows with the selected packs. Engines recompute needs from verified
-  workflow bytes, using saved node attribution or installed host attribution for
-  unstamped nodes. Unrecognized workflows remain unknown rather than guessed.
+  workflow bytes, preferring installed node ownership over saved attribution.
+  Unrecognized workflows remain unknown rather than guessed.
+  Engine GET `/api/projects/{project}/needs` can include `nodeNeeds` rows with
+  `pack`, `node`, `status` and `reasons`. An absent node reports `unknown` with
+  `pack: null`. The saved pack may be obsolete. Look up providers explicitly by
+  node ID; GET does not query a registry or recommend installs based on `packs`.
+  Any `incompatible` saved use wins over an
+  `available` use of the same node. Published options and static ports are checked;
+  dynamic choices and unsaved edits still need the editor. An absent projection
+  does not turn author versions into requirements.
   Project needs also report the running environment's installed pack IDs and
   versions, including disabled packs and versionless local packs, whether any
   installed nodes exist, and whether the caller may change the project. These facts
