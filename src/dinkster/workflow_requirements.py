@@ -64,7 +64,9 @@ class WorkflowRequirements:
         }
 
 
-def derive_workflow_requirements(document: object) -> WorkflowRequirements:
+def derive_workflow_requirements(
+    document: object, *, provider: Callable[[str], str | None] | None = None
+) -> WorkflowRequirements:
     """Collect instantiated types and asset literals, never view or extension data.
 
     Saved attribution is a hint, not a namespace grant or an installation pin.
@@ -126,7 +128,7 @@ def derive_workflow_requirements(document: object) -> WorkflowRequirements:
     unattributed: list[str] = []
     for node_type in sorted(used_types):
         stamp = _object(stamped_nodes.get(node_type, {}), f"stamp for {node_type}")
-        pack = stamp.get("pack")
+        pack = (provider(node_type) if provider else None) or stamp.get("pack")
         if not isinstance(pack, str) or not pack:
             unattributed.append(node_type)
             continue
@@ -146,7 +148,10 @@ def derive_workflow_requirements(document: object) -> WorkflowRequirements:
 
 
 def project_requirements(
-    workflows: Iterable[object], *, additions: WorkflowRequirements | None = None
+    workflows: Iterable[object],
+    *,
+    additions: WorkflowRequirements | None = None,
+    provider: Callable[[str], str | None] | None = None,
 ) -> WorkflowRequirements:
     """Union workflow needs and explicit user additions without changing documents.
 
@@ -159,7 +164,7 @@ def project_requirements(
     ports: set[tuple[str, str, str]] = set()
     for requirements in (
         additions or WorkflowRequirements(),
-        *(derive_workflow_requirements(doc) for doc in workflows),
+        *(derive_workflow_requirements(doc, provider=provider) for doc in workflows),
     ):
         for pack in requirements.packs:
             previous = packs.get(pack.pack)

@@ -463,6 +463,12 @@ def test_public_plan_is_read_only_project_filtered_and_verified(
             shared = json.loads(json.dumps(workflow()))
             saved = shared["environment"]["packs"]["tools-b"]
             saved.update(version="0.0.1", source="https://untrusted.invalid")
+            shared["environment"]["nodes"]["b.save"] = {"pack": "retired"}
+            response = await client.post(
+                "/api/workflows/plan", json={**body, "workflows": [shared]}
+            )
+            renamed = await response.json()
+            assert renamed["packs"] == renamed["errors"] == []
             node = shared["graphs"]["nested"]["nodes"]["two"]
             node["values"]["sampler"] = "removed"
             response = await client.post(
@@ -920,14 +926,15 @@ def test_managed_project_keeps_older_provider_and_checks_actual_catalog(tmp_path
         store = LibraryStore(helper)
         for version, kind in (("1.0.0", "shout"), ("2.0.0", "tally"), ("0.0.1", "removed")):
             node = f"{pack}.{kind}"
+            author = "retired" if kind == "shout" else pack
             data = json.dumps(
                 {
                     "format": "dinkster-workflow",
                     "formatVersion": 1,
                     "graphs": {"main": {"nodes": {"n": {"type": node, "values": {"text": "hi"}}}}},
                     "environment": {
-                        "packs": {pack: {"version": version}},
-                        "nodes": {node: {"pack": pack}},
+                        "packs": {author: {"version": version}},
+                        "nodes": {node: {"pack": author}},
                     },
                 }
             ).encode()

@@ -48,6 +48,8 @@ from .workflow_requirements import (
 
 def load_project_requirements(
     root: Path,
+    *,
+    manifests: tuple[PackManifest, ...] = (),
 ) -> tuple[WorkflowRequirements, tuple[dict[str, object], ...]]:
     """Snapshot explicitly registered scoped records and verified local bytes.
 
@@ -111,7 +113,19 @@ def load_project_requirements(
                 ).read_bytes()
                 documents.append(json.loads(data))
                 records.append(record)
-            requirements = project_requirements(documents, additions=explicit)
+
+            def provider(node: str) -> str | None:
+                owners = {
+                    canonical_name(manifest.name)
+                    for manifest in manifests
+                    for part in (manifest, *manifest.parts)
+                    if any(claim_covers(claim, node) for claim in part.namespaces)
+                }
+                if len(owners) > 1:
+                    raise RequirementError(f"ambiguous target providers for node {node}")
+                return next(iter(owners), None)
+
+            requirements = project_requirements(documents, additions=explicit, provider=provider)
             for record in records:
                 raw = helper.call("workflows.read", scope=record["scope"], id=record["id"])[
                     "record"
@@ -164,14 +178,11 @@ def plan_project_requirements(
         if selected is None:
             raise RequirementError("custom workflow target requires a snapshot")
         device = generation_device(selected, variant)
-    requirements, inputs = load_project_requirements(root)
     installed = (
         Lockfile.from_record_json(read_text(source_generation / "dinkster.lock", "utf-8"))
         if source_generation is not None
         else Lockfile()
     )
-    if requirements.packs and catalog_lock is None:
-        raise RequirementError("trusted target pack catalog is unavailable; supply --catalog-lock")
     target = (
         Lockfile.from_record_json(read_text(catalog_lock, "utf-8"))
         if catalog_lock is not None
@@ -193,6 +204,9 @@ def plan_project_requirements(
                         f"target manifest identity does not match pack {pack.pack}"
                     )
                 manifests[pack.pack] = manifest
+    requirements, inputs = load_project_requirements(root, manifests=tuple(manifests.values()))
+    if requirements.packs and catalog_lock is None:
+        raise RequirementError("trusted target pack catalog is unavailable; supply --catalog-lock")
     declared = PackAssetCatalog()
     declared.replace_all((pack, None, manifest.assets) for pack, manifest in manifests.items())
     library = project_library(root)
@@ -298,8 +312,12 @@ def apply_project_requirements(
     ):
         raise RequirementError("target catalog changed; request a new plan")
 
+    manifests = tuple(
+        load_manifest(path) for path in dict.fromkeys(spec.manifest for spec in specs)
+    )
+
     def checked_requirements() -> WorkflowRequirements:
-        requirements, inputs = load_project_requirements(root)
+        requirements, inputs = load_project_requirements(root, manifests=manifests)
         if requirements.to_wire() != current["requirements"] or list(inputs) != current["inputs"]:
             raise RequirementError("project workflow inputs changed; request a new plan")
         return requirements
@@ -337,8 +355,7 @@ def apply_project_requirements(
     declared = PackAssetCatalog()
     declared.replace_all(
         (canonical_name(manifest.name), manifest.path.parent, manifest.assets)
-        for spec in specs
-        for manifest in (load_manifest(spec.manifest),)
+        for manifest in manifests
     )
 
     def revalidate(_source: AssetSource | None = None, _size: int = 0) -> None:

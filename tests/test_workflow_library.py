@@ -3696,15 +3696,8 @@ def test_saved_workflow_updates_project_needs(tmp_path: Path) -> None:
             assert record["project"] == "default"
             needs = await (await client.get("/api/projects/default/needs")).json()
             assert needs == {
-                "packs": [
-                    {
-                        "pack": "tools",
-                        "version": "1.2.3",
-                        "artifactDigest": None,
-                        "source": None,
-                        "publisher": None,
-                    }
-                ],
+                # The live core provider owns test.echo despite the saved tools stamp.
+                "packs": [],
                 "extra": ["core"],
                 "unknown": [],
                 "installed": [{"pack": "core", "version": None}],

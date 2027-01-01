@@ -1082,6 +1082,8 @@
   `/api/workflows/plan` accepts `workflows`, `variant`, optional `project`, and
   optional digest-keyed `assetSources` URL lists. Saved pack versions describe
   the author's installation. Different stamps can coexist in one project.
+  When a node moves between packs, project needs follow the live provider of
+  its ID. Provisioning checks trusted target claims and then the actual catalog.
   Missing workflow packs have `version: null`. Check the named node in a trusted
   pack before installing. The live plan checks node ownership, availability,
   static input and output names and published combo choices. An older provider can work;

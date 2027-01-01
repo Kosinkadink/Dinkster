@@ -116,10 +116,15 @@ def add_workflow_requirement_routes(
             if isinstance(consent, str):
                 raise RequirementError(consent)
             _, hinted = consent
-            requirements = project_requirements(cast("list[object]", workflows))
+            state = request.app[STATE_KEY]
+            requirements = project_requirements(
+                cast("list[object]", workflows),
+                provider=lambda node: (
+                    state.node_packs.get(node, "core") if node in state.schemas else None
+                ),
+            )
         except (ValueError, OSError, AssetError, MountsError) as exc:
             raise invalid_request(str(exc)) from exc
-        state = request.app[STATE_KEY]
         installed = {pack: info.version or None for pack, info in state.packs.items()}
         declared = manifests()
         problems = node_problems(
