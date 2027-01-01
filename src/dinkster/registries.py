@@ -1363,7 +1363,7 @@ def plan_registry_changes(
 ) -> tuple[Lockfile, tuple[PackLock, ...]]:
     """Inspect published replacements, retaining every unselected source verbatim."""
     if selections and updates is not None:
-        raise InstallError("exact selections and compatible updates are mutually exclusive")
+        raise InstallError("pack selections and updates are mutually exclusive")
     current = {entry.pack: entry for entry in installed.packs}
     requested: dict[str, str | None] = {}
     if updates is not None:
@@ -1382,15 +1382,19 @@ def plan_registry_changes(
             requested[name] = None
     else:
         for raw in selections:
-            parsed = parse_registry_spec(raw)
-            if parsed is None or raw != f"{parsed[0]}@{parsed[1]}":
-                raise InstallError("installation requires canonical PACK@VERSION selections")
+            parsed = parse_install_selection(raw)
+            if parsed is None:
+                raise InstallError(
+                    "installation requires canonical PACK@VERSION or PACK@compatible"
+                )
             name, version = parsed
+            if version is None and name in current:
+                raise InstallError(f"{name}: already installed; review a replacement explicitly")
             if name in requested:
                 raise InstallError(f"{name}: selections require a distinct pack")
             requested[name] = version
         if not requested:
-            raise InstallError("installation requires at least one exact selection")
+            raise InstallError("installation requires at least one selection")
     replacements: list[LockedPack] = []
     failures: list[str] = []
     for name, version in requested.items():
@@ -1408,11 +1412,10 @@ def plan_registry_changes(
             if selected is not None and registry.endpoint != selected.endpoint:
                 raise InstallError("selection cannot change the installed registry")
             if version is None:
-                assert previous is not None
                 entry = resolve_compatible_release(
                     registry,
                     name,
-                    previous.version,
+                    previous.version if previous is not None else "0.dev0",
                     engine_version,
                     engine_packages=engine_packages,
                     markers=markers,
@@ -1673,6 +1676,16 @@ def browse_templates(
         templates=tuple(templates),
         cursor=_page_cursor(fields, registry, "the template catalog"),
     )
+
+
+def parse_install_selection(raw: str) -> tuple[str, str | None] | None:
+    """Only the reviewed registry planner accepts an unpinned addition."""
+    name, _, version = raw.rpartition("@")
+    if validate_name(name) is not None or canonical_name(name) != name:
+        return None
+    if version == "compatible":
+        return name, None
+    return parse_registry_spec(raw)
 
 
 def parse_registry_spec(raw: str) -> tuple[str, str] | None:

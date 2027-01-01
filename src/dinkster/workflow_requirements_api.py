@@ -10,11 +10,13 @@ from typing import cast
 
 from aiohttp import web
 from dinkster_assets import AssetError, AssetRef, AssetSource, MountsError, RemoteSource
+from dinkster_schema import AssetWidget
 from dinkster_server import LIBRARY_KEY, STATE_KEY, ServerLibrary, principal_for
 from dinkster_server.preflight import parse_asset_consent
 from dinkster_server.projects import validate_project
 from dinkster_server.routes.execution import PLAN_WORKFLOW_KEY, plan_routes
 from dinkster_store.http_endpoints import EndpointError, install_routes, invalid_request
+from dinkster_values.asset_folders import use_asset_folders
 from dinkster_workers import PackManifest
 
 from .mounts_api import MOUNTS_KEY, MountService
@@ -25,6 +27,7 @@ from .workflow_requirements import (
     RequirementError,
     generation_device,
     manifest_unavailability,
+    node_problems,
     plan_workflow_requirements,
     project_requirements,
 )
@@ -113,17 +116,31 @@ def add_workflow_requirement_routes(
             if isinstance(consent, str):
                 raise RequirementError(consent)
             _, hinted = consent
-            requirements = project_requirements(cast("list[object]", workflows))
+            state = request.app[STATE_KEY]
+            requirements = project_requirements(
+                cast("list[object]", workflows),
+                provider=lambda node: (
+                    state.node_packs.get(node, "core") if node in state.schemas else None
+                ),
+            )
         except (ValueError, OSError, AssetError, MountsError) as exc:
             raise invalid_request(str(exc)) from exc
-        state = request.app[STATE_KEY]
         installed = {pack: info.version or None for pack, info in state.packs.items()}
         declared = manifests()
+        problems = node_problems(
+            requirements,
+            state.schemas,
+            state.node_packs,
+            state.choices,
+            state.engine.pin_execution().node_unavailability,
+        )
 
         def unavailable(pack: PackRequirement) -> str | None:
             manifest = declared.get(pack.pack)
-            if manifest is None or installed.get(pack.pack) != pack.version:
-                return "saved-version manifest is unavailable for compatibility planning"
+            if pack.pack not in installed:
+                return None  # The missing node diagnostic names the required provider.
+            if manifest is None:
+                return "check the installed pack manifest before running"
             return manifest_unavailability(pack, manifest, cast("str", variant), device=device)
 
         def sources(digest: str) -> list[AssetSource]:
@@ -141,6 +158,33 @@ def add_workflow_requirement_routes(
             return leads
 
         mounts = request.app.get(MOUNTS_KEY)
+        # A filename alone is not a digest or permission to download a model.
+        named: set[tuple[str, str, str]] = set()
+        for node, values in requirements.instances:
+            schema = state.schemas.get(node)
+            if schema is None:
+                continue
+            for spec in schema.inputs:
+                widget = spec.widget
+                if not isinstance(widget, AssetWidget) or not widget.kind.startswith("model/"):
+                    continue
+                name = values.get(spec.id)
+                if isinstance(name, str) and name:
+                    named.add((node, widget.kind, name))
+        if named:
+            context = (
+                mounts.project_context(cast(str, project))
+                if mounts is not None and project is not None
+                else None
+            )
+            with use_asset_folders(context):
+                for node, kind, name in sorted(named):
+                    try:
+                        if mounts and await asyncio.to_thread(mounts.table.bind_name, name, kind):
+                            continue
+                    except (AssetError, OSError):
+                        pass
+                    problems.append(f"node {node}: select {name!r} in a project {kind} folder")
         plan = await asyncio.to_thread(
             plan_workflow_requirements,
             requirements,
@@ -151,6 +195,7 @@ def add_workflow_requirement_routes(
             sources_for=sources,
             pack_unavailable=unavailable,
         )
+        plan = replace(plan, errors=(*plan.errors, *problems))
         return web.json_response(plan.to_wire(), headers={"Cache-Control": "no-store"})
 
     app[PLAN_WORKFLOW_KEY] = handle_plan

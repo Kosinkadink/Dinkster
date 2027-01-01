@@ -83,7 +83,12 @@ def workflow_facts(
             if not isinstance(raw_stamp, dict):
                 return None
             pack = cast("dict[str, object]", raw_stamp).get("pack")
-            if pack is None and node_packs is not None and schema is not None:
+            # Project needs follow live ownership; saved document facts retain provenance.
+            if (
+                node_packs is not None
+                and schema is not None
+                and (not include_models or pack is None)
+            ):
                 pack = node_packs.get(node_type, "core")
             if not isinstance(pack, str) or not pack:
                 return None

@@ -256,6 +256,8 @@ def test_pack_install_uses_first_ingress_authority_without_replacing_agent_owner
                                 {**selection, "scope": "unknown"},
                                 {key: value for key, value in selection.items() if key != "scope"},
                                 {**selection, "packs": [{"pack": "./demo", "version": "1.0.0"}]},
+                                {**selection, "packs": [{"pack": "./demo", "version": None}]},
+                                {**selection, "packs": [{"pack": "demo", "version": "compatible"}]},
                                 {**selection, "packs": [{"pack": "demo", "version": "latest"}]},
                             ):
                                 refusal = await client.post(
