@@ -8,10 +8,12 @@ import json
 import secrets
 from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
+from typing import cast
 
 import aiohttp
 from aiohttp import web
 from dinkster_library import LibraryClient, LibraryError
+from dinkster_library._workflows import WORKFLOW_MEDIA_TYPE
 from dinkster_server.app import STATE_KEY
 from dinkster_server.auth import Principal, load_authenticator
 from dinkster_server.library import LIBRARY_KEY
@@ -25,12 +27,15 @@ from dinkster_supervisor.home_remote_access import RemoteAccessConsent
 
 from .development_home_runs import DevelopmentHomeRuns, InstalledHome, relay_origin
 from .development_home_workflow import DevelopmentWorkflow
+from .remote_home import _check_project
+from .services import resolve_services
 
 
 class InstalledRuns:
     def __init__(self, root: Path, identity: str, library: LibraryClient):
         self.root = root.resolve(strict=True)
-        self.identity = relay_origin(identity)
+        self.identity = relay_origin(identity, owned=True)
+        self.read_only = identity == resolve_services().identity_base
         self.library = library
         self.output_allowed: Callable[[str], str | None] = lambda _: None
         self.pending: tuple[str, str] | None = None
@@ -38,7 +43,7 @@ class InstalledRuns:
         self.discovery = asyncio.Event()
         self.relay: DevelopmentHomeRuns | None = None
         self.enrollment = HomeEnrollment(dinkster_home(), RemoteAccessConsent(dinkster_home()))
-        self.acl = self.root / "remote-run.toml"
+        self.acl = self.root / ("remote-workflows.json" if self.read_only else "remote-run.toml")
         self.approval = self.root / "remote-approval.json"
 
     async def authenticate(self, token: str) -> Principal | None:
@@ -63,7 +68,10 @@ class InstalledRuns:
         while True:
             try:
                 record = self.enrollment.active(self.identity)
-                if record and (self.acl.is_file() or (self.root / "remote-compute").is_dir()):
+                if record and (
+                    self.acl.is_file()
+                    or (not self.read_only and (self.root / "remote-compute").is_dir())
+                ):
                     await self._connect(app, record)
             except (OSError, ValueError, EndpointError, LibraryError, aiohttp.ClientError):
                 # A new connection never inherits the previous approval.
@@ -95,6 +103,15 @@ class InstalledRuns:
         home = InstalledHome(home_id, epoch, target, self.enrollment, self.output_allowed)
         approval: str | None = None
         acl = read_text(self.acl) if self.acl.is_file() else None
+        selection = json.loads(acl or "null") if self.read_only else None
+        if self.read_only and (
+            not isinstance(selection, dict)
+            or selection.get("enrollment") != record["id"]
+            or selection.get("subject") != record["subject"]
+            or not isinstance(selection.get("project"), str)
+            or not isinstance(selection.get("uid"), str)
+        ):
+            return
 
         def authorize() -> Principal | None:
             try:
@@ -102,9 +119,42 @@ class InstalledRuns:
                     approval is not None and read_text(self.approval) != approval
                 ):
                     return None
+                if selection is not None:
+                    return Principal(
+                        record["subject"],
+                        {"project:" + selection["uid"]: frozenset({"assets:read"})},
+                    )
                 return load_authenticator(self.acl).principal(record["subject"])
             except (ValueError, OSError):
                 return None
+
+        def workflows(message: Mapping[str, object]) -> dict[str, object]:
+            if (
+                selection is None
+                or message.get("project") != selection["project"]
+                or message.get("expectedProjectUid") != selection["uid"]
+            ):
+                raise EndpointError(403, "project-refused", "Choose the authorized project")
+            project, uid = selection["project"], selection["uid"]
+            try:
+                _check_project(self.library, project, uid)
+                page = self.library.call(
+                    "records.list",
+                    scope="local",
+                    project=project,
+                    mediaType=WORKFLOW_MEDIA_TYPE,
+                    limit=100,
+                )
+                _check_project(self.library, project, uid)
+            except (LibraryError, ValueError):
+                raise EndpointError(409, "project-changed", "Project changed") from None
+            rows = [
+                {k: row[k] for k in ("id", "name", "revision")}
+                for row in cast(list[dict], page["records"])
+            ]
+            if page.get("cursor") or len(json.dumps(rows)) > 9800:
+                raise EndpointError(413, "list-too-large", "Workflow list too large")
+            return {"workflows": rows, "expectedProjectUid": uid}
 
         relay = DevelopmentHomeRuns(
             home,
@@ -114,7 +164,15 @@ class InstalledRuns:
             authorized_installations=lambda: frozenset({installation_id(self.root)}),
             job_for_run=lambda rid: app[STATE_KEY].queue.job_for_run(rid),
             offline_nodes=frozenset(),
+            saved_workflows=workflows if selection is not None else None,
         )
+        if self.read_only:
+            self.relay = relay
+            while authorize() and home.ready() and self.enrollment.permits(record):
+                await relay.step()
+                await asyncio.sleep(0.25)
+            return
+
         from .shared_compute import dispatch_compute
 
         relay.compute = lambda operation, message: dispatch_compute(
