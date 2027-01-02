@@ -81,6 +81,49 @@ def _asymmetric_uint8_image(
     return ((b * 41 + y * 11 + x * 5 + c * 67) % 256).astype(np.uint8)
 
 
+def test_quantize_exact_rgb8_and_validation() -> None:
+    pixels = np.array([[[[1, 2, 3], [2, 2, 3], [3, 2, 3]]]], dtype=np.uint8)
+    palette = [[3, 2, 3], [1, 2, 3]]
+    image = edited_image_from_array(pixels)
+    edited = image.with_edit({"op": "quantize", "palette": palette})
+    palette.clear()
+    np.testing.assert_array_equal(
+        materialize_media(edited, normalize=False), pixels[:, :, [0, 2, 2]]
+    )
+    for invalid in ([], [[True, 0, 0]], [[1, 2]], [[0, 0, 256]], [[0, 0, 0]] * 257):
+        with pytest.raises(ValueError):
+            image.with_edit({"op": "quantize", "palette": invalid})
+    with pytest.raises(ValueError, match="dither"):
+        image.with_edit({"op": "quantize", "palette": [[1, 2, 3]], "dither": "bayer-3"})
+    with pytest.raises(ValueError, match="IMAGE"):
+        edited_mask_from_array(pixels[..., 0]).with_edit({"op": "quantize", "palette": [[1, 2, 3]]})
+
+
+@pytest.mark.parametrize(
+    "dither", ["none", "floyd-steinberg", "bayer-2", "bayer-4", "bayer-8", "bayer-16"]
+)
+def test_quantize_serialized_rgba_window(dither: str) -> None:
+    from dinkster_values import decode_image_array, encode_image_array
+
+    pixels = _asymmetric_image(channels=4)
+    palette = [[15, 40, 100], [232, 201, 53], [33, 129, 176]]
+    edits = [
+        rotate_90_edit(1),
+        {"op": "quantize", "palette": palette, "dither": dither},
+        crop_edit(1, 3, 10, 14),
+    ]
+    expected = apply_media_edits_eager(pixels, edits)
+    edited = edited_image_from_array(pixels, edits=edits)
+    restored = decode_image_array(encode_image_array(edited))
+    with open_media_window(restored) as reader:
+        np.testing.assert_array_equal(reader.read(5, 2), expected[5:])
+        np.testing.assert_array_equal(np.concatenate(list(reader.iter_pixel_chunks())), expected)
+    np.testing.assert_array_equal(
+        expected[..., 3], np.rot90(pixels, -1, axes=(1, 2))[:, 3:17, 1:11, 3]
+    )
+    assert set(map(tuple, (expected[..., :3] * 255).reshape(-1, 3))) == set(map(tuple, palette))
+
+
 # ---------------------------------------------------------------------------
 # 1. Immutability, source sharing, and writable output isolation
 # ---------------------------------------------------------------------------

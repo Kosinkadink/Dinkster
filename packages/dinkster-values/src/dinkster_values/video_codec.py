@@ -584,6 +584,7 @@ def coerce_video(obj: object) -> dict[str, object]:
                     "crop",
                     "scale",
                     "resize",
+                    "quantize",
                     "frames",
                     "flip",
                     "rotate_90",
@@ -605,6 +606,10 @@ def coerce_video(obj: object) -> dict[str, object]:
                     params["pick"] = dict(mapping(params["pick"], "pick"))
             elif key in {"scale", "resize"} and "pad_color" in params:
                 params["pad_color"] = list(cast("list[object]", params["pad_color"]))
+            elif key == "quantize":
+                from .media_edits import validate_quantize
+
+                params = validate_quantize(params)
             elif key == "flip":
                 from .media_edits import validate_flip
 
@@ -712,6 +717,10 @@ def edit_video(obj: object, edit: Mapping[str, object]) -> dict[str, object]:
             frames = dict(mapping(normalized["frames"], "frames"))
             frames["fps"] = float(seconds(frames.get("fps", 0), "fps"))
             normalized["frames"] = frames
+        elif "quantize" in normalized:
+            from .media_edits import validate_quantize
+
+            normalized["quantize"] = validate_quantize(mapping(normalized["quantize"], "quantize"))
         elif "flip" in normalized:
             from .media_edits import validate_flip
 

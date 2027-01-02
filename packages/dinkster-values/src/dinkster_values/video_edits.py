@@ -14,6 +14,7 @@ from .media_edits import (
     rotate_90_dimensions,
     validate_crop,
     validate_flip,
+    validate_quantize,
     validate_resize,
     validate_rotate_90,
 )
@@ -432,6 +433,7 @@ def effective_video_facts(
             "crop",
             "scale",
             "resize",
+            "quantize",
             "concat",
             "frames",
             "flip",
@@ -470,6 +472,8 @@ def effective_video_facts(
         elif op == "resize":
             resize, _ = validate_resize(width, height, mapping(edit[op], "resize"))
             width, height = cast(int, resize["width"]), cast(int, resize["height"])
+        elif op == "quantize":
+            validate_quantize(mapping(edit[op], "quantize"))
         elif op == "flip":
             validate_flip(mapping(edit[op], "flip"))
         elif op == "rotate_90":

@@ -432,7 +432,7 @@ def _timed_frames(
                 end = start + length if length is not None else (start + req if req else None)
                 trim_windows.append((start, end))
                 cur_duration = length
-            elif any(k in tr for k in ("crop", "scale", "resize", "flip", "rotate_90")):
+            elif any(k in tr for k in ("crop", "scale", "resize", "flip", "rotate_90", "quantize")):
                 if not raw:
                     spatial_ops.append(tr)
             else:

@@ -47,7 +47,7 @@ RESIZE_FITS = frozenset({"stretch", "crop", "pad"})
 REPEAT_ORDERS = frozenset({"whole_batch", "each_frame"})
 MASK_INTERPRETATIONS = frozenset({"soft", "categorical"})
 MEDIA_EDIT_OPS = frozenset(
-    {"crop", "flip", "rotate_90", "resize", "select_range", "reverse", "repeat"}
+    {"crop", "flip", "rotate_90", "resize", "quantize", "select_range", "reverse", "repeat"}
 )
 
 __all__ = [
@@ -423,6 +423,33 @@ def validate_repeat(
     return {"times": times, "order": order}, new_batch
 
 
+def validate_quantize(params: Mapping[str, object]) -> dict[str, object]:
+    palette = params.get("palette")
+    if set(params) - {"palette", "dither"} or not isinstance(palette, (list, tuple)):
+        raise ValueError("quantize requires a palette and optional dither")
+    rows = cast("Sequence[object]", palette)
+    if not 1 <= len(rows) <= 256:
+        raise ValueError("quantize palette must contain 1 to 256 colors")
+    colors: list[list[int]] = []
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(cast("Sequence[object]", row)) != 3:
+            raise ValueError("quantize palette entries must be RGB8 triples")
+        colors.append(
+            [_int(c, "RGB8 channel", minimum=0, maximum=255) for c in cast("Sequence[object]", row)]
+        )
+    dither = params.get("dither", "none")
+    if not isinstance(dither, str) or dither not in {
+        "none",
+        "floyd-steinberg",
+        "bayer-2",
+        "bayer-4",
+        "bayer-8",
+        "bayer-16",
+    }:
+        raise ValueError("unsupported quantize dither")
+    return {"palette": colors, "dither": dither}
+
+
 def validate_media_edit(
     raw: object,
     *,
@@ -439,6 +466,10 @@ def validate_media_edit(
         raise ValueError(f"unsupported media edit op: {op!r}")
     params = {k: v for k, v in edit.items() if k != "op"}
 
+    if op == "quantize":
+        if is_mask:
+            raise ValueError("quantize requires an IMAGE")
+        return {"op": op, **validate_quantize(params)}, batch, height, width, mask_interpretation
     if op == "crop":
         validated = validate_crop(width, height, params)
         return (
@@ -549,6 +580,8 @@ def effective_media_facts(
             mask_interpretation=cur_interp,
         )
         canonical_edits.append(canonical)
+        if canonical["op"] == "quantize" and channels not in (3, 4):
+            raise ValueError("quantize requires RGB or RGBA")
         frame_pixels = cur_h * cur_w
         if canonical.get("method") == "bislerp":
             # Horizontal gathers span input height by target width. Each pass
@@ -1094,6 +1127,70 @@ def apply_resize_array(
     return padded
 
 
+def apply_quantize_array(frames: Any, params: Mapping[str, object], *, premultiplied: bool) -> Any:
+    """Map RGB independently per frame, retaining native storage and alpha."""
+    np = _numpy()
+    colors = np.asarray(params["palette"], dtype=np.uint8)
+    dither = str(params["dither"])
+    scale = np.iinfo(frames.dtype).max if np.issubdtype(frames.dtype, np.integer) else 1
+    result = frames.copy()
+    for frame, output in zip(frames, result, strict=True):
+        rgb = frame[..., :3].astype(np.float32, order="C")
+        rgb /= scale
+        alpha = None
+        if premultiplied and frame.shape[-1] == 4:
+            alpha = frame[..., 3:].astype(np.float32) / scale
+            np.divide(rgb, alpha, out=rgb, where=alpha != 0)
+        np.clip(rgb, 0, 1, out=rgb)
+        rgb *= 255
+        if dither == "none":
+            # Drop the common pixel norm from squared distances. Integer
+            # arithmetic and argmin break exact ties in palette order.
+            centers = colors.astype(np.int32)
+            norms = (centers * centers).sum(axis=1, dtype=np.int32)
+            weights = -2 * centers.T.copy()
+            points = rgb.reshape(-1, 3)
+            for start in range(0, len(points), 4096):
+                block = points[start : start + 4096]
+                distances = block.astype(np.int32) @ weights
+                distances += norms
+                block[:] = colors[distances.argmin(axis=1)]
+        else:
+            from PIL import Image
+
+            table = Image.new("P", (1, 1))
+            table.putpalette(colors.tobytes())
+            if dither.startswith("bayer-"):
+                order = int(dither.split("-")[1])
+                matrix = np.zeros((1, 1), dtype=np.float32)
+                while len(matrix) < order:
+                    quotient = (2 * len(matrix)) ** 2
+                    matrix *= quotient
+                    matrix = (
+                        np.block([[matrix - 1.5, matrix + 0.5], [matrix + 1.5, matrix - 0.5]])
+                        / quotient
+                    )
+                offsets = matrix * (512 / len(colors)) + 0.5
+                np.floor(rgb, out=rgb)
+                for y in range(order):
+                    for x in range(order):
+                        rgb[y::order, x::order] += offsets[y, x]
+                np.clip(rgb, 0, 255, out=rgb)
+            mode = Image.Dither.FLOYDSTEINBERG if dither == "floyd-steinberg" else Image.Dither.NONE
+            rgb[:] = np.asarray(
+                Image.fromarray(rgb.astype(np.uint8))
+                .quantize(palette=table, dither=mode)
+                .convert("RGB")
+            )
+        rgb /= 255
+        if alpha is not None:
+            rgb *= alpha
+        if scale != 1:
+            np.rint(rgb * scale, out=rgb)
+        output[..., :3] = rgb
+    return result
+
+
 def apply_spatial_edits(
     frames: Any,
     edits: Sequence[Mapping[str, object]],
@@ -1125,6 +1222,8 @@ def apply_spatial_edits(
             result = apply_rotate_90_array(result, cast(int, edit["clockwise"]), batched=True)
         elif op == "resize":
             result = apply_resize_array(result, edit, is_mask=is_mask, premultiplied=premultiplied)
+        elif op == "quantize":
+            result = apply_quantize_array(result, edit, premultiplied=premultiplied)
     return result
 
 
@@ -1196,6 +1295,8 @@ def apply_media_edits_eager(
             result = apply_rotate_90_array(result, cast(int, edit["clockwise"]), batched=True)
         elif op == "resize":
             result = apply_resize_array(result, edit, is_mask=is_mask, premultiplied=premultiplied)
+        elif op == "quantize":
+            result = apply_quantize_array(result, edit, premultiplied=premultiplied)
         elif op == "select_range":
             start = cast(int, edit["start"])
             stop = cast("int | None", edit["stop"])

@@ -572,6 +572,7 @@ class VideoRecipeSource:
                     "crop",
                     "scale",
                     "resize",
+                    "quantize",
                     "flip",
                     "rotate_90",
                     "trim",
@@ -1094,6 +1095,8 @@ def edited_image_from_video(
                 resize_op["pad_color"] = list(cast("Sequence[float]", params["pad_color"]))
             translated_edits.append(resize_op)
             cur_w, cur_h = out_w, out_h
+        elif "quantize" in edit:
+            translated_edits.append({"op": "quantize", **mapping(edit["quantize"], "quantize")})
         elif "resize" in edit:
             params = mapping(edit["resize"], "resize")
             translated_edits.append({"op": "resize", **params})
@@ -1585,7 +1588,9 @@ class MediaWindowReader:
             self._source_storage = value.storage_dtype
             self._max_stage_frame_pixels = value.max_stage_frame_pixels
             self._spatial_edits = tuple(
-                e for e in value.edits if e["op"] in ("crop", "flip", "rotate_90", "resize")
+                e
+                for e in value.edits
+                if e["op"] in ("crop", "flip", "rotate_90", "resize", "quantize")
             )
             if isinstance(value.source, VideoFileSource):
                 rotation = int(cast(float, value.source.probe.get("rotation", 0)))
@@ -2004,7 +2009,8 @@ class MediaWindowReader:
         source = value.source if value is not None else None
         # Video decoders and nonseparable kernels retain their whole-frame contract.
         if (source is not None and not isinstance(source, ArrayPixelSource)) or any(
-            e["op"] == "resize"
+            e["op"] == "quantize"
+            or e["op"] == "resize"
             and (e["kernel"] != "torch" or e["fit"] != "stretch" or e["method"] == "bislerp")
             for e in self._spatial_edits
         ):

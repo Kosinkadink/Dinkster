@@ -2872,6 +2872,60 @@ def test_temporal_video_edits_preserve_irregular_timing_and_trimmed_audio(
     )
 
 
+@pytest.mark.parametrize(
+    "dither", ["none", "floyd-steinberg", "bayer-2", "bayer-4", "bayer-8", "bayer-16"]
+)
+def test_quantize_video_serialized_windows_and_timing(dither: str) -> None:
+    from dinkster_values import (
+        apply_media_edits_eager,
+        decode_image_array,
+        encode_image_array,
+        open_media_window,
+    )
+    from dinkster_video_runtime.runtime import iter_video_audio
+
+    encoded, frames = _vfr_audio_clip()
+    base = video_from_source(encoded)
+    params = {"palette": [[30, 40, 50], [99, 122, 166], [220, 200, 211]], "dither": dither}
+    restored = decode_video(encode_video(edit_video(base, {"quantize": params})))
+    expected = apply_media_edits_eager(frames, [{"op": "quantize", **params}])
+    pictures = list(iter_video_pixels(restored))
+    assert [t for t, _ in pictures] == [Fraction(ms, 1000) for ms in (0, 40, 140, 190, 350)]
+    np.testing.assert_array_equal(np.stack([p for _, p in pictures]), expected)
+    image = disassemble_video(restored, deferred=True, audio=False)["images"]
+    with open_media_window(decode_image_array(encode_image_array(image))) as reader:
+        np.testing.assert_array_equal(reader.read(3, 2), expected[3:])
+    assert effective_video_facts(restored)["duration"] == effective_video_facts(base)["duration"]
+    assert [(t, f.to_ndarray().tobytes()) for t, f in iter_video_audio(restored)] == [
+        (t, f.to_ndarray().tobytes()) for t, f in iter_video_audio(base)
+    ]
+
+
+def test_quantize_component_video_retains_exact_clock_and_alpha() -> None:
+    from dinkster_values import EditedImage, open_media_window
+    from dinkster_video_runtime.runtime import iter_video_audio
+
+    rate = Fraction(30000, 1001)
+    rgba = np.random.default_rng(42).random((30, 8, 12, 4), dtype=np.float32)
+    pcm = np.arange(48048, dtype=np.float32)[None, None] / 48048
+    base = assemble_video(rgba, fps=rate, audio={"waveform": pcm, "sample_rate": 48000})
+    mapped = edit_video(base, {"quantize": {"palette": [[0, 255, 0]]}})
+    restored = decode_video(encode_video(mapped))
+    facts = effective_video_facts(restored)
+    assert facts["fps"] == rate and facts["duration"] == Fraction(1001, 1000)
+    pictures = list(iter_video_pixels(restored))
+    assert [t for t, _ in pictures] == [i / rate for i in range(30)]
+    rgba[..., :3] = [0, 1, 0]
+    np.testing.assert_array_equal(np.stack([p for _, p in pictures]), rgba)
+    image = disassemble_video(restored, deferred=True, audio=False)["images"]
+    assert isinstance(image, EditedImage)
+    with open_media_window(image) as reader:
+        np.testing.assert_array_equal(reader.read(28, 2), rgba[28:])
+    np.testing.assert_array_equal(
+        np.concatenate([f.to_ndarray() for _, f in iter_video_audio(restored)], axis=1), pcm[0]
+    )
+
+
 def test_video_flip_and_quarter_turns_preserve_vfr_timestamps_and_audio() -> None:
     from dinkster_values import (
         apply_media_edits_eager,

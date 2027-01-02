@@ -26,6 +26,7 @@ from dinkster_values import (
     audio_from_source,
     coerce_video,
     copy_media_semantics,
+    edited_image_from_array,
     edited_image_from_video,
     effective_audio_facts,
     effective_video_facts,
@@ -41,6 +42,7 @@ from dinkster_values.media_edits import (
     MEDIA_INLINE_LIMIT,
     FFmpegFrameResize,
     apply_flip_array,
+    apply_quantize_array,
     apply_resize_array,
     apply_rotate_90_array,
     validate_flip,
@@ -386,7 +388,7 @@ def _plan(value: Mapping[str, object], *, audio: bool = False) -> list[_Segment]
             params = validate_rotate_90(mapping(edit["rotate_90"], "rotate_90"))
             if params["clockwise"] != 0:
                 segments = [replace(s, spatial=(*s.spatial, edit)) for s in segments]
-        elif "resize" in edit:
+        elif "resize" in edit or "quantize" in edit:
             segments = [replace(s, spatial=(*s.spatial, edit)) for s in segments]
         else:
             facts = effective_video_facts(current)
@@ -591,6 +593,10 @@ def _transform(
         elif "rotate_90" in edit:
             rot_params = validate_rotate_90(mapping(edit["rotate_90"], "rotate_90"))
             array = apply_rotate_90_array(array, rot_params["clockwise"], batched=False)
+        elif "quantize" in edit:
+            array = apply_quantize_array(
+                array[None], mapping(edit["quantize"], "quantize"), premultiplied=premultiplied
+            )[0]
         elif "resize" in edit:
             array = apply_resize_array(
                 array[None], mapping(edit["resize"], "resize"), premultiplied=premultiplied
@@ -1674,12 +1680,21 @@ def disassemble_video(
             "color_space": probe["color_space"],
         }
     if deferred and all(facts[key] is not None for key in ("duration", "fps", "frame_count")):
+        edits = cast(list[Mapping[str, object]], value["edits"])
         if (
             "components" in value
-            and not value["edits"]
-            and isinstance(mapping(value["components"], "components")["images"], EditedImage)
+            and all("quantize" in edit for edit in edits)
+            and (
+                edits
+                or isinstance(mapping(value["components"], "components")["images"], EditedImage)
+            )
         ):
-            edited = cast(EditedImage, mapping(value["components"], "components")["images"])
+            edited = edited_image_from_array(
+                mapping(value["components"], "components")["images"],
+                edits=[
+                    {"op": "quantize", **mapping(edit["quantize"], "quantize")} for edit in edits
+                ],
+            )
             return {
                 "images": edited,
                 **audio_output(cast(Fraction, facts["duration"])),
