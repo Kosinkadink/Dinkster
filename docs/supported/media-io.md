@@ -253,8 +253,12 @@
   source handle, and copy any selected arrays they retain. Iteration is forward
   decoding, not random access; it yields pixels only, not audio.
 - VIDEO values retain an encoded source or deferred components, rational
-  source probe facts, and ordered lazy trim, crop, scale, and restricted
+  source probe facts, and ordered lazy trim, crop, scale, palette mapping, and restricted
   identical-codec concat edits. Info and lazy edits do not decode frames.
+  IMAGE and VIDEO quantize edits use one ordered palette of 1 to 256 RGB8
+  triples. Exact nearest matching breaks ties in palette order. Bayer (2, 4,
+  8 or 16) and Floyd-Steinberg restart per frame. Alpha, presentation times
+  and audio stay unchanged.
   Public `concatenate_video` accepts one to 100 ordered VIDEO values, encodes
   component inputs to MKV, preserves compatible encoded inputs, and supports
   one optional complete AUDIO soundtrack. Later trims select the matching
