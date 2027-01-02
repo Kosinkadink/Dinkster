@@ -86,6 +86,11 @@ def _owner(args: argparse.Namespace, account: AccountSession) -> None:
             )
         if not all(is_digest(digest) for digest in args.model_digest):
             raise AccountError("Choose an exact model digest")
+        if args.model_digest:
+            if not args.project or not args.uid:
+                raise AccountError("Choose the lending --project and its exact --uid for models")
+            with LibraryClient(Path(library_root(root))) as library:
+                _check_project(library, args.project, args.uid)
         pin = installation_pin(
             root, enrollment, str(status["homeId"]), cast(int, status["selectionEpoch"])
         )
@@ -104,6 +109,8 @@ def _owner(args: argparse.Namespace, account: AccountSession) -> None:
         )
         grant = str(UUID(str(result["id"])))
         approval = {"pin": pin, "nodes": args.node, "models": args.model_digest}
+        if args.model_digest:
+            approval.update(project=args.project, uid=args.uid)
         atomic_write(approval_dir / grant, json.dumps(approval), mode=0o600)
         print(json.dumps(result))
         return

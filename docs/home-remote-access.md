@@ -213,6 +213,17 @@ those inputs. Identity temporarily holds the encrypted requests and replies;
 each must fit in 8 MiB including JSON and base64. The two machines need matching
 node interfaces. Files, models, credentials and paid services cannot be sent.
 
+The lending installation checks each node before invoking it. An offline pack
+opts in with a `shared_compute_v1` schema table. `scratch` and each entry of
+`outputs` (keyed by output ID) are formulas giving byte estimates. Use the
+numeric inputs, `<input>.pixels` (including the batch), `<input>.channels`,
+`<asset>.bytes` or positive integer facts from a resident loader's local
+`sharedComputeFacts` metadata. For example, an RGB float32 generator declares
+`width * height * batch_size * 12` output bytes. Count all temporary storage
+in scratch. The Home includes input and resident storage, sums all outputs and
+allows for array headers, optional metadata, JSON and base64 padding. Unknown
+estimates are refused. These are trusted estimates, not a memory sandbox.
+
 Keep the borrower's clock within one minute of Identity. A compute call uses
 a timestamped UUIDv7 and can start only within that window. Its reply remains
 available for up to five minutes. Identity clears payloads on acknowledgment
@@ -221,11 +232,15 @@ submission keys remain durable.
 
 To lend a model already indexed on this installation, approve both its loader
 and its consumer with `--node` and add `--model-digest blake3:...` for each
-exact file. Without a digest no model is approved. The workflow must select
+exact file. Also choose `--project PROJECT --uid UID` on the lending Home,
+even for the Default project. The project and UID stay in the local approval;
+the borrower's project is never requested. Recreate older model grants that
+lack this selection. Without a digest no model is approved. The workflow must select
 the same digest, not just a filename. A loader with one model input and one
 resident output runs alongside its consumer on the lending Home. The Home
-checks its default project's model folders, license permissions and actual
-file contents. Missing or changed files fail without download or staging.
+checks the selected project's identity, model visibility, enabled folders,
+license permissions and actual file contents. Missing or changed files fail
+without download or staging.
 
 The teammate signs in on their own ordinary QA installation, opens their local
 project and picks the shared worker in the Run menu. Select one worker for all

@@ -50,6 +50,7 @@ class ExecutionAdd(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="dev.execution.add",
+            tables={"shared_compute_v1": {"scratch": "0", "outputs": {"value": "32"}}},
             body=(Input("value", INT), Input("amount", INT, default=1), Output("value", INT)),
         )
 
