@@ -249,6 +249,19 @@ def test_home_setup_session_is_local_separate_and_lost_on_restart(tmp_path, monk
     )
     monkeypatch.setattr(InstalledRuns, "authenticate", bearer)
 
+    team = str(uuid4())
+    workflow = dict(id=str(uuid4()), team=team, project="film", record="b" * 32, revision=7)
+    compute = dict(id=str(uuid4()), team=team, label="Studio", compute=["paint"])
+    grants = [dict(workflow, email="sam@example.org"), dict(compute, email="lee@example.org")]
+
+    def shares(self, home, operation, *, share, **kwargs):
+        if operation == "unshare":
+            grants.remove(next(row for row in grants if row["id"] == str(share)))
+            return {"revoked": True}
+        return {"teams": [], "shares": grants}
+
+    monkeypatch.setattr(remote_home.AccountSession, "shared_workflow", shares)
+
     async def scenario():
         nonlocal subject
         home = Home(installations=lambda: frozenset(installation_roots(store)), stop=lambda _: None)
@@ -312,6 +325,31 @@ def test_home_setup_session_is_local_separate_and_lost_on_restart(tmp_path, monk
                         projects = (await (await post("projects")).json())["projects"]
                         assert any(p["project"] == "film" for p in projects)
                         assert (await (await post("status")).json())["signedIn"]
+                        expected = [
+                            dict(workflow, label="s***@example.org"),
+                            dict(
+                                id=compute["id"],
+                                team=team,
+                                label="l***@example.org",
+                                computeLabel="Studio",
+                                compute=["paint"],
+                            ),
+                        ]
+                        for index in (0, 1):
+                            listing = await post("shares")
+                            assert listing.status == 200, await listing.text()
+                            assert (await listing.json())["shares"] == expected
+                            removed = grants[index]
+                            response = await client.post(
+                                path,
+                                json={"operation": "unshare", "shareId": removed["id"]},
+                                headers=headers,
+                            )
+                            assert response.status == 200, await response.text()
+                            assert (await (await post("shares")).json())["shares"] == [
+                                expected[1 - index]
+                            ]
+                            grants.insert(index, removed)
                         assert (await post("revoke", Authorization="Bearer relay")).status == 403
                         assert (
                             await post("projects", Origin="https://elsewhere.example")
