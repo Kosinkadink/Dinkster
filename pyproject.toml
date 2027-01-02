@@ -1,6 +1,6 @@
 [project]
 name = "dinkster"
-version = "0.0.28"
+version = "0.0.30"
 description = "Local workflow engine, browser editor and command-line tools for image, video and audio generation"
 readme = { content-type = "text/markdown", text = """
 # Dinkster
@@ -23,8 +23,8 @@ dependencies = [
     "dinkster-aimdo==0.6.2",
     "comfy-kitchen==0.2.45",
     "cryptography>=44",
-    "dinkster-api==0.0.28",
-    "dinkster-engine==0.0.28",
+    "dinkster-api==0.0.30",
+    "dinkster-engine==0.0.30",
     "dinkster-token-verifier==0.1.2",
     "dinkster-supervisor",
     "opencv-contrib-python-headless>=5.0,<5.1",
