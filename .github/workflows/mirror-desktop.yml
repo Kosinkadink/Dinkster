@@ -1,0 +1,38 @@
+name: Mirror the qualified engine without changing channels
+on:
+  push:
+    branches: [mirror-grouped-0.0.30]
+permissions:
+  contents: read
+jobs:
+  mirror:
+    if: github.repository == 'Kosinkadink/Dinkster' && github.event.created && !github.event.deleted && github.run_attempt == '1' && github.ref == 'refs/heads/mirror-grouped-0.0.30'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: Kosinkadink/Dinkster-Environments
+          ref: 3e505bfcef03fa8b263ff92dd06a920ac028f6ed
+          path: .release/retention
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+        with:
+          version: '0.13.9'
+          python-version: '3.12.12'
+          enable-cache: false
+      - run: |
+          test "$(git -C .release/retention rev-parse HEAD)" = 3e505bfcef03fa8b263ff92dd06a920ac028f6ed
+          uv sync --locked --only-group release-publication
+          gh release download v0.0.30 --dir bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: .venv/bin/python -IBu scripts/mirror_desktop.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
