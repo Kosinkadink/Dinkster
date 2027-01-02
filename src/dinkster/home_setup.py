@@ -266,7 +266,7 @@ class _Setup:
         if not body.project or not body.uid:
             raise ValueError
         if op == "allow-project":
-            allow_project(runs.root, runs.library, subject, body.project, body.uid)
+            allow_project(runs.root, runs.library, subject, body.project, body.uid, allow_jobs=True)
             self.review = None
             return _reply(ok=True)
         _check_project(runs.library, body.project, body.uid)

@@ -95,6 +95,9 @@ class InstalledRuns:
         home = InstalledHome(home_id, epoch, target, self.enrollment, self.output_allowed)
         approval: str | None = None
         acl = read_text(self.acl) if self.acl.is_file() else None
+        owner = (
+            load_authenticator(self.acl).principal(record["subject"]) if acl is not None else None
+        )
 
         def authorize() -> Principal | None:
             try:
@@ -102,7 +105,7 @@ class InstalledRuns:
                     approval is not None and read_text(self.approval) != approval
                 ):
                     return None
-                return load_authenticator(self.acl).principal(record["subject"])
+                return owner
             except (ValueError, OSError):
                 return None
 
@@ -120,17 +123,23 @@ class InstalledRuns:
         relay.compute = lambda operation, message: dispatch_compute(
             relay, home, app[STATE_KEY], operation, message, app.get(LIBRARY_KEY)
         )
-        reader = DevelopmentWorkflow(relay, self.library) if acl is not None else None
+        reader = (
+            DevelopmentWorkflow(relay, self.library)
+            if owner and owner.allows("jobs:submit")
+            else None
+        )
         self.relay = relay
         challenge = ""
         pending = None
         while (
             home.ready()
             and self.enrollment.permits(record)
-            and self.acl.is_file() == (acl is not None)
+            and (read_text(self.acl) if self.acl.is_file() else None) == acl
         ):
             grant = await relay.step(reader)
             if grant and reader and approval is None:
+                if not authorize():
+                    return
                 if pending != grant:
                     pending = grant
                     challenge = secrets.token_hex(32)
