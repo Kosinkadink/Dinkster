@@ -18,6 +18,7 @@ from dinkster_store.primitives import filesystem_path, read_bytes
 from .environment_history import prepare_entry, publish_entry, record_failed_restore
 from .environment_runtime import (
     check_library_compatibility,
+    check_sampling_compatibility,
     engine_assignments,
     preserve_stopped_engine,
     require_idle,
@@ -25,6 +26,7 @@ from .environment_runtime import (
     stop_engine,
     validate_assignment,
 )
+from .environment_sandbox import read_sandbox_settings
 from .environment_state import (
     EnvironmentError,
     Generation,
@@ -234,6 +236,10 @@ def activate(root: Path, path: Path, *, revalidate: Callable[[], None]) -> None:
         generation = Generation.read(target_root / "build.json")
         if generation.number != journal.target or generation.drift(target_root):
             raise EnvironmentError("target snapshot is incomplete or has drift")
+        sandbox = (root / "pack-sandbox.json").exists() and read_sandbox_settings(root)[
+            "sandboxPacks"
+        ]
+        check_sampling_compatibility(target_root, generation, sandbox=sandbox)
         from .environment_tools import library_command
 
         manifest = target_root / "engine-manifest.json"

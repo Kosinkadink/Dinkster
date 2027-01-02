@@ -17,7 +17,7 @@ from urllib.request import urlopen
 import pytest
 from dinkster_assets import AssetRef, AssetVault, digest_bytes
 from dinkster_registry import LockedPack, Lockfile, build_artifact
-from dinkster_supervisor.environment_history import history
+from dinkster_supervisor.environment_history import attempts, history
 from dinkster_supervisor.environment_runtime import (
     engine_assignments,
     engine_status,
@@ -101,6 +101,11 @@ def _target(root: Path, number: int, *, helper: bool = False, overlap: bool = Tr
         if not overlap:
             document["capabilities"].remove("library-overlap/1")
         manifest.write_text(json.dumps(document))
+    _seal(target)
+    return target
+
+
+def _seal(target: Path) -> None:
     generation = Generation.read(target / "build.json")
     hashes = tuple(
         sorted(
@@ -112,7 +117,52 @@ def _target(root: Path, number: int, *, helper: bool = False, overlap: bool = Tr
     replace(generation, constraints=content_digest(target / "constraints.txt"), files=hashes).write(
         target / "build.json"
     )
-    return target
+
+
+@pytest.mark.parametrize(
+    ("name", "missing"),
+    [
+        ("dinkster-core", "samplers.KSampler"),
+        ("dinkster-sampling", "samplers.KSampler"),
+        ("dinkster-vision", "sample.sample"),
+        ("dinkster-vision-sdpose", "sample.sample"),
+    ],
+)
+def test_incompatible_sampling_cannot_start_or_replace_a_stopped_snapshot(
+    tmp_path: Path, name: str, missing: str
+) -> None:
+    _target(tmp_path, 1)
+    journal = begin_activation(tmp_path, 2, "restore", restored_from=1)
+    target = _target(tmp_path, 2)
+    entry = LockedPack(name, "0.0.1", "blake3:" + "a" * 64, "dinkster", (name,))
+    (target / "dinkster.lock").write_text(Lockfile.of([entry]).record_json())
+    process = target / "inference-process.json"
+    write_document(
+        process,
+        {
+            "format": "dinkster.inference-process/2",
+            "members": [name],
+            "environment": "inference/shared-inference",
+        },
+    )
+    for prefix in ("python", "inference/shared-inference"):
+        provider = target / prefix / "Lib/site-packages/dinkster_inference"
+        provider.mkdir(parents=True)
+        (provider / "samplers.py").write_text(
+            "" if prefix != "python" and missing == "samplers.KSampler" else "class KSampler: pass"
+        )
+        (provider / "sample.py").write_text(
+            "" if prefix != "python" and missing == "sample.sample" else "def sample(): pass"
+        )
+    _seal(target)
+    with pytest.raises(EnvironmentError, match=missing):
+        start_engine(tmp_path, 2, "main", free_port())
+    with pytest.raises(EnvironmentError, match=missing):
+        activate(tmp_path, journal, revalidate=lambda: None)
+    assert read_current(tmp_path) == 1
+    assert not target.exists()
+    assert attempts(tmp_path)[0]["restoredFrom"] == 1
+    assert not engine_status(tmp_path)
 
 
 @pytest.mark.parametrize(

@@ -67,7 +67,7 @@ import urllib.request
 import uuid
 import warnings
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
@@ -96,6 +96,7 @@ from packaging.utils import parse_wheel_filename
 from packaging.version import Version
 
 from .compatibility import requirement_conflicts
+from .sampling import SamplingMismatch, require_sampling_api
 from .transport import RegistryFetcher, http_registry_fetcher, read_registry_response
 
 DEFAULT_REGISTRIES_FILENAME = "registries.toml"
@@ -873,6 +874,7 @@ def resolve_compatible_release(
     base_id: str | None = None,
     timeout: float = DEFAULT_RESOLVE_TIMEOUT,
     index: StaticPackIndex | None = None,
+    admit: Callable[[LockedPack], LockedPack] | None = None,
 ) -> LockedPack:
     """Select the newest active compatible version from ONE registry, then pin its bytes.
 
@@ -883,7 +885,7 @@ def resolve_compatible_release(
     wanted_pack = canonical_name(pack)
     minimum_version = Version(minimum)
     target_engine = Version(engine_version)
-    selected: Version | None = None
+    candidates: list[Version] = []
     rejected: dict[Version, str] = {}
     minimum_engine: str | None = None
     subject = f"versions of {wanted_pack}"
@@ -934,13 +936,35 @@ def resolve_compatible_release(
             )
         if reasons:
             rejected[candidate] = "; ".join(reasons)
-        elif selected is None or candidate > selected:
-            selected = candidate
+        else:
+            candidates.append(candidate)
+    selected = None
+    for candidate in sorted(candidates, reverse=True):
+        pin = resolve_release(
+            registry,
+            wanted_pack,
+            str(candidate),
+            engine_version=engine_version,
+            engine_packages=engine_packages,
+            markers=markers,
+            timeout=timeout,
+            index=index,
+        )
+        try:
+            selected = admit(pin) if admit else pin
+        except InstallError as exc:
+            # Only a verified API mismatch permits another version, never a
+            # failed fetch, damaged archive or substituted identity.
+            if not isinstance(exc.__cause__, SamplingMismatch):
+                raise
+            rejected[candidate] = str(exc.__cause__)
+            continue
+        break
     explanations = [
         f"{wanted_pack}@{version} skipped: {rejected[version]}; "
         "upgrade the engine to use this version"
         for version in sorted(rejected, reverse=True)
-        if selected is None or version > selected
+        if selected is None or version > Version(selected.version)
     ]
     if skipped is not None:
         skipped.extend(explanations)
@@ -953,19 +977,12 @@ def resolve_compatible_release(
             f"compatible with engine {engine_version}{declaration}"
             + ("; " + "; ".join(explanations) if explanations else "")
         )
-    return resolve_release(
-        registry,
-        wanted_pack,
-        str(selected),
-        engine_version=engine_version,
-        engine_packages=engine_packages,
-        markers=markers,
-        timeout=timeout,
-        index=index,
-    )
+    return selected
 
 
-def registry_source_lock(selected: LockedPack, archive: Path, *, engine_version: str) -> LockedPack:
+def registry_source_lock(
+    selected: LockedPack, archive: Path, *, engine_version: str, target_prefix: Path | None = None
+) -> LockedPack:
     """Bind the selected release to its safely unpacked, digest-verified manifest.
 
     Preserve the registry's authenticated publishing principal. A manifest's
@@ -985,6 +1002,8 @@ def registry_source_lock(selected: LockedPack, archive: Path, *, engine_version:
             compatibility.require_engine(selected.pack, engine_version)
             if not manifest.publisher:
                 raise ValueError("archive manifest has no publisher")
+            if target_prefix is not None:
+                require_sampling_api(selected.pack, manifest.root, target_prefix)
             return replace(
                 selected,
                 claims=tuple(canonical_claim(claim) for claim in manifest.namespaces),
@@ -1039,6 +1058,7 @@ def prepare_registry_sources(
     artifacts: Path,
     *,
     engine_version: str,
+    target_prefix: Path | None = None,
     engine_packages: Mapping[str, str] | None = None,
     markers: Mapping[str, str] | None = None,
     skipped: list[str] | None = None,
@@ -1055,11 +1075,34 @@ def prepare_registry_sources(
     artifacts.mkdir(parents=True, exist_ok=True)
     index = index or StaticPackIndex()
     fetch = http_registry_fetcher(registry.endpoint, token=registry.token(), index=index)
+    api = (engine_packages or {}).get("dinkster-api", engine_version)
+
+    def admit(selected: LockedPack) -> LockedPack:
+        cached = pack_archive_path(artifacts, selected.artifact_digest)
+        if cached.exists():
+            return registry_source_lock(
+                selected, cached, target_prefix=target_prefix, engine_version=api
+            )
+        with tempfile.TemporaryDirectory(dir=artifacts, prefix="source-") as directory:
+            staged = Path(directory) / "pack.zip"
+            staged.write_bytes(fetch(selected))
+            entry = registry_source_lock(
+                selected, staged, target_prefix=target_prefix, engine_version=api
+            )
+            cached = pack_archive_path(
+                artifacts,
+                selected.artifact_digest,
+                label=pack_label(selected.pack, selected.version),
+            )
+            cached.parent.mkdir(parents=True, exist_ok=True)
+            replace_file(staged, cached, durable=False)
+            return entry
+
     entries: list[LockedPack] = []
     unavailable: dict[str, str] = {}
     for pack, minimum in minimums.items():
         try:
-            selected = resolve_compatible_release(
+            entry = resolve_compatible_release(
                 registry,
                 pack,
                 minimum,
@@ -1070,30 +1113,8 @@ def prepare_registry_sources(
                 variant=variant,
                 base_id=base_id,
                 index=index,
+                admit=admit,
             )
-            cached = pack_archive_path(artifacts, selected.artifact_digest)
-            if cached.exists():
-                entry = registry_source_lock(
-                    selected,
-                    cached,
-                    engine_version=(engine_packages or {}).get("dinkster-api", engine_version),
-                )
-            else:
-                with tempfile.TemporaryDirectory(dir=artifacts, prefix="source-") as directory:
-                    staged = Path(directory) / "pack.zip"
-                    staged.write_bytes(fetch(selected))
-                    entry = registry_source_lock(
-                        selected,
-                        staged,
-                        engine_version=(engine_packages or {}).get("dinkster-api", engine_version),
-                    )
-                    cached = pack_archive_path(
-                        artifacts,
-                        selected.artifact_digest,
-                        label=pack_label(selected.pack, selected.version),
-                    )
-                    cached.parent.mkdir(parents=True, exist_ok=True)
-                    replace_file(staged, cached, durable=False)
             entries.append(entry)
         except (InstallError, OSError) as exc:
             unavailable[pack] = f"{pack}: {exc}"
@@ -1108,6 +1129,7 @@ def prepare_registry_update_sources(
     artifacts: Path,
     *,
     engine_version: str,
+    target_prefix: Path | None = None,
     engine_packages: Mapping[str, str] | None = None,
     markers: Mapping[str, str] | None = None,
     skipped: list[str] | None = None,
@@ -1136,6 +1158,7 @@ def prepare_registry_update_sources(
                 {entry.pack: entry.version},
                 artifacts,
                 engine_version=engine_version,
+                target_prefix=target_prefix,
                 engine_packages=engine_packages,
                 markers=markers,
                 skipped=skipped,

@@ -16,6 +16,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
+from dinkster_registry import ArtifactError, unpack_artifact
+from dinkster_registry_plan.sampling import SAMPLING_CONSUMERS, require_sampling_api
 from dinkster_store import object_path, pack_archive_path
 from dinkster_store.primitives import read_bytes, read_text
 
@@ -774,7 +776,21 @@ print(Lockfile.of(entries).record_json())
             )
             if admitted.returncode:
                 raise EnvironmentError("pack admission refused: " + admitted.stderr.strip())
-            write_document(catalog, cast("dict[str, object]", json.loads(admitted.stdout)))
+            document = cast("dict[str, object]", json.loads(admitted.stdout))
+            # Retained engines may predate sampling admission. Check the exact
+            # reviewed bytes here too, without importing the pack into Home.
+            for row in cast("list[dict[str, str]]", document["packs"]):
+                name = row["pack"]
+                if name in SAMPLING_CONSUMERS:
+                    digest = row["artifactDigest"]
+                    try:
+                        folder = unpack_artifact(
+                            pack_archive_path(artifacts, digest), scratch / name, digest
+                        )
+                        require_sampling_api(name, folder, engine / "python")
+                    except (ArtifactError, ValueError) as exc:
+                        raise EnvironmentError(f"pack admission refused: {exc}") from exc
+            write_document(catalog, document)
             if (
                 _project_inputs(root) != inputs
                 or content_digest(source / "build.json") != software

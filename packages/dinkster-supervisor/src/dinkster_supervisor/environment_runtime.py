@@ -28,6 +28,7 @@ from urllib.request import (
     UnknownHandler,
 )
 
+from dinkster_registry_plan.sampling import SAMPLING_CONSUMERS, require_sampling_api
 from dinkster_shared_routes.pack_jobs import PackJobManager
 from dinkster_store.primitives import open_read, read_text
 from packaging.version import Version
@@ -200,6 +201,89 @@ def sandbox_readiness(root: Path, generation: int) -> dict[str, object]:
             "mechanism": "unknown",
             "status": "failed",
         }
+
+
+def check_sampling_compatibility(
+    target: Path, generation: Generation, *, sandbox: bool, allowed: list[str] | None = None
+) -> None:
+    """Cover retained engines too, including stopped restores that never start a worker."""
+    from dinkster_schema import canonical_name
+
+    lock = target / "dinkster.lock"
+    if not lock.is_file():
+        return
+    try:
+        packs = cast("list[dict[str, str]]", read_document(lock)["packs"])
+        consumers = {canonical_name(row["pack"]) for row in packs} & SAMPLING_CONSUMERS.keys()
+        if allowed is not None:
+            consumers.intersection_update(allowed)
+        if not consumers:
+            return
+        process = target / "inference-process.json"
+        if not process.is_file() and len(packs) > 1:
+            # Before recorded grouping, the retained engine chooses the shared
+            # interpreter dynamically from its dependency locks. Ask it once.
+            result = subprocess.run(
+                [
+                    str(interpreter(target)),
+                    "-I",
+                    "-B",
+                    "-c",
+                    """
+import json, sys
+from pathlib import Path
+from dinkster.generation_packs import load_generation_packs
+from dinkster_workers import load_manifest
+_, specs = load_generation_packs(Path(sys.argv[1]), sandbox_packs=sys.argv[2] == '1')
+print(json.dumps([(load_manifest(s.manifest, part=s.part).name, s.python) for s in specs]))
+""",
+                    str(target),
+                    str(int(sandbox)),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode:
+                raise EnvironmentError(
+                    "cannot verify retained sampling workers: " + result.stderr.strip()
+                )
+            for name, python in json.loads(result.stdout):
+                if canonical_name(name) in consumers:
+                    worker = Path(python).parent.parent if python else target / "python"
+                    require_sampling_api(
+                        name,
+                        target / "pack-sources" / canonical_name(name),
+                        worker,
+                    )
+            return
+        group = read_document(process) if process.is_file() else {}
+        members = set(cast("list[str]", group.get("members", [])))
+        if not sandbox:
+            members.update(cast("list[str]", group.get("unsandboxedMembers", [])))
+        environment = group.get("environment")
+        for name in sorted(consumers):
+            source = target / "pack-sources" / name
+            if name in generation.in_process_packs:
+                require_sampling_api(name, source, target / "python")
+                continue
+            parts = {member for member in members if member.startswith(name + "~")}
+            parts.update(path.name for path in (target / "packs").glob(name + "~*"))
+            for execution in {name, *parts}:
+                if execution not in members:
+                    worker = target / "packs" / execution
+                elif environment == "inference/shared-inference":
+                    worker = target / "inference/shared-inference"
+                elif (
+                    isinstance(environment, str)
+                    and environment in members
+                    and re.fullmatch(r"[a-z0-9-]+(?:~[a-z0-9-]+)?", environment)
+                ):
+                    worker = target / "packs" / environment
+                else:
+                    raise EnvironmentError("invalid recorded inference environment")
+                require_sampling_api(name, source, worker)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise EnvironmentError(str(exc)) from exc
 
 
 def check_library_compatibility(root: Path, generation: int) -> None:
@@ -394,7 +478,7 @@ def _start_engine(
     listener = PublicListener.project(root)
     listener.server_context()
     target = root / "builds" / str(generation)
-    Generation.read(target / "build.json")
+    snapshot = Generation.read(target / "build.json")
     python = interpreter(target)
     if not python.is_file():
         raise EnvironmentError(f"snapshot {generation} has no interpreter: {python}")
@@ -442,6 +526,12 @@ def _start_engine(
         # A stopped receipt can survive an interrupted stop or an external SIGTERM.
         stop_engine(root, name, generation=generation)
 
+    check_sampling_compatibility(
+        target,
+        snapshot,
+        sandbox=sandbox_packs,
+        allowed=pack_selection["allow"] if pack_selection else None,
+    )
     check_library_compatibility(root, generation)
     manifest = target / "engine-manifest.json"
     from .environment_tools import library_command
