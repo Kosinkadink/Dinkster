@@ -168,11 +168,13 @@ own process. Served nodes appear under `/api/nodes` and are tracked on
 `/api/composition`. The foundation and media-I/O packs come from the installed
 default set and require no flags.
 
-Installed standard vision packs use their declared software dependencies.
-Prepare their catalogs with `dinkster-pack prepare-catalogs --defaults` before serving.
-`DINKSTER_SERVING_PYTHON` is an advanced override that runs
-those packs on the named interpreter instead; that interpreter must already
-satisfy their manifests.
+Installed defaults use their prepared interpreters and environments for both
+catalog preparation and worker startup. Worker placement depends on the
+pack's permissions and hosting settings, not its name.
+
+For checkout defaults, `dinkster-pack prepare-catalogs --defaults` and
+`dinkster-pack doctor --defaults` accept `DINKSTER_SERVING_PYTHON` to use an
+interpreter that already satisfies the packs' manifests.
 
 `/api/health` remains an HTTP 200 liveness endpoint. Its `ok` field is false
 when zero node types composed or any pack failed, and `compositionState` reports

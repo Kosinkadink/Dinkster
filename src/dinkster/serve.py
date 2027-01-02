@@ -147,7 +147,6 @@ from dinkster_workers import (
     ensure_pack_venv,
     load_manifest,
     normalize_egress_origin,
-    resolve_accelerator,
 )
 from dinkster_workers.catalog import read_catalog
 from dinkster_workers.device_memory import cuda_free_bytes
@@ -369,14 +368,6 @@ def _prepare_default_pack(
     return replace(spec, python=str(python), env=environment)
 
 
-def _is_standard_vision_pack(spec: PackSpec) -> bool:
-    return (
-        spec.packs is not None
-        and len(spec.packs) == 1
-        and next(iter(spec.packs)).startswith("dinkster-vision-")
-    )
-
-
 def _order_default_pack_specs(
     composer: ServingComposer, specs: Sequence[PackSpec | Path | str], default_count: int
 ) -> tuple[PackSpec, ...]:
@@ -403,9 +394,6 @@ def _order_default_pack_specs(
 def _prepare_stale_catalogs(
     specs: Sequence[PackSpec | Path | str],
     *,
-    venv_root: Path,
-    accelerator: str,
-    development: bool = False,
     runtime_offline: bool = False,
 ) -> None:
     stale_by_spec: list[tuple[PackSpec, tuple[Path, ...]]] = []
@@ -438,19 +426,12 @@ def _prepare_stale_catalogs(
     print(f"Preparing pack catalogs (first launch): 0/{total}", flush=True)
     completed = 0
     for entry, manifest_paths in stale_by_spec:
-        prepared = (
-            _prepare_default_pack(
-                entry, venv_root=venv_root, accelerator=accelerator, development=development
-            )
-            if not entry.in_process and _is_standard_vision_pack(entry)
-            else entry
-        )
         for manifest_path in manifest_paths:
             pack_started = time.perf_counter()
             report = prepare_catalog(
                 manifest_path,
-                interpreter=prepared.python,
-                environment=prepared.env,
+                interpreter=entry.python,
+                environment=entry.env,
             )
             if not report.ok:
                 raise CompositionError(f"runtime catalog preparation failed for {report.pack_name}")
@@ -2422,8 +2403,6 @@ def _serve(
     )
     if development_description is not None:
         print(development_description, flush=True)
-    default_pack_venv_root = _default_pack_venv_root(args.library_root)
-    default_pack_accelerator = resolve_accelerator()
 
     assembler = None
     sampler = None
@@ -2655,7 +2634,6 @@ def _serve(
                     or candidate.worker_group is not None
                     or not candidate.trust_reserved
                     or candidate.part is not None
-                    or _is_standard_vision_pack(candidate)
                 ):
                     continue
                 manifest = load_manifest(resolve_manifest_path(candidate.manifest))
@@ -2713,9 +2691,6 @@ def _serve(
         ):
             _prepare_stale_catalogs(
                 specs if args.prepare_stale_catalogs else specs[:resolved_default_pack_count],
-                venv_root=default_pack_venv_root,
-                accelerator=default_pack_accelerator,
-                development=development,
                 runtime_offline=runtime_offline,
             )
         composer.validate_catalogs(specs)
@@ -3243,19 +3218,6 @@ def _serve(
                     ):
                         done = completed_before_packs + spec_index + 1
                         try:
-                            if (
-                                spec_index < resolved_default_pack_count
-                                and isinstance(entry, PackSpec)
-                                and not entry.in_process
-                                and _is_standard_vision_pack(entry)
-                            ):
-                                entry = await asyncio.to_thread(
-                                    _prepare_default_pack,
-                                    entry,
-                                    venv_root=default_pack_venv_root,
-                                    accelerator=default_pack_accelerator,
-                                    development=development,
-                                )
                             delta = await staged.add_pack(entry)
                         except asyncio.CancelledError:
                             raise
