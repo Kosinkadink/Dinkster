@@ -164,6 +164,7 @@ from dinkster_registry import (
 from dinkster_registry import (
     CompositionMode as PackCompositionMode,
 )
+from dinkster_registry_plan.sampling import require_sampling_api
 from dinkster_schema import (
     ComboOption,
     ComboWidget,
@@ -2990,8 +2991,17 @@ class ServingComposer:
         self, entries: Mapping[str, PackContractInput]
     ) -> tuple[tuple[str, ...], CompositionGeneration]:
         type_claims = self._base_registry.copy()
-        for manifest, _spec in entries.values():
+        for manifest, spec in entries.values():
             try:
+                prefix = Path(sys.prefix)
+                if spec.python and not spec.in_process:
+                    executable = Path(spec.python)
+                    prefix = (
+                        executable.parent
+                        if executable.parent.name not in {"bin", "Scripts"}
+                        else executable.parent.parent
+                    )
+                require_sampling_api(manifest.name, manifest.root, prefix)
                 validate_registration_claims(manifest)
                 type_claims.claim_types(manifest.execution_id, manifest.type_namespaces)
             except (ManifestError, ValueError) as exc:

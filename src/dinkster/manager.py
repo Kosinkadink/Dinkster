@@ -1396,6 +1396,7 @@ def _cmd_prepare_registry_sources(args: argparse.Namespace) -> None:
                     entry = registry_source_lock(
                         selected,
                         cached,
+                        target_prefix=Path(sys.prefix),
                         engine_version=generation.versions.get("dinkster-api", dinkster_version),
                     )
                     entries.append(entry)
@@ -1407,6 +1408,7 @@ def _cmd_prepare_registry_sources(args: argparse.Namespace) -> None:
                     config,
                     installed,
                     args.artifacts.resolve(),
+                    target_prefix=Path(sys.prefix),
                     engine_version=dinkster_version,
                     engine_packages=generation.versions,
                     markers=generation.markers,
@@ -1466,6 +1468,7 @@ def _cmd_prepare_registry_sources(args: argparse.Namespace) -> None:
                 registry,
                 minimums,
                 args.artifacts.resolve(),
+                target_prefix=Path(sys.prefix),
                 engine_version=dinkster_version,
                 engine_packages=generation.versions,
                 markers=generation.markers,

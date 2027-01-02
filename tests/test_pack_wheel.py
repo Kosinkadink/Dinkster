@@ -37,6 +37,7 @@ from dinkster.registries import (
     RegistryConfig,
     StaticPackIndex,
     prepare_registry_pack_locks,
+    prepare_registry_sources,
     registry_source_lock,
     resolve_release,
 )
@@ -56,6 +57,89 @@ def wheel_pack(root: Path, *, requires: str = "demo-core>=2") -> Path:
     (root / "locales").mkdir()
     (root / "locales" / "en.json").write_bytes(b'{"hello":"world"}\n')
     return root
+
+
+def test_pinned_sampling_admission_uses_verified_source_and_target_api(tmp_path: Path) -> None:
+    from test_installer import _serve_artifacts, _static_indexes, _static_release
+
+    root = tmp_path / "pack"
+    package = root / "src/dinkster_core"
+    script = package / "sampling/standard_sampling.py"
+    script.parent.mkdir(parents=True)
+    (package / "__init__.py").write_text("NODES = []\n")
+    (root / "dinkster-pack.toml").write_text(
+        '[pack]\nname = "dinkster-core"\nversion = "1.2.3"\nengine = ">=0.0.2"\n'
+        'publisher = "demo"\n[pack.entry]\nnodes = "dinkster_core:NODES"\n'
+    )
+    script.write_text('raise RuntimeError("must not import pack code")\n')
+    provider = tmp_path / "Lib/site-packages/dinkster_inference"
+    provider.mkdir(parents=True)
+    samplers = provider / "samplers.py"
+    samplers.write_text("class KSampler: pass\n")
+    archive = tmp_path / "dinkster_core-1.2.3-py3-none-any.whl"
+    build_pack_archive(root, archive)
+    legacy = archive.read_bytes()
+    pin = LockedPack("dinkster-core", "1.2.3", artifact_digest(legacy), "demo", ())
+    registry_source_lock(pin, archive, engine_version="0.0.30", target_prefix=tmp_path)
+    worker = tmp_path / "worker"
+    (worker / "bin").mkdir(parents=True)
+    (worker / "bin/python3").touch()
+    (worker / "pyvenv.cfg").write_text("version_info = 3.12.5\n")
+    for minor in ("3.13", "3.12"):
+        folder = worker / f"lib/python{minor}/site-packages/dinkster_inference"
+        folder.mkdir(parents=True)
+        (folder / "samplers.py").write_text(samplers.read_text())
+        if minor == "3.13":
+            with pytest.raises(InstallError, match="samplers.KSampler"):
+                registry_source_lock(pin, archive, engine_version="0.0.30", target_prefix=worker)
+    registry_source_lock(pin, archive, engine_version="0.0.30", target_prefix=worker)
+    samplers.write_text(
+        "class CFGGuider: pass\ndef calculate_sigmas(): pass\ndef sampler_object(): pass\n"
+    )
+    with pytest.raises(InstallError, match="samplers.KSampler"):
+        registry_source_lock(pin, archive, engine_version="0.0.30", target_prefix=tmp_path)
+    script.write_text('SAMPLING_API = "primitives/1"\n' + script.read_text())
+    build_pack_archive(root, archive)
+    migrated = replace(pin, artifact_digest=artifact_digest(archive.read_bytes()))
+    registry_source_lock(migrated, archive, engine_version="0.0.30", target_prefix=tmp_path)
+    samplers.write_text("class KSampler: pass\n")
+    with pytest.raises(InstallError, match="samplers.calculate_sigmas"):
+        registry_source_lock(migrated, archive, engine_version="0.0.30", target_prefix=tmp_path)
+
+    # Automatic selection can choose the older compatible source; a pin or
+    # an installed minimum must never silently downgrade to that release.
+    manifest = root / "dinkster-pack.toml"
+    manifest.write_text(manifest.read_text().replace("1.2.3", "1.2.4"))
+    newer = tmp_path / "dinkster_core-1.2.4-py3-none-any.whl"
+    build_pack_archive(root, newer)
+    payload = newer.read_bytes()
+    latest = replace(pin, version="1.2.4", artifact_digest=artifact_digest(payload))
+    releases = [_static_release(pin, legacy), _static_release(latest, payload)]
+    files = _static_indexes(releases)
+    for path, data in ((archive, legacy), (newer, payload)):
+        files[f"/static/wheels/{hashlib.sha256(data).hexdigest()}/{path.name}"] = data
+    server = _serve_artifacts(files, [])
+    try:
+        registry = NamedRegistry("demo", f"http://127.0.0.1:{server.server_port}")
+        lock, _ = prepare_registry_sources(
+            registry,
+            {pin.pack: pin.version},
+            tmp_path / "cache",
+            engine_version="0.0.30",
+            target_prefix=tmp_path,
+        )
+        assert lock.packs[0].artifact_digest == pin.artifact_digest
+        with pytest.raises(InstallError, match="samplers.calculate_sigmas"):
+            prepare_registry_sources(
+                registry,
+                {pin.pack: latest.version},
+                tmp_path / "cache",
+                engine_version="0.0.30",
+                target_prefix=tmp_path,
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_managed_catalog_imports_only_declared_pack_dependency_closure(tmp_path: Path) -> None:
