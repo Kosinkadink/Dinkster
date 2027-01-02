@@ -21,7 +21,7 @@ from dinkster_values import (
     open_media_window,
 )
 from dinkster_values.image_codec import render_image_png
-from dinkster_values.media_work import check_media_work
+from dinkster_values.media_work import check_media_work, preview_frames_left
 from dinkster_values.registry import InvalidRenditionRequest, Rendition, RenditionUnavailable
 from dinkster_values.video_edits import mapping
 
@@ -41,6 +41,12 @@ frame_png_reader: ContextVar[Callable[[BinaryIO], bytes] | None] = ContextVar(
 )
 
 
+class PreviewLimit(RenditionUnavailable):
+    def __init__(self, limit: str, message: str) -> None:
+        super().__init__(message)
+        self.limit = limit
+
+
 class _PreviewOutput(io.BytesIO):
     limit_exceeded = False
     delivery_error: OSError | None = None
@@ -57,7 +63,7 @@ class _PreviewOutput(io.BytesIO):
         reserved = len(PREVIEW_END) if self.emit is not None else 0
         if self.tell() + memoryview(data).nbytes + reserved > PREVIEW_BYTES:
             self.limit_exceeded = True
-            raise RenditionUnavailable("video preview exceeds 32 MiB")
+            raise PreviewLimit("bytes", "video preview exceeds 32 MiB")
         size = super().write(data)
         if self.emit is not None:
             try:
@@ -89,8 +95,10 @@ def render_preview(obj: object, *, emit: Callable[[bytes], None] | None = None) 
                 duration = time + interval
                 if duration > PREVIEW_SECONDS:
                     break
-    if duration is None or duration > PREVIEW_SECONDS:
+    if duration is None:
         raise RenditionUnavailable("video preview requires a known duration of at most 120 seconds")
+    if duration > PREVIEW_SECONDS:
+        raise PreviewLimit("duration", "video preview requires a duration of at most 120 seconds")
     width, height = cast(int, facts["width"]), cast(int, facts["height"])
     ratio = min(1, Fraction(FRAME_EDGE, max(width, height)))
     width, height = max(2, int(width * ratio) // 2 * 2), max(2, int(height * ratio) // 2 * 2)
@@ -111,10 +119,85 @@ def render_preview(obj: object, *, emit: Callable[[bytes], None] | None = None) 
         if output.delivery_error is not None:
             raise output.delivery_error from error
         if output.limit_exceeded:
-            raise RenditionUnavailable("video preview exceeds 32 MiB") from error
+            raise PreviewLimit("bytes", "video preview exceeds 32 MiB") from error
         if isinstance(error, (ImportError, OSError, ValueError)):
             raise RenditionUnavailable(f"video preview could not be encoded: {error}") from error
         raise
+
+
+def normalize_preview_window(
+    parameters: Mapping[str, str], _metadata: Mapping[str, object]
+) -> Mapping[str, str]:
+    for name, minimum, maximum in (
+        ("start_ms", 0, 2**53 - 1),
+        ("duration_ms", 1, PREVIEW_SECONDS * 1000),
+    ):
+        raw = parameters.get(name, "")
+        if not (
+            len(raw) <= 16 and raw.isascii() and raw.isdecimal() and minimum <= int(raw) <= maximum
+        ):
+            raise InvalidRenditionRequest(f"{name} must be an integer from {minimum} to {maximum}")
+    return {name: str(int(value)) for name, value in parameters.items()}
+
+
+def render_preview_window(obj: object, parameters: Mapping[str, str]) -> Rendition:
+    bounds = normalize_preview_window(parameters, {})
+    start = Fraction(int(bounds["start_ms"]), 1000)
+    end = start + Fraction(int(bounds["duration_ms"]), 1000)
+    origin = Fraction(0)
+    budget = preview_frames_left.set(MEDIA_MAX_BATCH)
+    try:
+        value = coerce_video(obj)
+        duration = cast(Fraction | None, effective_video_facts(value)["duration"])
+        if duration is None and has_temporal_edits(value):
+            with closing(temporal_frame_timing(value)) as times:
+                for index, (stamp, interval) in enumerate(times):
+                    if index >= MEDIA_MAX_BATCH or interval is None:
+                        raise RenditionUnavailable("preview window exceeds timing budget")
+                    duration = stamp + interval
+                    if stamp <= start:
+                        origin = max(origin, stamp)
+                    if duration >= end:
+                        break
+            located = True
+        else:
+            located = False
+        if duration is None or start >= duration:
+            raise RenditionUnavailable("preview window requires a position within a known timeline")
+        # Ordinary trims discard pictures starting before the cut. Include the visible
+        # picture and report its timestamp so the browser can seek through that hold.
+        if start and not located:
+            with closing(VideoFrameCursor(value)) as cursor:
+                if cursor.encoded and cursor.plan[0].samples is None:
+                    selected = cursor.locate(None, start)
+                    if selected is not None:
+                        origin = max(origin, min(start, selected[1]))
+                else:
+                    with closing(temporal_frame_timing(value)) as times:
+                        for index, (stamp, _) in enumerate(times):
+                            if index >= MEDIA_MAX_BATCH:
+                                raise RenditionUnavailable("preview window exceeds timing budget")
+                            if stamp > start:
+                                break
+                            origin = max(origin, stamp)
+        if start - origin >= PREVIEW_SECONDS:
+            raise RenditionUnavailable("visible picture starts outside the preview window budget")
+        window = edit_video(
+            value,
+            {
+                "trim": {
+                    "start_time": origin,
+                    "duration": min(end, duration, origin + PREVIEW_SECONDS) - origin,
+                }
+            },
+        )
+        return Rendition(
+            "preview-window", "video/mp4", render_preview(window), frame_time=float(origin)
+        )
+    except ValueError as error:
+        raise RenditionUnavailable(f"video preview window unavailable: {error}") from error
+    finally:
+        preview_frames_left.reset(budget)
 
 
 def index_preview(data: bytes, target: Path) -> None:

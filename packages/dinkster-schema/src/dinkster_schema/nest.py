@@ -95,7 +95,10 @@ def nest_inputs(
     ``None``, as a member of a group of output values is, so the node knows
     which entries to return."""
 
-    def scope(rows: Sequence[BodyRow], prefix: str) -> dict[str, object]:
+    # Pass payloads through the stack, not the recursive closure's reference cycle.
+    def scope(
+        rows: Sequence[BodyRow], prefix: str, values: Mapping[str, object]
+    ) -> dict[str, object]:
         out: dict[str, object] = {}
         for row in scope_rows(tuple(rows)):
             path = prefix + _row_id(row)
@@ -109,12 +112,14 @@ def nest_inputs(
                 else:
                     assert row.member is not None
                     out[row.id] = Members(
-                        Record(key, scope(row.member, f"{path}.{key}.")) for key in keys
+                        Record(key, scope(row.member, f"{path}.{key}.", values)) for key in keys
                     )
             elif isinstance(row, Choice):
                 key = choices.get(path)
                 out[row.id] = (
-                    None if key is None else Record(key, scope(option_rows(row, key), f"{path}."))
+                    None
+                    if key is None
+                    else Record(key, scope(option_rows(row, key), f"{path}.", values))
                 )
             elif isinstance(row, TypeChoice):
                 key = choices.get(path)
@@ -125,7 +130,9 @@ def nest_inputs(
                     continue
                 inner = (*row.rows, *(variant.rows if variant is not None else ()))
                 out[row.id] = SlotValue(
-                    variant=key or "", value=values.get(path), options=scope(inner, f"{path}.")
+                    variant=key or "",
+                    value=values.get(path),
+                    options=scope(inner, f"{path}.", values),
                 )
             elif isinstance(row, Described):
                 # Entries arrive in the description's order, as flattening
@@ -144,7 +151,7 @@ def nest_inputs(
                 out[row.id] = entries
         return out
 
-    return scope(body, "")
+    return scope(body, "", values)
 
 
 class OutputShapeError(ValueError):
@@ -185,7 +192,9 @@ def flatten_outputs(body: Sequence[BodyRow], returned: Mapping[str, object]) -> 
             raise OutputShapeError(f"output '{path}' must be a mapping, got {type(value).__name__}")
         return cast("Mapping[str, object]", value)
 
-    def scope(rows: Sequence[BodyRow], prefix: str, given: Mapping[str, object]) -> None:
+    def scope(
+        rows: Sequence[BodyRow], prefix: str, given: Mapping[str, object], flat: dict[str, object]
+    ) -> None:
         known: set[str] = set()
         for row in scope_rows(tuple(rows)):
             row_id = _row_id(row)
@@ -208,13 +217,20 @@ def flatten_outputs(body: Sequence[BodyRow], returned: Mapping[str, object]) -> 
                             flat[f"{path}.{key}"] = member
                         else:
                             assert row.member is not None
-                            scope(row.member, f"{path}.{key}.", mapping(member, f"{path}.{key}"))
+                            scope(
+                                row.member, f"{path}.{key}.", mapping(member, f"{path}.{key}"), flat
+                            )
                 elif isinstance(row, Choice):
                     every = (*row.shared, *(r for o in row.options for r in scope_rows(o.rows)))
-                    scope(every, f"{path}.", nested)
+                    scope(every, f"{path}.", nested, flat)
                 elif isinstance(row, TypeChoice):
                     variants = row.variants or ()
-                    scope((*row.rows, *(r for v in variants for r in v.rows)), f"{path}.", nested)
+                    scope(
+                        (*row.rows, *(r for v in variants for r in v.rows)),
+                        f"{path}.",
+                        nested,
+                        flat,
+                    )
                 else:
                     for entry, value in nested.items():
                         flat[f"{path}.{entry}"] = value
@@ -223,5 +239,5 @@ def flatten_outputs(body: Sequence[BodyRow], returned: Mapping[str, object]) -> 
             where = f" in '{prefix[:-1]}'" if prefix else ""
             raise OutputShapeError(f"execute() returned unknown outputs{where}: {unknown}")
 
-    scope(body, "", returned)
+    scope(body, "", returned, flat)
     return flat

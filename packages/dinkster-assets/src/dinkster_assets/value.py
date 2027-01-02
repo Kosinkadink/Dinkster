@@ -351,23 +351,36 @@ def register_video_value_type(
         PREVIEW_BYTES,
         PREVIEW_SECONDS,
         normalize_frame,
+        normalize_preview_window,
         render_frame,
         render_poster,
         render_preview,
+        render_preview_window,
         render_source_frame,
     )
 
+    preview_limits = {
+        "maxEdge": FRAME_EDGE,
+        "maxDuration": PREVIEW_SECONDS,
+        "maxBytes": PREVIEW_BYTES,
+    }
     registry.register_rendition(
         type_id,
         "preview",
         mime="video/mp4",
         render=render_preview,
         version="pts-v1",
-        limits={
-            "maxEdge": FRAME_EDGE,
-            "maxDuration": PREVIEW_SECONDS,
-            "maxBytes": PREVIEW_BYTES,
-        },
+        limits=preview_limits,
+    )
+    registry.register_rendition(
+        type_id,
+        "preview-window",
+        mime="video/mp4",
+        render=render_preview_window,
+        version="pts-v1",
+        parameters=("start_ms", "duration_ms"),
+        limits=preview_limits,
+        normalize=normalize_preview_window,
     )
     registry.register_rendition(
         type_id,

@@ -404,6 +404,7 @@ def test_deterministic_resident_fingerprint_preserves_downstream_disk_cache(
 
 def test_loop_invariant_caching_list_edit_survival_and_transient_disk_suppression(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     invariant_calls: list[str] = []
     step_calls: list[tuple[int, int]] = []
@@ -539,9 +540,16 @@ def test_loop_invariant_caching_list_edit_survival_and_transient_disk_suppressio
         assert map_calls == ["x"]
 
         # 3. Direct transient write context suppresses DiskCacheStore writes.
+        register_media_types(registry)
+        batch = registry.wrap(IMAGE_TYPE, np.zeros((3, 16, 16, 3), np.float32))
+        monkeypatch.setattr("dinkster_caches.memory.LARGE_RESULT_BYTES", 3 * 16 * 16 * 3 * 4)
         with use_transient_cache_writes(True):
             await cache.put("transient-key", {"v": registry.wrap("INT", 99)})
+            await cache.put("loop-pixels", {"v": batch})
+        await cache.put("ordinary-pixels", {"v": batch})
         await cache.flush()
+        assert await cache.get("loop-pixels") is None
+        assert await mem.get("ordinary-pixels") is not None
         assert await mem.get("transient-key") is not None
         assert await disk.get("transient-key") is None
 

@@ -231,6 +231,19 @@ def test_rgb_source_transcode_tags_match_yuv_conversion() -> None:
     np.testing.assert_allclose(actual[0].astype(float), pixels.astype(float), rtol=0, atol=2)
 
 
+def test_unpublishable_video_batch_writes_no_shards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_assets import image
+
+    monkeypatch.setenv("DINKSTER_ASSET_VAULT", str(tmp_path))
+    monkeypatch.setattr(image, "MEDIA_ARRAY_ASSET_LIMIT_BYTES", 300 * 1024)
+    frames = np.broadcast_to(np.float32(0), (1024, 128, 64, 3))
+    with pytest.raises(ValueError, match="shard limit"):
+        image.bind_video_images(frames, None)
+    assert not any(path.is_file() for path in tmp_path.rglob("*"))
+
+
 @pytest.mark.parametrize("layout", ["fortran", "channel-stride", "reversed"])
 @pytest.mark.parametrize("asset_limit", [512 * 1024, 300 * 1024])
 def test_video_batch_survives_inline_limit_and_reload(

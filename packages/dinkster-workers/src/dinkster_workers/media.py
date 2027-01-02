@@ -14,6 +14,7 @@ from dinkster_schema import NodeSchema, Output
 from dinkster_values import (
     IMAGE_TYPE,
     MASK_TYPE,
+    MEDIA_DEFAULT_WINDOW_BYTES,
     RecordPayload,
     TypeRegistry,
     Value,
@@ -35,7 +36,7 @@ from dinkster_values import (
     runtime_type_atom,
     value_children,
 )
-from dinkster_values.image_edits import is_edited_media
+from dinkster_values.image_edits import EditedMedia, is_edited_media, storage_numpy_dtype
 from dinkster_values.model import PyObjPayload
 from dinkster_values.storage import storage_dtype
 
@@ -95,19 +96,39 @@ def record_media_expansion(
             owners[key] = ref(owner)
 
 
-async def reserve_media_input(value: Value, owners: dict[tuple[str, int], object]) -> Value:
+async def reserve_media_input(
+    value: Value,
+    owners: dict[tuple[str, int], object],
+    *,
+    expand: bool,
+    materialize: bool,
+    compact: bool,
+) -> Value:
     """Admit pixels and return invocation-local decoded leaves for adaptation."""
     requests: list[ReservationRequest] = []
     resolved: dict[int, Value] = {}
     for child in iter_value_tree(value):
         if child.type_id not in (IMAGE_TYPE, MASK_TYPE):
             continue
-        if child.meta.get("storage_dtype") != "fp16":
+        if not (
+            (expand and child.meta.get("storage_dtype") == "fp16")
+            or (materialize and child.meta.get("codec_version") == 2)
+        ):
             continue
         array = cast("Any", child.resolve())
         if not isinstance(child.payload, PyObjPayload):
             resolved[id(child)] = replace(child, payload=PyObjPayload(array))
-        if is_edited_media(array):
+        if isinstance(array, EditedMedia):
+            if materialize and array.batch_size:
+                itemsize = (
+                    storage_numpy_dtype(array.effective_storage_dtype).itemsize if compact else 4
+                )
+                size = math.prod(cast("tuple[int, ...]", array.shape)) * itemsize
+                # The output coexists with a reader result, source frames and a stacked
+                # working batch. A crop can be much smaller than its source.
+                stage = array.max_stage_frame_bytes
+                window = min(stage * array.batch_size, max(stage, MEDIA_DEFAULT_WINDOW_BYTES))
+                requests.append(ReservationRequest("ram", size + 3 * window))
             continue
         residency = await _reserve_source(array, owners)
         requests.append(ReservationRequest(residency, math.prod(array.shape) * 4))

@@ -143,7 +143,7 @@ from .media import (
 )
 from .preview_artifacts import capture_saved_file_previews
 from .produced_assets import ProducedAssetAuthority, image_document_values
-from .reservations import ReservationPlanError, invocation_reservations
+from .reservations import ReservationPlanError, has_conversion_reservations, invocation_reservations
 from .run_control import PreparedRunContext
 from .saved_artifacts import SavedArtifactAuthority
 
@@ -729,13 +729,14 @@ class InProcessWorker:
         try:
             base_schema = self._schemas[invocation.node_type]
             decoded_inputs = self._decoded_inputs(base_schema, hook)
-            with self._pack_context(), use_execution_context(execution):
-                kwargs = await self._build_kwargs(
-                    base_schema, ordinary, decoded_inputs=decoded_inputs
-                )
-                raw = hook(**kwargs)
-                if inspect.isawaitable(raw):
-                    raw = await raw
+            async with invocation_reservations(self._reservations, None):
+                with self._pack_context(), use_execution_context(execution):
+                    kwargs = await self._build_kwargs(
+                        base_schema, ordinary, decoded_inputs=decoded_inputs
+                    )
+                    raw = hook(**kwargs)
+                    if inspect.isawaitable(raw):
+                        raw = await raw
             if raw is None:
                 raw = ()
             if not isinstance(raw, (list, tuple)):
@@ -1418,16 +1419,22 @@ class InProcessWorker:
         def wants(name: str) -> bool:
             return decoded_inputs is None or name in decoded_inputs
 
-        if invocation.image_storage_float16:
+        managed = has_conversion_reservations()
+        if invocation.image_storage_float16 or managed:
             for input_id, value in invocation.inputs.items():
                 spec = invocation.effective_schema.input(input_id)
-                if (
-                    wants(input_id.split(".", 1)[0])
-                    and spec is not None
-                    and not spec.secret
-                    and not spec.accepts_storage
-                ):
-                    prepared = await reserve_media_input(value, owners)
+                if not wants(input_id.split(".", 1)[0]) or spec is None or spec.secret:
+                    continue
+                expand = invocation.image_storage_float16 and not spec.accepts_storage
+                materialize = managed and not spec.accepts_edits
+                if expand or materialize:
+                    prepared = await reserve_media_input(
+                        value,
+                        owners,
+                        expand=expand,
+                        materialize=materialize,
+                        compact=spec.accepts_storage,
+                    )
                     if prepared is not value:
                         media_values[input_id] = prepared
         return self._build_body_kwargs(base_schema, invocation, unwrap, wants)

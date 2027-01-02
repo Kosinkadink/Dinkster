@@ -291,6 +291,7 @@ def validate_resize(
         "align_corners",
         "fit",
         "pad_color",
+        "pad_rounding",
         "preserve_categorical",
     }
     if set(params) - allowed:
@@ -348,6 +349,10 @@ def validate_resize(
         canonical["pad_color"] = _pad_color(params["pad_color"], is_mask=is_mask)
     elif fit == "pad":
         canonical["pad_color"] = [0.0] if is_mask else [0.0, 0.0, 0.0, 1.0]
+    if "pad_rounding" in params:
+        if fit != "pad" or kernel != "torch" or params["pad_rounding"] != "truncate":
+            raise ValueError("pad_rounding requires 'truncate' with torch pad fitting")
+        canonical["pad_rounding"] = "truncate"
 
     new_interpretation = mask_interpretation
     if "preserve_categorical" in params:
@@ -497,8 +502,9 @@ def effective_media_facts(
     is_mask: bool = False,
     mask_interpretation: str = "soft",
     storage_dtype: str = "fp32",
+    file_backed: bool = False,
 ) -> dict[str, object]:
-    """Fold an ordered edit list over logical geometry/batch without reading pixels."""
+    """Fold edits without reading pixels. File-backed stages allocate by window."""
     if not isinstance(edits, (list, tuple)):
         raise ValueError("media edits must be a sequence")
     if len(edits) > MEDIA_EDIT_LIMIT:
@@ -522,13 +528,18 @@ def effective_media_facts(
     cur_interp = mask_interpretation
     effective_storage = storage_dtype
     max_stage_frame_pixels = cur_h * cur_w
-    if cur_batch is not None and cur_batch * cur_h * cur_w > MEDIA_MAX_TOTAL_PIXELS:
+    if (
+        not file_backed
+        and cur_batch is not None
+        and cur_batch * cur_h * cur_w > MEDIA_MAX_TOTAL_PIXELS
+    ):
         raise ValueError(
             f"media pixel count {cur_batch * cur_h * cur_w} exceeds limit {MEDIA_MAX_TOTAL_PIXELS}"
         )
 
     canonical_edits: list[dict[str, object]] = []
     for raw in edits:
+        input_height = cur_h
         canonical, cur_batch, cur_h, cur_w, cur_interp = validate_media_edit(
             raw,
             batch=cur_batch,
@@ -539,9 +550,19 @@ def effective_media_facts(
         )
         canonical_edits.append(canonical)
         frame_pixels = cur_h * cur_w
+        if canonical.get("method") == "bislerp":
+            # Horizontal gathers span input height by target width. Each pass
+            # keeps both gathers, normalized vectors, weights and blended output.
+            max_stage_frame_pixels = max(
+                max_stage_frame_pixels, 8 * max(input_height, cur_h) * cur_w
+            )
         if frame_pixels > max_stage_frame_pixels:
             max_stage_frame_pixels = frame_pixels
-        if cur_batch is not None and cur_batch * frame_pixels > MEDIA_MAX_TOTAL_PIXELS:
+        if (
+            not file_backed
+            and cur_batch is not None
+            and cur_batch * frame_pixels > MEDIA_MAX_TOTAL_PIXELS
+        ):
             raise ValueError(
                 f"media edit output pixel count {cur_batch * frame_pixels} "
                 f"exceeds limit {MEDIA_MAX_TOTAL_PIXELS}"
@@ -996,7 +1017,12 @@ def apply_resize_array(
     in_h, in_w = int(arr.shape[1]), int(arr.shape[2])
 
     target_w, target_h = out_w, out_h
-    if fit == "pad":
+    if params.get("pad_rounding") == "truncate":
+        # Match Resize's floating-point scale and truncation, including at integer edges.
+        factor = min(out_w / in_w, out_h / in_h)
+        target_w = max(1, int(in_w * factor))
+        target_h = max(1, int(in_h * factor))
+    elif fit == "pad":
         ratio = min(Fraction(out_w, in_w), Fraction(out_h, in_h))
         target_w = max(1, min(out_w, round(in_w * ratio)))
         target_h = max(1, min(out_h, round(in_h * ratio)))

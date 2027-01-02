@@ -784,9 +784,10 @@ class MemoryGovernor:
                 if blocked is not None and (blocked[1] == 0 or blocked[0] in attempted):
                     device = blocked[0]
                     if not wait or not self.reserved(device):
-                        raise ReservationTimeout(
-                            f"could not reserve {costs[device]} bytes on {device!r}"
-                        )
+                        message = f"could not reserve {costs[device]} bytes on {device!r}"
+                        if device == "ram" and device not in streaming:
+                            message += f"; {max(0, costs[device] - blocked[1])} bytes available"
+                        raise ReservationTimeout(message)
                     await self._cond.wait()
                     attempted.clear()
                     check_ram = "ram" in costs

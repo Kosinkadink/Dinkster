@@ -358,6 +358,7 @@ from dinkster_values import (
 )
 from dinkster_values.asset_folders import use_asset_folders
 from dinkster_video_runtime.inspection import FrameInspection
+from dinkster_video_runtime.renditions import PreviewLimit
 
 from ._federated_asset_catalog import add_federated_asset_routes
 from .asset_stream import open_verified_sized, stream_verified
@@ -4136,8 +4137,10 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Stream
             reason="no-rendition",
             renditions=[s.kind for s, _mime in renditions],
         )
-    request_parameters = set(query.parameters)
-    unsupported = request_parameters - set(spec.parameters)
+    window_playback = value.type_id == VIDEO_TYPE and spec.kind == "preview-window"
+    if window_playback and query.fingerprint is None:
+        return _rendition_problem(400, "invalid_rendition_request", "missing window fingerprint")
+    unsupported = set(query.parameters) - set(spec.parameters)
     if unsupported:
         return _rendition_problem(
             400,
@@ -4174,6 +4177,15 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Stream
                         },
                     },
                 )
+            )
+        if isinstance(error, PreviewLimit):
+            raise EndpointError(
+                404,
+                "rendition-unavailable",
+                str(error),
+                available=False,
+                reason="rendition_unavailable",
+                previewLimit=error.limit,
             )
         return _rendition_problem(404, "rendition_unavailable", str(error))
 
@@ -4245,7 +4257,7 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Stream
         "Cache-Control": cache_control,
         "Vary": "Authorization",
     }
-    if not_modified and not document_rendition and not playback:
+    if not_modified and not document_rendition and not playback and not window_playback:
         return web.Response(status=304, headers=cache_headers)
     image_thumbnail = value.type_id == IMAGE_TYPE and spec.kind == "thumbnail"
     cacheable_thumbnail = not document_rendition and (
@@ -4452,40 +4464,25 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Stream
         admission.close()
     if video and not await sources_available():
         return _rendition_problem(404, "rendition_unavailable", "rendition source is unavailable")
-    if playback:
+    identity = {
+        "X-Dinkster-Type-Id": value.type_id,
+        "X-Dinkster-Fingerprint": value.fingerprint,
+        "X-Dinkster-Rendition": rendition.kind,
+    }
+    if rendition.frame_time is not None:
+        identity["X-Dinkster-Frame-Time"] = str(rendition.frame_time)
+    if rendition.frame_index is not None:
+        identity["X-Dinkster-Frame-Index"] = str(rendition.frame_index)
+    if playback or window_playback:
         from .video_stream import completed_video
 
-        return await completed_video(
-            request,
-            rendition.data,
-            rendition.mime,
-            {
-                "X-Dinkster-Type-Id": value.type_id,
-                "X-Dinkster-Fingerprint": value.fingerprint,
-                "X-Dinkster-Rendition": rendition.kind,
-            },
-        )
+        return await completed_video(request, rendition.data, rendition.mime, identity)
     if not_modified:
         return web.Response(status=304, headers=cache_headers)
     return web.Response(
         body=media_body(request, rendition.data),
         content_type=rendition.mime,
-        headers={
-            **cache_headers,
-            "X-Dinkster-Type-Id": value.type_id,
-            "X-Dinkster-Fingerprint": value.fingerprint,
-            "X-Dinkster-Rendition": rendition.kind,
-            **(
-                {"X-Dinkster-Frame-Index": str(rendition.frame_index)}
-                if rendition.frame_index is not None
-                else {}
-            ),
-            **(
-                {"X-Dinkster-Frame-Time": str(rendition.frame_time)}
-                if rendition.frame_time is not None
-                else {}
-            ),
-        },
+        headers={**cache_headers, **identity},
     )
 
 

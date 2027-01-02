@@ -12,9 +12,11 @@ from typing import Protocol, cast
 
 from dinkster_assets.value import value_asset_references
 from dinkster_memory import LARGE_RESULT_BYTES, PressureSignal
-from dinkster_protocol import CachedResult, CacheKey
+from dinkster_protocol import CachedResult, CacheKey, is_transient_cache_write
 from dinkster_values import (
     COST_META_KEY,
+    IMAGE_TYPE,
+    MASK_TYPE,
     RESOURCE_ID_META_KEY,
     EncodedPayload,
     TypeRegistry,
@@ -315,6 +317,22 @@ class MemoryLRUCache:
         await self._put(key, outputs, persisted=True)
 
     async def _put(self, key: CacheKey, outputs: Mapping[str, Value], *, persisted: bool) -> None:
+        # Stateful loop passes can otherwise keep every decoded reference batch alive.
+        # Consumers and explicit loop outputs still own their values independently.
+        if (
+            is_transient_cache_write()
+            and _values_cost(
+                (
+                    leaf
+                    for value in outputs.values()
+                    for leaf in iter_value_tree(value)
+                    if leaf.type_id in (IMAGE_TYPE, MASK_TYPE)
+                ),
+                "ram",
+            )
+            >= LARGE_RESULT_BYTES
+        ):
+            return
         entry = CachedResult(outputs)
         generation = self._generation
         async with self._mutation_lock:

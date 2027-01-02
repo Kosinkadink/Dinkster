@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import time
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
@@ -196,6 +199,18 @@ class LegacyMutateImage(Node):
             "rmedia.legacy_mutate_image",
             body=(Input("image", IMAGE), Output("summary", STRING)),
         )
+
+    @classmethod
+    def check_lazy_status(cls, image: Any) -> list[str]:
+        assert isinstance(image, np.ndarray) and image.dtype == np.float32
+        if gate := os.getenv("TEST_LAZY_GATE"):
+            path = Path(gate)
+            if path.exists():
+                path.with_suffix(".entered").touch()
+                deadline = time.monotonic() + 10
+                while path.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+        return []
 
     @classmethod
     def execute(cls, image: Any) -> Mapping[str, object]:

@@ -2396,6 +2396,7 @@ class BoundarySession:
         if (
             invocation.request_id in self._lazy_pending
             or invocation.request_id in self._network_invocations
+            or invocation.request_id in self._invocation_keys
         ):
             return LazyStatusResult(
                 error=NodeError(
@@ -2699,6 +2700,8 @@ class BoundarySession:
             segments: list[SharedMemory] = []
             try:
                 header, blobs, segments, stats = encode_invocation(self._codec, invocation)
+                if self._reservations is not None:
+                    header["conversionReservations"] = True
                 if invocation.partner_operation is not None:
                     header["partnerOperations"] = PARTNER_OPERATIONS_VERSION
                 pending = self._codec.take_pending_store_blobs()
@@ -3097,27 +3100,26 @@ class BoundarySession:
                     if pressure is None:
                         raise BoundaryError("memory pressure requires a streaming lease")
                     pressure.start(header)
-                elif kind == "memoryReserve":
-                    if self._resumable:
+                elif kind in ("memoryReserve", "memoryRelease"):
+                    lease_key = self._lease_key(header)
+                    if lease_key[1].startswith("lazy:"):
+                        # Cancellation cannot interrupt a synchronous hook. Reject late
+                        # requests but keep its existing grants until the host releases.
+                        if kind == "memoryReserve" and lease_key[0] not in self._lazy_pending:
+                            continue
+                    elif self._resumable:
                         key = InvocationKey.from_header(header)
                         if (
-                            str(header.get("requestId")) != key.invocation_id
+                            lease_key[0] != key.invocation_id
                             or self._invocation_keys.get(key.invocation_id) != key
                         ):
                             raise BoundaryError("memory reservation names no invocation")
-                    self._start_lease(header)
-                elif kind == "memoryRelease":
-                    if self._resumable:
-                        key = InvocationKey.from_header(header)
-                        if (
-                            str(header.get("requestId")) != key.invocation_id
-                            or self._invocation_keys.get(key.invocation_id) != key
-                        ):
-                            raise BoundaryError("memory release names no invocation")
-                    lease_key = self._lease_key(header)
-                    granted = self._release_lease(lease_key, header)
-                    if granted is not None:
-                        await granted
+                    if kind == "memoryReserve":
+                        self._start_lease(header)
+                    else:
+                        granted = self._release_lease(lease_key, header)
+                        if granted is not None:
+                            await granted
                 elif kind == "memoryReport":
                     self._apply_report(header)
                 elif kind in (
@@ -3209,6 +3211,9 @@ class BoundarySession:
         if self._keepalive_task is not None:
             self._keepalive_task.cancel()
             self._keepalive_task = None
+        for lease_key in self._leases.keys() | self._lease_decisions.keys():
+            if lease_key[1].startswith("lazy:"):
+                self._release_lease(lease_key, {})
         for pending in (
             self._lazy_pending,
             self._admission_pending,
