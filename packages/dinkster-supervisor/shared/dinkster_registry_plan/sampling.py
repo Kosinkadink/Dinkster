@@ -93,7 +93,8 @@ def require_sampling_api(pack: str, root: Path, prefix: Path) -> None:
 
     # Inference is a namespace package. Resolve each module independently;
     # merely having a local directory does not shadow inherited modules.
-    sites = [str(directory / site) for directory in prefixes]
+    # PathFinder caches missing directories even after an install creates them.
+    sites = [str(directory / site) for directory in prefixes if (directory / site).is_dir()]
     package = PathFinder.find_spec("dinkster_inference", sites)
     if package and package.submodule_search_locations:
         for name in {symbol.partition(".")[0] for symbol in required}:
