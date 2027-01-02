@@ -23,6 +23,7 @@ from dinkster_schema import (
     schema_from_wire,
     schema_to_wire,
 )
+from dinkster_values import MOUNT_TYPE
 
 
 def test_completion_sources_preserve_syntax_and_refuse_ambiguous_openings() -> None:
@@ -333,16 +334,18 @@ def _known_value_schema(input_type: str, output_type: str) -> NodeSchema:
     )
 
 
-@pytest.mark.parametrize(("input_type", "output_type"), [("COMBO", "COMBO"), ("COMBO", "STRING")])
-def test_known_value_reads_a_choice_for_a_choice_or_text_output(
-    input_type: str, output_type: str
-) -> None:
+@pytest.mark.parametrize(
+    ("input_type", "output_type"),
+    [("COMBO", "COMBO"), ("COMBO", "STRING"), (MOUNT_TYPE, MOUNT_TYPE)],
+)
+def test_known_value_accepts_compatible_types(input_type: str, output_type: str) -> None:
     schema = _known_value_schema(input_type, output_type)
     assert schema.outputs[0].known_value == OutputKnownValue("value")
 
 
 @pytest.mark.parametrize(
-    ("input_type", "output_type"), [("COMBO", "INT"), ("STRING", "COMBO"), ("INT", "FLOAT")]
+    ("input_type", "output_type"),
+    [("COMBO", "INT"), ("STRING", "COMBO"), ("INT", "FLOAT"), (MOUNT_TYPE, "STRING")],
 )
 def test_known_value_refuses_other_type_pairs(input_type: str, output_type: str) -> None:
     with pytest.raises(ValueError, match="known value must reference"):

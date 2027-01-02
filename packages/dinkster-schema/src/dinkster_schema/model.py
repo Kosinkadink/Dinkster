@@ -2076,7 +2076,7 @@ class OutputListCount:
 class OutputKnownValue:
     """An output equal to one typed primitive input before execution.
 
-    The input and output share one of INT, FLOAT, STRING and BOOLEAN, or the
+    The input and output share one of INT, FLOAT, STRING, BOOLEAN and MOUNT, or the
     input is a COMBO and the output is a COMBO or a STRING, or both are typed
     by the same type variable. A variable's known value applies only once the
     variable is bound to one of those types; otherwise the node runs.
@@ -3193,6 +3193,7 @@ class NodeSchema:
                     TypeExpr.concrete(CORE_FLOAT),
                     TypeExpr.concrete(CORE_STRING),
                     TypeExpr.concrete(CORE_BOOLEAN),
+                    TypeExpr.concrete(MOUNT_TYPE),
                 }
                 combo = TypeExpr.concrete(CORE_COMBO)
                 same_primitive = known_input.type == output.type and output.type in primitive_types
@@ -3202,7 +3203,7 @@ class NodeSchema:
                     TypeExpr.concrete(CORE_STRING),
                 }
                 # The editor applies a variable's known value only once the
-                # variable is bound to INT, FLOAT, STRING, BOOLEAN or COMBO.
+                # variable is bound to a primitive or choice.
                 same_variable = known_input.type == output.type and output.type.kind == "variable"
                 if not (same_primitive or from_choice or same_variable):
                     raise ValueError(
