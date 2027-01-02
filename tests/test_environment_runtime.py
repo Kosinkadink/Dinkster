@@ -2298,7 +2298,7 @@ def test_engine_assignment_cannot_widen_host_visibility(
         row = start_engine(tmp_path, 1, "main", port, ())
         assert row["gpus"] == []
         with urlopen(f"http://127.0.0.1:{port}/api/cuda") as response:  # noqa: S310
-            assert json.loads(response.read()) == {"cuda": ""}
+            assert json.loads(response.read()) == {"cuda": "-1" if sys.platform == "win32" else ""}
     finally:
         stop_engine(tmp_path, "main")
 

@@ -800,7 +800,7 @@ environment.main()
         assert (child.returncode != 0) == refused, (stdout, stderr)
         return json.loads(stdout)
 
-    async def scenario() -> None:
+    async def build() -> None:
         assert (
             await home_setup.environment_command(
                 root,
@@ -885,6 +885,9 @@ environment.main()
             assert await response.text() == "<main>Selected source editor</main>"
             response = await client.session.get(engine_url + "/api/health")
             assert (await response.json())["source"] == "selected checkout"
+
+    async def restore_snapshot() -> None:
+        async with TestClient(TestServer(create_home_app(Home(), frontend=None))) as client:
             history = await (
                 await client.get("/supervisor/installations/history", params={"root": str(root)})
             ).json()
@@ -999,7 +1002,9 @@ environment.main()
             )
 
     try:
-        run_scenario(scenario())
+        run_scenario(build())
+        if not cancel:
+            run_scenario(restore_snapshot())
     finally:
         stop_engine(root, "main")
 

@@ -2074,7 +2074,8 @@ def test_killed_catalog_worker_starts_again_for_the_next_run(
         "            body=(Input('run', INT), Output('pid', INT)))\n"
         "    @classmethod\n"
         "    def execute(cls, run):\n"
-        "        with open(os.environ['RESPAWN_EXECUTIONS'], 'a') as log:\n"
+        "        path = os.path.join(os.environ['RESPAWN_EXECUTIONS'], cls.__name__)\n"
+        "        with open(path, 'a') as log:\n"
         "            log.write(f'{cls.__name__}:{run}\\n')\n"
         "        return cls.outputs(pid=os.getpid())\n"
         "class Plain(Main):\n"
@@ -2094,6 +2095,8 @@ def test_killed_catalog_worker_starts_again_for_the_next_run(
         encoding="ascii",
     )
     executions = tmp_path / "executions"
+    # Concurrent appends to one file can overwrite each other on Windows.
+    executions.mkdir()
     environment = {
         "PYTHONPATH": str(pack),
         "RESPAWN_BROKEN": str(broken),
@@ -2221,7 +2224,9 @@ def test_killed_catalog_worker_starts_again_for_the_next_run(
             expected = [f"{name}:{number}" for name in ("Main", "Plain") for number in (1, 2, 4)]
             if hosting == "warming_group":
                 expected.append("Plain:0")
-            observed = executions.read_text().splitlines()
+            observed = [
+                line for path in executions.iterdir() for line in path.read_text().splitlines()
+            ]
             # The independent live worker may finish before the failed run is cancelled.
             if not grouped and "Plain:3" in observed:
                 expected.append("Plain:3")

@@ -173,7 +173,7 @@ def test_grant_verifies_an_offered_publication_once(
                 authority.capture(outputs)
         else:
             authority.capture(outputs)
-    reused = os.name == "posix" and trusted_fingerprints and capture in {"copy", "stream"}
+    reused = trusted_fingerprints and capture in {"copy", "stream"}
     expected = 0 if reused else 1
     monkeypatch.setattr(integrity_module, "_hash_handle", count)
     with closing(LibraryStore(tmp_path / "library")) as store:
@@ -214,11 +214,15 @@ def test_grant_refuses_a_publication_it_cannot_prove(
     if fault in {"replaced path", "changed during copy"}:
         commit = VaultWriter.commit
 
+        def replace_source() -> None:
+            replacement = path.with_name("replacement")
+            replacement.write_bytes(b"another")
+            os.replace(replacement, path)
+
         def change_source(writer: VaultWriter) -> Path:
             if fault == "replaced path":
-                replacement = path.with_name("replacement")
-                replacement.write_bytes(b"another")
-                os.replace(replacement, path)
+                if os.name != "nt":
+                    replace_source()
             else:
                 before = path.stat()
                 path.write_bytes(b"another")
@@ -230,6 +234,9 @@ def test_grant_refuses_a_publication_it_cannot_prove(
         meta = ValueMeta({"asset_refs": [ref.to_wire()]})
         outputs = {"source": Value("custom.source", "source", meta, PyObjPayload(None))}
         ProducedAssetAuthority(AssetVault(tmp_path / "vault"), source).capture(outputs)
+        # Windows denies replacement until capture closes its source handle.
+        if fault == "replaced path" and os.name == "nt":
+            replace_source()
     elif fault == "changed while verified":
         hash_handle = integrity_module._hash_handle  # noqa: SLF001 - designated test seam
 
