@@ -42,7 +42,7 @@ from .media_edits import (
     effective_media_facts,
     map_output_indices,
 )
-from .media_work import video_thread_count
+from .media_work import charge_preview_frame, video_thread_count
 from .storage import BFLOAT16_FIELD, storage_array, storage_dtype
 
 __all__ = [
@@ -734,6 +734,8 @@ class EditedMedia:
             is_mask=is_mask,
             mask_interpretation=init_interp,
             storage_dtype=src_storage,
+            file_backed=not isinstance(self.source, ArrayPixelSource)
+            or self.source.is_asset_backed,
         )
         frozen_edits = tuple(
             cast("Mapping[str, object]", _freeze_value(e))
@@ -893,9 +895,7 @@ class EditedMedia:
             semantics=semantics,
         )
 
-    def open_window(
-        self, *, max_window_bytes: int = MEDIA_DEFAULT_WINDOW_BYTES
-    ) -> MediaWindowReader:
+    def open_window(self, *, max_window_bytes: int | None = None) -> MediaWindowReader:
         return MediaWindowReader(self, max_window_bytes=max_window_bytes)
 
     def read_window(
@@ -904,7 +904,7 @@ class EditedMedia:
         count: int,
         *,
         normalize: bool = True,
-        max_window_bytes: int = MEDIA_DEFAULT_WINDOW_BYTES,
+        max_window_bytes: int | None = None,
     ) -> Any:
         with self.open_window(max_window_bytes=max_window_bytes) as reader:
             return reader.read(start, count, normalize=normalize)
@@ -1381,6 +1381,7 @@ def _decode_video_frames_by_index(
     idx = cast(int, cached_state["next_index"])
     decoded: dict[int, Any] = {}
     while idx <= max_needed:
+        charge_preview_frame()
         try:
             frame = next(frame_iter)
         except StopIteration as exc:
@@ -1548,8 +1549,15 @@ class MediaWindowReader:
         self,
         value: object,
         *,
-        max_window_bytes: int = MEDIA_DEFAULT_WINDOW_BYTES,
+        max_window_bytes: int | None = None,
     ) -> None:
+        if max_window_bytes is None:
+            max_window_bytes = MEDIA_DEFAULT_WINDOW_BYTES
+            if isinstance(value, EditedMedia):
+                # Match materialization's single-frame floor, never an explicit caller cap.
+                max_window_bytes = min(
+                    MEDIA_MAX_WINDOW_BYTES, max(max_window_bytes, value.max_stage_frame_bytes)
+                )
         if type(max_window_bytes) is not int:
             raise ValueError("max_window_bytes must be an integer")
         if max_window_bytes < 1 or max_window_bytes > MEDIA_MAX_WINDOW_BYTES:
@@ -1895,7 +1903,10 @@ class MediaWindowReader:
                 raise ValueError("media source has unknown batch length")
             needed_order = map_output_indices(src_batch, self._value.edits, start, count)
 
-        unique_indices = sorted(set(needed_order))
+        destinations: dict[int, list[int]] = {}
+        for position, index in enumerate(needed_order):
+            destinations.setdefault(index, []).append(position)
+        unique_indices = sorted(destinations)
         # Evaluate unique frames in bounded sub-chunks if needed to stay within max_window_bytes.
         sub_chunk = max(1, self._max_window_bytes // stage_bytes)
         polarity = cast(str, self._semantics.get("polarity", "coverage"))
@@ -1905,11 +1916,12 @@ class MediaWindowReader:
         # normalize first so mask polarity inversion precedes float32 interpolation.
         must_normalize_before_spatial = self._is_mask and self._has_torch_resize
 
-        transformed: dict[int, Any] = {}
+        result = np.empty(out_shape, dtype=out_dtype)
         for offset in range(0, len(unique_indices), sub_chunk):
             batch_indices = unique_indices[offset : offset + sub_chunk]
             raw_frames = self._read_source_frames(batch_indices)
             stacked = np.stack([raw_frames[idx] for idx in batch_indices], axis=0)
+            del raw_frames
             if must_normalize_before_spatial:
                 stacked = _normalize_storage_chunk(
                     stacked, is_mask=self._is_mask, polarity=polarity
@@ -1925,12 +1937,11 @@ class MediaWindowReader:
                 stacked = _normalize_storage_chunk(
                     stacked, is_mask=self._is_mask, polarity=polarity
                 )
+            # A tiny crop may still alias the full source chunk. Copy it before advancing.
             for pos, src_idx in enumerate(batch_indices):
-                transformed[src_idx] = stacked[pos]
-
-        result = np.empty(out_shape, dtype=out_dtype)
-        for out_pos, src_idx in enumerate(needed_order):
-            result[out_pos] = transformed[src_idx]
+                for out_pos in destinations[src_idx]:
+                    result[out_pos] = stacked[pos]
+            del stacked
         assert result.flags.writeable
         if self._semantics:
             return copy_media_semantics(self._value or self._plain_array, result)
@@ -2091,7 +2102,7 @@ class MediaWindowReader:
 def open_media_window(
     value: object,
     *,
-    max_window_bytes: int = MEDIA_DEFAULT_WINDOW_BYTES,
+    max_window_bytes: int | None = None,
 ) -> MediaWindowReader:
     return MediaWindowReader(value, max_window_bytes=max_window_bytes)
 
@@ -2168,5 +2179,6 @@ def materialize_media(
             n = int(chunk.shape[0])
             output[cursor : cursor + n] = chunk
             cursor += n
+            del chunk
     assert output.flags.writeable
     return copy_media_semantics(value, output) if value.semantics else output

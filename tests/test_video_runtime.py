@@ -213,6 +213,33 @@ def test_selected_temporal_crop_keeps_spatial_order_and_pixels(fit: str) -> None
             np.testing.assert_array_equal(by_time[2], expected[index][1])
 
 
+def test_file_video_geometry_and_single_frame_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dinkster_values import (
+        decode_image_array,
+        encode_image_array,
+        image_edits,
+        media_edits,
+        open_media_window,
+    )
+
+    source = video_from_source(_source(patterned=True))
+    expected = np.asarray(image_input(disassemble_video(source)["images"]))
+    frame_bytes = 64 * 32 * 3 * 4
+    monkeypatch.setattr(media_edits, "MEDIA_MAX_TOTAL_PIXELS", 19 * 64 * 32)
+    monkeypatch.setattr(image_edits, "MEDIA_DEFAULT_WINDOW_BYTES", frame_bytes - 1)
+    edited = disassemble_video(source, deferred=True)["images"]
+    restored = decode_image_array(encode_image_array(edited))
+    with open_media_window(restored) as reader:
+        np.testing.assert_array_equal(reader.read(3, 1), expected[3:4])
+        with pytest.raises(ValueError, match="requested window"):
+            reader.read(3, 2)
+    with open_media_window(restored, max_window_bytes=frame_bytes - 1) as reader:
+        with pytest.raises(ValueError, match="max_window_bytes"):
+            reader.read(0, 1)
+    with pytest.raises(ValueError, match="pixel count"):
+        media_edits.apply_media_edits_eager(expected, [])
+
+
 def test_edited_source_extraction_reads_bounded_windows(monkeypatch: pytest.MonkeyPatch) -> None:
     from dinkster_values import decode_image_array, encode_image_array, open_media_window
     from dinkster_values.image_edits import EditedImage, VideoRecipeSource
@@ -626,6 +653,13 @@ def test_frame_rendition_selects_real_vfr_pictures_and_presentation_times() -> N
     register_video_value_type(registry, VIDEO_TYPE)
     value = registry.wrap(VIDEO_TYPE, video_from_source(encoded.getvalue()))
     spec = next(item for item in registry.renditions_of(VIDEO_TYPE) if item.kind == "frame")
+    window = registry.render(value, "preview-window", {"start_ms": "700", "duration_ms": "100"})
+    assert window.frame_time == 0.36
+    with av.open(io.BytesIO(window.data), mode="r") as opened:
+        assert opened.duration == 440000
+        (picture,) = list(opened.decode(video=0))
+        assert picture.time_base is not None
+        assert picture.duration * picture.time_base == Fraction(44, 100)
     # These fall on both sides of irregular frame boundaries; average FPS is not an oracle.
     for selector, offset, expected in (
         ("0s", 0, 0),
@@ -710,10 +744,28 @@ def test_frame_rendition_selects_real_vfr_pictures_and_presentation_times() -> N
     from dinkster_values.registry import RenditionUnavailable
 
     too_long = registry.wrap(
-        VIDEO_TYPE, assemble_video(np.zeros((1, 16, 16, 3), np.uint8), fps=Fraction(1, 121))
+        VIDEO_TYPE,
+        assemble_video(
+            np.arange(121, dtype=np.uint8)[:, None, None, None] * np.ones((1, 16, 16, 3), np.uint8),
+            fps=1,
+        ),
     )
     with pytest.raises(RenditionUnavailable, match="at most 120 seconds"):
         registry.render(too_long, "preview")
+    tail = registry.render(
+        too_long, "preview-window", {"start_ms": "119000", "duration_ms": "5000"}
+    )
+    with av.open(io.BytesIO(tail.data), mode="r") as opened:
+        last = list(opened.decode(video=0))
+    assert len(last) == 2 and last[0].pts == 0
+    assert abs(last[0].to_ndarray(format="rgb24").mean() - 119) < 4
+    hold = registry.render(too_long, "preview-window", {"start_ms": "15750", "duration_ms": "100"})
+    assert hold.frame_time == 15
+    with av.open(io.BytesIO(hold.data), mode="r") as opened:
+        assert opened.duration == 850000
+        (picture,) = list(opened.decode(video=0))
+        assert picture.time_base is not None
+        assert picture.duration * picture.time_base == Fraction(85, 100)
 
     noise = registry.wrap(
         VIDEO_TYPE,
@@ -724,6 +776,57 @@ def test_frame_rendition_selects_real_vfr_pictures_and_presentation_times() -> N
     )
     with pytest.raises(RenditionUnavailable, match="exceeds 32 MiB"):
         registry.render(noise, "preview")
+    short = registry.render(noise, "preview-window", {"start_ms": "1000", "duration_ms": "200"})
+    with av.open(io.BytesIO(short.data), mode="r") as opened:
+        assert len(list(opened.decode(video=0))) == 6
+
+
+def test_window_limits_temporal_prefix_work(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dinkster_values.registry import RenditionUnavailable
+    from dinkster_video_runtime import _temporal, renditions
+
+    source = assemble_video(np.zeros((20, 16, 16, 3), np.uint8), fps=1)
+    repeated = edit_video(source, {"repeat": {"times": 8}})
+    window = {"start_ms": "0", "duration_ms": "1000"}
+    monkeypatch.setattr(renditions, "MEDIA_MAX_BATCH", 5)
+    assert renditions.render_preview_window(repeated, window).data
+    encoded = video_from_source(_source(patterned=True))
+    with pytest.raises(RenditionUnavailable, match="source frame budget"):
+        renditions.render_preview_window(encoded, window)
+    late = edit_video(encoded, {"trim": {"start_time": 1.8, "duration": 0.2}})
+    deferred = disassemble_video(late, deferred=True)["images"]
+    rebuilt = assemble_video(deferred, fps=10)
+    with pytest.raises(RenditionUnavailable, match="source frame budget"):
+        renditions.render_preview_window(rebuilt, window)
+    held = assemble_video(np.zeros((1, 16, 16, 3), np.uint8), fps=Fraction(1, 121))
+    with av.open(
+        io.BytesIO(renditions.render_preview_window(held, window).data), mode="r"
+    ) as opened:
+        assert opened.duration == 1000000
+    with pytest.raises(RenditionUnavailable, match="visible picture"):
+        renditions.render_preview_window(held, {"start_ms": "120500", "duration_ms": "100"})
+    reversed_clip = edit_video(source, {"reverse": {}})
+    with pytest.raises(RenditionUnavailable, match="source frame budget"):
+        renditions.render_preview_window(reversed_clip, window)
+    monkeypatch.setattr(renditions, "MEDIA_MAX_BATCH", 100)
+    monkeypatch.setattr(_temporal, "VIDEO_VALUE_LIMIT_BYTES", 4096)
+    with pytest.raises(RenditionUnavailable, match="spool limit"):
+        renditions.render_preview_window(reversed_clip, window)
+    assert len(list(iter_video_pixels(reversed_clip))) == 20
+
+
+def test_window_for_repeated_trim_without_exact_duration() -> None:
+    from dinkster_video_runtime import renditions
+
+    source = video_from_source(_source(patterned=True))
+    trimmed = edit_video(source, {"trim": {"start_time": 0.15, "duration": 1.5}})
+    repeated = edit_video(trimmed, {"repeat": {"times": 100}})
+    assert effective_video_facts(repeated)["duration"] is None
+    with pytest.raises(renditions.PreviewLimit, match="120 seconds"):
+        renditions.render_preview(repeated)
+    result = renditions.render_preview_window(repeated, {"start_ms": "0", "duration_ms": "500"})
+    with av.open(io.BytesIO(result.data), mode="r") as opened:
+        assert opened.duration == 500000
 
 
 def _x264_options(data: bytes) -> bytes:
@@ -893,6 +996,27 @@ def test_public_pixel_iterator_applies_edits_to_components_and_encoded_video(enc
     for (_time, frame), wanted in zip(actual, expected, strict=True):
         assert frame.dtype == np.float32
         np.testing.assert_array_equal(frame, wanted)
+
+
+def test_exact_video_crop_and_truncated_pad_survive_reopen() -> None:
+    source = video_from_source(_source(patterned=True))
+    box = {"x": 3, "y": 1, "width": 31, "height": 17}
+    assert effective_video_facts(edit_video(source, {"crop": box}))["width"] == 30
+    cropped = edit_video(source, {"crop": {**box, "exact": True}})
+    pixels = np.asarray(image_input(disassemble_video(source)["images"]))[:, 1:18, 3:34]
+    np.testing.assert_array_equal(np.stack([p for _, p in iter_video_pixels(cropped)]), pixels)
+    # 17 * 16 / 31 = 8.77: truncate to eight rows instead of rounding to nine.
+    pad = {"width": 16, "height": 16, "method": "nearest", "fit": "pad"}
+    padded = edit_video(cropped, {"resize": {**pad, "pad_rounding": "truncate"}})
+    restored = decode_video(encode_video(padded))
+    expected = np.zeros((20, 16, 16, 3), dtype=np.float32)
+    expected[:, 4:12] = pixels[:, np.arange(8) * 17 // 8][:, :, np.arange(16) * 31 // 16]
+    for deferred in (False, True):
+        np.testing.assert_array_equal(
+            image_input(disassemble_video(restored, deferred=deferred)["images"]), expected
+        )
+    with pytest.raises(ValueError, match="exceeds current frame"):
+        edit_video(source, {"crop": {**box, "exact": True, "x": 40}})
 
 
 @pytest.mark.parametrize("encoded", (False, True))

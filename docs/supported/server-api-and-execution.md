@@ -147,6 +147,15 @@
   Ordinary preview limits remain 120 seconds, 1024-pixel edge and 32 MiB. Native
   same-origin cookie playback and credential-preserving streaming bridges avoid
   buffering originals; transports without either keep bounded preview/poster.
+- For longer or larger edited VIDEO results, request `preview-window/pts-v1`
+  with the exact `fingerprint`, `start_ms` (nonnegative) and `duration_ms`
+  (1 to 120000), without `playback`. Add `X-Dinkster-Frame-Time` in seconds
+  to local MP4 time for the edited timeline. A window can begin earlier to
+  include the picture visible at the cut. The final window can be shorter.
+  Windows use the same preview limits and access checks, never the original.
+  A 404 `rendition_unavailable` with `previewLimit` set to `duration` or
+  `bytes` indicates a shorter window may fit. Never infer overflow from a
+  missing source or an access refusal.
 - Library-backed completed-value renditions retain vault read ownership until
   rendering settles, including after request cancellation and before a source
   descriptor opens. Independent readers keep their own lifetime. This does not

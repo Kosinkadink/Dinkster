@@ -834,10 +834,12 @@ def iter_audio_chunks(
     facts = effective_audio_facts(obj)
     with AudioWindowReader(obj, _clip_at_eof=True) as reader:
         batch = _batch_size(facts["batch"], batch_index)
-        if chunk * facts["channels"] * batch * 4 > AUDIO_WINDOW_LIMIT:
-            raise ValueError("audio chunk exceeds the 32 MiB allocation budget")
         if facts["frames"] is not None:
             end = facts["frames"] if end is None else min(end, facts["frames"])
+        if end is not None:
+            chunk = min(chunk, max(0, end - start))
+        if chunk * facts["channels"] * batch * 4 > AUDIO_WINDOW_LIMIT:
+            raise ValueError("audio chunk exceeds the 32 MiB allocation budget")
         while end is None or start < end:
             count = chunk if end is None else min(chunk, end - start)
             result = reader.read(start, count, batch_index=batch_index)

@@ -1591,14 +1591,94 @@ async def serve_connection(
             }
         )
 
+    async def request_memory(
+        invocation_id: str,
+        reservation_id: str,
+        batch: Sequence[ReservationRequest],
+        host_grants: dict[str, int],
+    ) -> str | dict[str, int]:
+        key = (invocation_id, reservation_id)
+        grant: asyncio.Future[str | dict[str, int]] = asyncio.get_running_loop().create_future()
+        pending_grants[key] = grant
+        try:
+            await send(
+                {
+                    "type": "memoryReserve",
+                    "requestId": invocation_id,
+                    **({"reservationId": reservation_id} if reservation_id else {}),
+                    "requests": [
+                        {
+                            "residency": r.residency,
+                            "nbytes": r.nbytes,
+                            "minimumBytes": r.required,
+                            "reusableBytes": r.reusable_bytes,
+                            "deviceCapacity": r.device_capacity,
+                            "workingSet": r.working_set,
+                        }
+                        for r in batch
+                    ],
+                }
+            )
+            result = await grant
+            if isinstance(result, str):
+                return result
+            limited = limit_requests(batch, result)
+            if host_memory is not None:
+                host_grants[reservation_id], result = await host_memory.reserve(
+                    limited, wait=not reservation_id
+                )
+            return result
+        finally:
+            pending_grants.pop(key, None)
+
+    def conversion_scope(header: Mapping[str, Any], leases: contextlib.AsyncExitStack):
+        if header.get("conversionReservations") is not True:
+            return contextlib.nullcontext()
+        invocation_id = str(header["invocationId"])
+        host_grants: dict[str, int] = {}
+        count = 0
+
+        async def reserve_conversion(extra: Sequence[ReservationRequest]) -> ConversionRelease:
+            nonlocal count
+            count += 1
+            reservation_id = f"lazy:{count}" if header["type"] == "checkLazyStatus" else str(count)
+            released = False
+
+            async def release_both() -> None:
+                try:
+                    if host_memory is not None and reservation_id in host_grants:
+                        await host_memory.release(host_grants.pop(reservation_id))
+                finally:
+                    await send(
+                        {
+                            "type": "memoryRelease",
+                            "requestId": invocation_id,
+                            "reservationId": reservation_id,
+                        }
+                    )
+
+            async def release() -> None:
+                nonlocal released
+                if released:
+                    return
+                released = True
+                await await_task_settlement(asyncio.create_task(release_both()))
+
+            leases.push_async_callback(release)
+            result = await request_memory(invocation_id, reservation_id, extra, host_grants)
+            if isinstance(result, str):
+                raise ReservationPlanError(f"image storage memory admission failed: {result}")
+            return release
+
+        return use_conversion_reservations(reserve_conversion)
+
     async def run_invocation(
         header: dict[str, Any], blobs: list[bytes], cancellation: threading.Event
     ) -> None:
         invocation_id = str(header["invocationId"])
         reserve_sent = False
         host_grants: dict[str, int] = {}
-        conversion_reservations: list[str] = []
-        released_conversions: set[str] = set()
+        conversions = contextlib.AsyncExitStack()
         staging_session: SourceStagingSession | None = None
         staging_lock = threading.RLock()
         staging_closed = threading.Event()
@@ -1621,19 +1701,6 @@ async def serve_connection(
                 # An oversized or unserializable report fails before any frame bytes are sent.
                 await send(release)
             reserve_sent = False
-
-        async def release_conversion(reservation_id: str) -> None:
-            if reservation_id not in released_conversions:
-                if host_memory is not None and reservation_id in host_grants:
-                    await host_memory.release(host_grants.pop(reservation_id))
-                await send(
-                    {
-                        "type": "memoryRelease",
-                        "requestId": invocation_id,
-                        "reservationId": reservation_id,
-                    }
-                )
-                released_conversions.add(reservation_id)
 
         def materialize_source(asset: Any, kind: str, category: str) -> str:
             nonlocal staging_session
@@ -1760,68 +1827,21 @@ async def serve_connection(
                 else {}
             )
 
-            async def reserve_memory(
-                batch: Sequence[ReservationRequest] = requests, reservation_id: str = ""
-            ) -> str | None:
+            async def reserve_memory() -> str | None:
                 nonlocal reserve_sent
-                if not batch:
+                if not requests:
                     return None
-                key = (invocation_id, reservation_id)
-                grant: asyncio.Future[str | dict[str, int]] = (
-                    asyncio.get_running_loop().create_future()
-                )
-                pending_grants[key] = grant
-                if not reservation_id:
-                    reserve_sent = True
-                try:
-                    await send(
-                        {
-                            "type": "memoryReserve",
-                            "requestId": invocation_id,
-                            **({"reservationId": reservation_id} if reservation_id else {}),
-                            "requests": [
-                                {
-                                    "residency": r.residency,
-                                    "nbytes": r.nbytes,
-                                    "minimumBytes": r.required,
-                                    "reusableBytes": r.reusable_bytes,
-                                    "deviceCapacity": r.device_capacity,
-                                    "workingSet": r.working_set,
-                                }
-                                for r in batch
-                            ],
-                        }
-                    )
-                    result = await grant
-                    if isinstance(result, str):
-                        return result
-                    limited = limit_requests(batch, result)
-                    if host_memory is not None:
-                        host_grants[reservation_id], result = await host_memory.reserve(
-                            limited, wait=not reservation_id
-                        )
-                    if not reservation_id:
-                        grants.update(result)
-                    return None
-                finally:
-                    pending_grants.pop(key, None)
+                reserve_sent = True
+                result = await request_memory(invocation_id, "", requests, host_grants)
+                if isinstance(result, str):
+                    return result
+                grants.update(result)
+                return None
 
             async def resume_memory() -> None:
                 denial = await reserve_memory()
                 if denial is not None:
                     raise RuntimeError(f"memory admission failed: {denial}")
-
-            async def reserve_conversion(extra: Sequence[ReservationRequest]) -> ConversionRelease:
-                reservation_id = str(len(conversion_reservations) + 1)
-                conversion_reservations.append(reservation_id)
-                denial = await reserve_memory(extra, reservation_id)
-                if denial is not None:
-                    raise ReservationPlanError(f"image storage memory admission failed: {denial}")
-
-                async def release() -> None:
-                    await release_conversion(reservation_id)
-
-                return release
 
             async def prepare_control_values(values: Mapping[str, Value]) -> Mapping[str, Value]:
                 arm = pack_name if invocation.arm is None else f"{pack_name}@{invocation.arm}"
@@ -1864,7 +1884,7 @@ async def serve_connection(
                 invocation = replace(invocation, partner_operation=run_context.partner_operation)
             started = time.perf_counter()
             with (
-                use_conversion_reservations(reserve_conversion),
+                conversion_scope(header, conversions),
                 use_execution_context(
                     ExecutionContext(
                         arm=invocation.arm,
@@ -2036,9 +2056,7 @@ async def serve_connection(
             if result_send_locked:
                 result_transfer_lock.release()
                 result_send_locked = False
-            for reservation_id in conversion_reservations:
-                await release_conversion(reservation_id)
-            conversion_reservations.clear()
+            await conversions.aclose()
             receipt = result_receipts.get(invocation_id)
             if receipt is not None:
                 # The parent waits for this reservation before decoding/adopting.
@@ -2119,9 +2137,8 @@ async def serve_connection(
                     task.cancel()
                 if pending_events:
                     await asyncio.gather(*pending_events, return_exceptions=True)
-                for reservation_id in conversion_reservations:
-                    with contextlib.suppress(Exception):
-                        await release_conversion(reservation_id)
+                with contextlib.suppress(Exception):
+                    await conversions.aclose()
                 cancellation_events.pop(invocation_id, None)
                 resource_tasks.discard(cast("asyncio.Task[None]", asyncio.current_task()))
                 if reserve_sent:
@@ -2182,6 +2199,18 @@ async def serve_connection(
                         await writer.wait_closed()
             tasks.pop(request_id, None)
 
+    lazy_tasks: set[asyncio.Task[None]] = set()
+
+    def retire_lazy(request_id: str, task: asyncio.Task[None]) -> None:
+        # Cancellation can precede coroutine entry or interrupt the terminal send.
+        if tasks.get(request_id) is task:
+            tasks.pop(request_id)
+        lazy_tasks.discard(task)
+
+    async def cancel_on_detach(task: asyncio.Task[None], lost: asyncio.Event) -> None:
+        await lost.wait()
+        task.cancel()
+
     async def run_lazy_status(header: dict[str, Any], blobs: list[bytes]) -> None:
         request_id = str(header.get("requestId", ""))
         reply: dict[str, object] = {
@@ -2238,7 +2267,9 @@ async def serve_connection(
             )
             if invocation.arm is not None:
                 raise ValueError("lazy-dispatch-unsupported: alternate body arm")
-            result = await cast("LazyStatusWorker", worker).check_lazy_status(invocation)
+            async with contextlib.AsyncExitStack() as conversions:
+                with conversion_scope(header, conversions):
+                    result = await cast("LazyStatusWorker", worker).check_lazy_status(invocation)
             if result.error is not None:
                 error = (
                     private_node_error(result.error, invocation.effective_schema)
@@ -3335,7 +3366,9 @@ async def serve_connection(
                     )
                     for entry in cast("list[object]", header["invocations"])
                 }
-                cancelled_tasks: list[asyncio.Task[None]] = []
+                # Lazy probes have no replay record. Settle old probes before the
+                # replacement connection can reuse their request identities.
+                cancelled_tasks = list(lazy_tasks)
                 for key in cancellations:
                     cancellation = cancellation_events.get(key.invocation_id)
                     if cancellation is not None:
@@ -3383,9 +3416,15 @@ async def serve_connection(
                         }
                     )
                 else:
-                    tasks[request_id] = track_resource_task(
-                        asyncio.create_task(run_lazy_status(header, blobs))
-                    )
+                    task = track_resource_task(asyncio.create_task(run_lazy_status(header, blobs)))
+                    tasks[request_id] = task
+                    task.add_done_callback(lambda done, key=request_id: retire_lazy(key, done))
+                    if resume is not None:
+                        lazy_tasks.add(task)
+                        watcher = asyncio.create_task(
+                            cancel_on_detach(task, resume.transport_loss_event())
+                        )
+                        task.add_done_callback(lambda _, watcher=watcher: watcher.cancel())
             elif kind == "cancelLazyStatus":
                 request_id = str(header.get("requestId", ""))
                 task = tasks.get(request_id)

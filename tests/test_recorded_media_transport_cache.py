@@ -6,6 +6,7 @@ import asyncio
 import json
 import shutil
 import struct
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -54,8 +55,14 @@ from dinkster_assets import AssetError, AssetRef, AssetVault
 from dinkster_caches import BudgetedDiskCAS, DiskCacheStore, LayeredCache, MemoryLRUCache
 from dinkster_engine import Engine
 from dinkster_graph import Graph, GraphNode, Link
-from dinkster_memory import PressureSignal
-from dinkster_protocol import CacheKey, Invocation
+from dinkster_memory import (
+    GovernorReservationService,
+    MemoryGovernor,
+    PressureSignal,
+    ReservationRequest,
+    ReservationTimeout,
+)
+from dinkster_protocol import CacheKey, Invocation, LazyStatusInvocation
 from dinkster_schema import elaborate, schema_from_wire, schema_to_wire
 from dinkster_values import EncodedPayload, TypeRegistry, Value, register_core_types
 from dinkster_values.media_edits import apply_media_edits_eager
@@ -248,6 +255,11 @@ def test_accepts_edits_schema_wire_and_boundary_isolation() -> None:
             )
 
         @classmethod
+        def check_lazy_status(cls, img: Any) -> list[str]:
+            observed["lazy_bytes"] = img.nbytes
+            return []
+
+        @classmethod
         def execute(cls, img: Any) -> dict[str, object]:
             assert isinstance(img, np.ndarray)
             assert img.dtype == np.float32 and img.flags.writeable
@@ -297,9 +309,13 @@ def test_accepts_edits_schema_wire_and_boundary_isolation() -> None:
     registry = TypeRegistry()
     register_core_types(registry)
     register_image_value_type(registry, IMAGE_TYPE)
+    budget = pixels.size * 4 * 4
+    governor = MemoryGovernor({"ram": budget})
+    service = GovernorReservationService(governor)
     worker = InProcessWorker(
         {"t.mutate": LegacyMutator, "t.storage": StorageOnly, "t.edits": EditsAware},
         registry,
+        reservations=service,
     )
     wrapped = registry.wrap(IMAGE_TYPE, edited)
     decodes = 0
@@ -313,6 +329,39 @@ def test_accepts_edits_schema_wire_and_boundary_isolation() -> None:
     encoded = EncodedPayload(IMAGE_TYPE, encode_image_array(pixels), decode)
 
     async def scenario() -> None:
+        lazy = LazyStatusInvocation(
+            "probe", "consumer", "t.mutate", {"img": wrapped}, (), worker.schemas["t.mutate"]
+        )
+        async with service.reserve([ReservationRequest("ram", 1)]):
+            assert (await worker.check_lazy_status(lazy)).error is not None
+            denied = await worker.invoke(
+                Invocation(
+                    invocation_id="blocked",
+                    node_id="consumer",
+                    node_type="t.mutate",
+                    inputs={"img": wrapped},
+                    effective_schema=worker.schemas["t.mutate"],
+                )
+            )
+            assert denied.error is not None and denied.error.node_id == "consumer"
+            assert f"{budget} bytes" in denied.error.message
+            assert f"{budget - 1} bytes available" in denied.error.message
+            assert not observed
+        tiny = edited_image_from_array(pixels, edits=[crop_edit(1, 1, 2, 2)])
+        async with service.reserve([ReservationRequest("ram", budget - 1024)]):
+            cropped = replace(lazy, available_inputs={"img": registry.wrap(IMAGE_TYPE, tiny)})
+            assert (await worker.check_lazy_status(cropped)).error is not None
+            assert not observed
+        # Both endpoints fit, but the horizontal bislerp gathers are 64 x 64.
+        narrow = edited_image_from_array(
+            np.zeros((1, 64, 4, 3), np.uint8), edits=[resize_edit(64, 4, method="bislerp")]
+        )
+        resized = replace(lazy, available_inputs={"img": registry.wrap(IMAGE_TYPE, narrow)})
+        assert (await worker.check_lazy_status(resized)).error is not None
+        assert not observed
+        assert (await worker.check_lazy_status(lazy)).error is None
+        assert observed["lazy_bytes"] == pixels.size * 4
+        assert governor.reserved("ram") == 0
         for node_type in ("t.mutate", "t.storage", "t.edits"):
             inputs = {"img": wrapped}
             if node_type == "t.edits":
@@ -327,6 +376,7 @@ def test_accepts_edits_schema_wire_and_boundary_isolation() -> None:
                 )
             )
             assert res.error is None, res.error
+            assert governor.reserved("ram") == 0
 
     run_scenario(scenario())
     assert decodes == 1
@@ -575,17 +625,54 @@ def test_isolated_worker_branches_producer_exit_eviction_and_disk_replay(
     )
 
     async def scenario() -> None:
+        budget = 8 * 1024 * 1024
+        governor = MemoryGovernor({"ram": budget})
+        service = GovernorReservationService(governor)
+        gate = tmp_path / "lazy-gate"
         worker_a = IsolatedWorker(
             media_pack_manifest,
             registry,
+            reservations=service,
             shm_threshold=64,
             extra_env={
                 "PYTHONPATH": str(Path(__file__).parent),
                 "DINKSTER_PACK_SCRATCH": str(scratch_a),
+                "TEST_LAZY_GATE": str(gate),
             },
         )
         await worker_a.start()
         try:
+            node = "rmedia.legacy_mutate_image"
+            sample = registry.wrap(IMAGE_TYPE, edited_image_from_array(raw_pixels[:1]))
+            for request_id in ("blocked", "retry"):
+                lazy = LazyStatusInvocation(
+                    request_id, "consumer", node, {"image": sample}, (), schemas[node]
+                )
+                if request_id == "blocked":
+                    async with service.reserve([ReservationRequest("ram", budget)]):
+                        denied = await worker_a.check_lazy_status(lazy)
+                        assert denied.error and "memory admission" in denied.error.message
+                else:
+                    assert (await worker_a.check_lazy_status(lazy)).error is None
+            gate.touch()
+            probe = asyncio.create_task(
+                worker_a.check_lazy_status(replace(lazy, request_id="stop"))
+            )
+            try:
+                async with asyncio.timeout(5):
+                    while not gate.with_suffix(".entered").exists():
+                        await asyncio.sleep(0.01)
+                probe.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await probe
+                with pytest.raises(ReservationTimeout):
+                    async with service.reserve([ReservationRequest("ram", budget)], wait=False):
+                        pytest.fail("the synchronous hook still owns its pixels")
+            finally:
+                gate.unlink()
+            async with asyncio.timeout(5):
+                async with service.reserve([ReservationRequest("ram", budget)]):
+                    assert governor.reserved("ram") == budget
             layered_a = LayeredCache(memory, disk)
             engine = Engine(schemas=schemas, registry=registry, worker=worker_a, cache=layered_a)
             run1 = await engine.run(make_graph(True, False), targets)
@@ -778,16 +865,36 @@ def test_remote_worker_stages_edited_image_and_mask_across_boundary(
             "--value-store",
             str(tmp_path / "daemon-store"),
         )
+        residency = "ram@rmedia-remote"
+        governor = MemoryGovernor({residency: 32 * 1024 * 1024})
+        service = GovernorReservationService(governor)
         worker = RemoteWorker(
             host,
             port,
             TOKEN,
             registry,
             name="rmedia-remote",
+            engine_instance_id="recorded-media-engine",
+            reservations=service,
             value_store=transfer_store,
         )
         try:
             await worker.start()
+            node = "rmedia.legacy_mutate_image"
+            lazy = LazyStatusInvocation(
+                "remote-probe",
+                "consumer",
+                node,
+                {"image": registry.wrap(IMAGE_TYPE, edited_image_from_array(raw_pixels[:1]))},
+                (),
+                schemas[node],
+            )
+            async with service.reserve([ReservationRequest(residency, 32 * 1024 * 1024)]):
+                denied = await worker.check_lazy_status(lazy)
+                assert denied.error and "memory admission" in denied.error.message
+            accepted = await worker.check_lazy_status(lazy)
+            assert accepted.error is None, accepted.error
+            assert governor.reserved(residency) == 0
             remote_cache = MemoryLRUCache(max_entries=64, max_bytes=32 * 1024 * 1024)
             engine = Engine(schemas=schemas, registry=registry, worker=worker, cache=remote_cache)
             res = await engine.run(graph, ("flip", "crop_m"))

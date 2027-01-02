@@ -4365,6 +4365,7 @@ def test_value_playback_streams_only_exact_admitted_originals_and_rechecks_acces
     def refuse_preview(_value: object) -> bytes:
         raise RenditionUnavailable("bounded preview refused")
 
+    preview_renderer = video_renditions.render_preview
     monkeypatch.setattr(video_renditions, "render_preview", refuse_preview)
     registry = TypeRegistry()
     register_core_types(registry)
@@ -4424,7 +4425,32 @@ def test_value_playback_streams_only_exact_admitted_originals_and_rechecks_acces
                     assert response.headers["X-Dinkster-Rendition"] == "original"
                 else:
                     assert (await response.json())["reason"] == "rendition_unavailable"
+            monkeypatch.setattr(video_renditions, "render_preview", preview_renderer)
+            job.result = replace(retained, outputs={"s": {"out": flipped}})
+            window = values_url(
+                "s", rendition="preview-window/pts-v1", start_ms="550", duration_ms="400"
+            )
+            assert (await client.get(window)).status == 400
+            window += f"&fingerprint={flipped.fingerprint}"
+            assert (await client.get(window.replace("400", "120001", 1))).status == 400
+            response = await client.get(window)
+            assert response.status == 200
+            assert response.headers["X-Dinkster-Rendition"] == "preview-window"
+            assert response.headers["X-Dinkster-Frame-Time"] == "0.5"
+            assert response.headers["X-Dinkster-Fingerprint"] == flipped.fingerprint
+            assert response.headers["Cache-Control"] == "no-store"
+            assert b"ftyp" in (await response.read())[:16]
+            with monkeypatch.context() as overflow:
+                overflow.setattr(video_renditions, "PREVIEW_BYTES", 128)
+                response = await client.get(window)
+                assert response.status == 404
+                assert (await response.json())["previewLimit"] == "bytes"
+            with monkeypatch.context() as access:
+                access.setattr(ServerLibrary, "asset_access", lambda *_args: "denied")
+                response = await client.get(window)
+                assert response.status == 404 and "previewLimit" not in await response.json()
             job.result = replace(retained, outputs={"s": {"out": original}})
+            assert (await client.get(window)).status == 409
             url = values_url(
                 "s",
                 rendition="preview/pts-v1",

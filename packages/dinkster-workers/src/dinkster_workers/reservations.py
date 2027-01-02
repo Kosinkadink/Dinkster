@@ -167,10 +167,11 @@ async def invocation_reservations(
             grants = leases.enter_context(invocation_grants())
             if planned:
                 grants.update(await leases.enter_async_context(admit_requests(service, planned)))
+        if service is None:
+            yield
+            return
 
         async def reserve(requests: Sequence[ReservationRequest]) -> ConversionRelease:
-            if service is None:
-                raise ReservationPlanError("image storage conversion requires memory admission")
             # Earlier allocations stay live; waiting for their leases would deadlock.
             lease = AsyncExitStack()
             await lease.enter_async_context(service.reserve(requests, wait=False))
@@ -179,6 +180,10 @@ async def invocation_reservations(
 
         with use_conversion_reservations(reserve):
             yield
+
+
+def has_conversion_reservations() -> bool:
+    return _conversion_reservation.get() is not None
 
 
 async def reserve_image_conversion(requests: Sequence[ReservationRequest]) -> ConversionRelease:

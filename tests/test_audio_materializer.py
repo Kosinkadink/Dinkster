@@ -28,7 +28,7 @@ from dinkster_values.audio_codec import (
     coerce_audio,
     render_audio_wav,
 )
-from dinkster_values.audio_lazy import AUDIO_WINDOW_LIMIT
+from dinkster_values.audio_lazy import AUDIO_WINDOW_LIMIT, iter_audio_chunks
 
 from dinkster.compose import PackSpec, ServingComposer
 from tests.async_scenarios import run_scenario
@@ -104,6 +104,11 @@ def test_materialize_audio_reads_known_wav_extent_and_refuses_unbounded_whole_au
     }
     with pytest.raises(ValueError, match="32 MiB"):
         materialize_audio(over_budget)
+    pcm = np.broadcast_to(np.float32(0), (batch, channels, frames))
+    with pytest.raises(ValueError, match="32 MiB"):
+        next(iter_audio_chunks({"waveform": pcm, "sample_rate": 8000}, chunk_samples=frames))
+    tail = next(iter_audio_chunks(lazy, start_sample=15, sample_count=1, chunk_samples=2**24))
+    np.testing.assert_array_equal(tail["waveform"], audio_window(lazy, 15, 1)["waveform"])
 
 
 def test_unavailable_audio_source_requires_binding_only_at_materialization() -> None:

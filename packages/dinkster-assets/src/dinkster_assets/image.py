@@ -40,7 +40,11 @@ from dinkster_values.image_edits import (
     VideoRecipeSource,
     storage_numpy_dtype,
 )
-from dinkster_values.limits import MEDIA_ARRAY_ASSET_LIMIT_BYTES, MEDIA_INLINE_LIMIT
+from dinkster_values.limits import (
+    MEDIA_ARRAY_ASSET_LIMIT_BYTES,
+    MEDIA_INLINE_LIMIT,
+    MEDIA_MAX_ARRAY_SHARDS,
+)
 from dinkster_values.media_edits import effective_media_facts
 from dinkster_values.model import BufferDecoder
 from dinkster_values.storage import storage_dtype
@@ -106,6 +110,8 @@ def bind_video_images(images: Any, resolver: AssetResolver | None) -> object:
         source = _publish_array(images, vault, resolver)
     else:
         batch, height, width, channels = images.shape
+        if batch > stride * MEDIA_MAX_ARRAY_SHARDS:
+            raise ValueError("video frames exceed the array shard limit")
         effective_media_facts(
             batch=batch,
             height=height,
@@ -113,6 +119,7 @@ def bind_video_images(images: Any, resolver: AssetResolver | None) -> object:
             channels=channels,
             storage_dtype=storage_dtype(images),
             edits=(),
+            file_backed=True,
         )
         shards = tuple(
             _publish_array(images[start : start + stride], vault, resolver)

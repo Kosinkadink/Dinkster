@@ -23,7 +23,12 @@ from dinkster_values import (
     video_source,
 )
 from dinkster_values.limits import MEDIA_INLINE_LIMIT, VIDEO_VALUE_LIMIT_BYTES
-from dinkster_values.media_work import check_media_work, inspection_video_threads
+from dinkster_values.media_work import (
+    charge_preview_frame,
+    check_media_work,
+    inspection_video_threads,
+    preview_frames_left,
+)
 from dinkster_values.video_edits import (
     VIDEO_TEMPORAL_OPS,
     frame_window,
@@ -267,6 +272,7 @@ def _base_timed_frames(
                     for i in range(math.ceil(segment.start * rate), math.ceil(end * rate))
                 )
             for t in times:
+                charge_preview_frame()
                 d = Fraction(1) / rate
                 if segment.duration is not None:
                     d = min(d, segment.duration - t)
@@ -437,7 +443,9 @@ def _timed_frames(
                 out_duration = d
                 keep = True
                 for w_start, w_end in trim_windows:
-                    if out_t < w_start or (w_end is not None and out_t >= w_end):
+                    if w_end is not None and out_t >= w_end:
+                        return
+                    if out_t < w_start:
                         keep = False
                         break
                     if w_end is not None and out_duration is not None:
@@ -590,6 +598,10 @@ def _timed_frames(
                             (spool.tell(), t, d, {} if timing_only else media_semantics(pixels))
                         )
                         if not timing_only:
+                            if preview_frames_left.get() is not None and (
+                                spool.tell() + pixels.nbytes + 256 > VIDEO_VALUE_LIMIT_BYTES
+                            ):
+                                raise ValueError("reversed preview exceeds the VIDEO spool limit")
                             np.save(spool, pixels, allow_pickle=False)
                 if not records:
                     raise ValueError("video selection contains no frames")

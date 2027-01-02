@@ -23,6 +23,17 @@ media_feedback: ContextVar[MediaFeedback | None] = ContextVar("media_feedback", 
 inspection_video_threads: ContextVar[int | None] = ContextVar(
     "inspection_video_threads", default=None
 )
+# A window can traverse several decoder prefixes before emitting one picture.
+preview_frames_left: ContextVar[int | None] = ContextVar("preview_frames_left", default=None)
+
+
+def charge_preview_frame() -> None:
+    remaining = preview_frames_left.get()
+    if remaining is not None:
+        check_media_work()
+        if remaining <= 0:
+            raise ValueError("preview window exceeds source frame budget")
+        preview_frames_left.set(remaining - 1)
 
 
 def video_thread_count(pixels: int = 0) -> int:

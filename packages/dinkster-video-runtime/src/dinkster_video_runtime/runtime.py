@@ -38,6 +38,7 @@ from dinkster_values import (
 from dinkster_values.audio_codec import coerce_audio
 from dinkster_values.image_limits import check_image_decode_budget
 from dinkster_values.media_edits import (
+    MEDIA_INLINE_LIMIT,
     FFmpegFrameResize,
     apply_flip_array,
     apply_resize_array,
@@ -46,8 +47,10 @@ from dinkster_values.media_edits import (
     validate_rotate_90,
 )
 from dinkster_values.media_work import (
+    charge_preview_frame,
     check_media_work,
     inspection_video_threads,
+    preview_frames_left,
     video_thread_count,
 )
 from dinkster_values.registry import InvalidRenditionRequest
@@ -697,11 +700,9 @@ class _FrameTransform:
             valid_crop = True
             for edit in segment.spatial:
                 params = mapping(edit["crop"], "crop")
-                cx = int(cast(int, params.get("x", 0))) // 2 * 2
-                cy = int(cast(int, params.get("y", 0))) // 2 * 2
-                cw = min(int(cast(int, params["width"])), cur_w - cx) // 2 * 2
-                ch = min(int(cast(int, params["height"])), cur_h - cy) // 2 * 2
-                if cw <= 0 or ch <= 0 or cx < 0 or cy < 0 or cx + cw > cur_w or cy + ch > cur_h:
+                cx, cy, cw, ch = crop_rectangle(cur_w, cur_h, params)
+                # A subsampled plane cannot express an odd pixel offset exactly.
+                if any(n % 2 for n in (cx, cy, cw, ch)):
                     valid_crop = False
                     break
                 cur_x += cx
@@ -810,6 +811,7 @@ def decoded_segment_frames(
     if seek_time and not gif and probe["container"] != "mpegts":
         container.seek(int((origin + seek_time) / stream.time_base), stream=stream)
     for frame in _decoded_video(container, stream):
+        charge_preview_frame()
         # VP8 cannot signal a matrix; the container outranks its decoder default.
         if stream.codec_context.codec.canonical_name == "vp8" and probe["matrix"] not in (None, 2):
             frame.colorspace = probe["matrix"]
@@ -913,6 +915,7 @@ def _video_frames(
                 )
             ) as frames:
                 for time, pixels in frames:
+                    charge_preview_frame()
                     yield offset + time - segment.start, transform.apply(pixels)
         elif "components" in value:
             components = mapping(value["components"], "components")
@@ -943,6 +946,7 @@ def _video_frames(
                                 index = chunk_start + local_idx
                                 t = Fraction(index) / rate
                                 if t >= segment.start and (end is None or t < end):
+                                    charge_preview_frame()
                                     array = copy_media_semantics(raw_images, chunk[local_idx])
                                     transformed = transform.apply(array)
                                     yield (
@@ -954,7 +958,10 @@ def _video_frames(
                 images = cast("np.ndarray", raw_images)
                 for index, raw in enumerate(images):
                     t = Fraction(index) / rate
+                    if end is not None and t >= end:
+                        break
                     if t >= segment.start and (end is None or t < end):
+                        charge_preview_frame()
                         array = copy_media_semantics(images, raw)
                         transformed = transform.apply(array)
                         yield offset + t - segment.start, copy_media_semantics(array, transformed)
@@ -1696,11 +1703,13 @@ def disassemble_video(
                     count = sum(1 for pkt in cast(Any, opened).demux(stream) if pkt.size > 0)
                     if count > 0:
                         exact_count = count
-            try:
+            # Oversized inline payloads cannot be represented by an IMAGE header.
+            # A rejected file-backed edit must not silently trigger full decoding.
+            source = value["source"]
+            if not isinstance(source, VideoInlineSource) and not (
+                isinstance(source, bytes) and len(source) > MEDIA_INLINE_LIMIT
+            ):
                 edited = edited_image_from_video(value, exact_frame_count=exact_count)
-            except ValueError:
-                pass
-            else:
                 return {
                     "images": edited,
                     **audio_output(cast(Fraction, facts["duration"])),
@@ -2915,8 +2924,19 @@ def save_video_stream(
                     if browser_preview and index == 0 and video_frames == 1
                     else round(t / frame.time_base)
                 )
-                if index == 0 and interval is not None:
-                    frame_intervals[Fraction(frame.pts) * frame.time_base] = interval
+            window_picture = (
+                index == 0 and browser_preview and preview_frames_left.get() is not None
+            )
+            following = None
+            if window_picture:
+                # Only advance after converting borrowed pixels. VFR holds end at the
+                # next picture or the window boundary, never at the nominal frame rate.
+                following = next(iterators[index], None)
+                finish = following[0] if following is not None else audio_duration
+                if finish is not None:
+                    interval = finish - Fraction(frame.pts) * frame.time_base
+            if index == 0 and interval is not None:
+                frame_intervals[Fraction(frame.pts) * frame.time_base] = interval
             # Firefox needs a random access point after the fragment with AAC priming.
             if fragmented and index == 0 and video_frames == 2 and len(streams) > 1:
                 frame.pict_type = PictureType.I
@@ -2926,7 +2946,8 @@ def save_video_stream(
                     mux_packet(index, packet)
             if index == 0:
                 progress.encoded(video_frames, frame)
-            following = next(iterators[index], None)
+            if not window_picture:
+                following = next(iterators[index], None)
             if following is not None:
                 heapq.heappush(queue, (following[0], index, following[1]))
             elif index and trim_to_audio:

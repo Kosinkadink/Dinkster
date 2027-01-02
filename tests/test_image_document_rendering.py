@@ -328,6 +328,9 @@ def test_reference_profile_rejects_canvas_work_and_resource_admission_excesses()
     )
     with pytest.raises(ValueError, match="memory limit"):
         _render(oversized_resource, {"r0": source})
+    hidden = {**_layer("l1", "r0", 1, 1), "visible": False}
+    result = _render({**oversized_resource, "layers": {"l1": hidden}}, {})
+    assert not result.pixels.any()
 
 
 async def _client(tmp_path: Path) -> tuple[TestClient, ServerLibrary]:

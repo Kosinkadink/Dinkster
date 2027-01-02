@@ -10,7 +10,13 @@ from typing import cast
 
 from .builtin_types import VIDEO_EDIT_TYPE
 from .limits import MEDIA_DEFAULT_WINDOW_BYTES, MEDIA_MAX_BATCH
-from .media_edits import rotate_90_dimensions, validate_flip, validate_resize, validate_rotate_90
+from .media_edits import (
+    rotate_90_dimensions,
+    validate_crop,
+    validate_flip,
+    validate_resize,
+    validate_rotate_90,
+)
 from .registry import TypeRegistry
 
 VIDEO_TREE_CLIP_LIMIT = 256
@@ -90,6 +96,9 @@ def crop_rectangle(
     width: int, height: int, crop: Mapping[str, object]
 ) -> tuple[int, int, int, int]:
     """Normalize ComfyUI VIDEO_EDIT pixels after display rotation."""
+    if crop.get("exact") is True:
+        box = validate_crop(width, height, {k: v for k, v in crop.items() if k != "exact"})
+        return box["x"], box["y"], box["width"], box["height"]
     if set(crop) - {"x", "y", "width", "height"}:
         raise ValueError("crop contains unknown fields")
     x = integer(crop.get("x", 0), "crop x")

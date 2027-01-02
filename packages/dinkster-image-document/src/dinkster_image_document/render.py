@@ -246,10 +246,16 @@ class _Renderer:
         self.resources = cast(dict[str, dict[str, Any]], self.document["resources"])
         self.reader = reader
         self.decoded: dict[str, Pixels] = {}
+        self.resource_memory = 0
 
     def resource(self, resource_id: str) -> Pixels:
         if resource_id not in self.decoded:
             descriptor = self.resources[resource_id]
+            self.resource_memory += int(descriptor["byteSize"]) + (
+                int(descriptor["width"]) * int(descriptor["height"]) * 8
+            )
+            if self.resource_memory > MAX_RESOURCE_MEMORY:
+                raise InvalidDocument("resources exceed the reference renderer memory limit")
             digest = cast(str, descriptor["digest"])
             data = (
                 base64.b64decode(descriptor["inline"])
@@ -444,12 +450,5 @@ def render_document(
     work_surfaces += sum(bool(mask["enabled"]) for mask in masks.values())
     if width * height * max(1, work_surfaces) > MAX_RENDER_WORK_PIXELS:
         raise InvalidDocument("document exceeds the reference renderer work limit")
-    resources = cast(dict[str, dict[str, Any]], parsed.value["resources"])
-    resource_memory = sum(
-        int(resource["byteSize"]) + int(resource["width"]) * int(resource["height"]) * 8
-        for resource in resources.values()
-    )
-    if resource_memory > MAX_RESOURCE_MEMORY:
-        raise InvalidDocument("resources exceed the reference renderer memory limit")
     pixels = _Renderer(parsed, reader).render(selector or RenderSelector("composite"))
     return RenderResult(pixels, encode_png(pixels), width, height)
